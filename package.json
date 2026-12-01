@@ -50,6 +50,8 @@
     "vendor",
     "!vendor/**/__pycache__/**",
     "!vendor/**/*.pyc",
+    "!vendor/**/register_*.ps1",
+    "!vendor/**/generate_star_history.py",
     "!**/__pycache__/**",
     "!**/*.pyc",
     "docs",

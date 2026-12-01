@@ -34,9 +34,9 @@
 | Review workflows | Active-document review, reviewed-body exclusion, STEP import, component replacement |
 | Diagnostics | Environment health check, plugin status, tool catalogue, policy and permission diagnostics |
 
-The registry currently exposes **74 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). Per-tool status — implemented, registered, covered by automated tests, covered on real SolidWorks, or unverified — is listed in [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md).
+The registry currently exposes **82 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). Per-tool status — implemented, registered, covered by automated tests, covered on real SolidWorks, or unverified — is listed in [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md).
 
-The results are uneven, and the areas above are not equally proven. In the full-matrix real-hardware baseline inherited from v0.3.2, **33 of 74 tools were verified (7 only on their main path), 13 failed and 24 were blocked** by a missing precondition such as a Motion licence or an `ActiveDoc`. In v0.5.0 targeted re-verification on SolidWorks 2026 SP4.1, **D-01 (`connect` / CLI cold-start), D-02 (`open_document` `ActiveDoc` switching), D-03a/D-03b (assembly component ownership + cross-process ledger), D-04 (`shell` `VT_VOID`), D-05 (`list_edges`), D-06 (`chamfer`), D-07 (`pattern`), D-08 (`solidworks_add_coincident_mate` decorator), D-10 (`export_active` PDF), D-11 (`interference_check` empty assembly), and D-12 (dimension `ICE` mapping)** passed on real hardware; **D-09, D-13 (`pack_and_go`), and `solidworks_revolve` remain deferred to v0.5.0**. Check the `Real SolidWorks` column before relying on a tool, and treat a successful response as evidence that the call ran, not that the geometry is correct.
+The results are uneven, and the areas above are not equally proven. In the full-matrix real-hardware baseline inherited from v0.3.2, **33 of 82 tools were verified (7 only on their main path), 13 failed and 24 were blocked** by a missing precondition such as a Motion licence or an `ActiveDoc`. In v0.5.0 targeted re-verification on SolidWorks 2026 SP4.1, **D-01 (`connect` / CLI cold-start), D-02 (`open_document` `ActiveDoc` switching), D-03a/D-03b (assembly component ownership + cross-process ledger), D-04 (`shell` `VT_VOID`), D-05 (`list_edges`), D-06 (`chamfer`), D-07 (`pattern`), D-08 (`solidworks_add_coincident_mate` decorator), D-10 (`export_active` PDF), D-11 (`interference_check` empty assembly), and D-12 (dimension `ICE` mapping)** passed on real hardware; **D-09, D-13 (`pack_and_go`), and `solidworks_revolve` remain deferred to v0.5.0**. Check the `Real SolidWorks` column before relying on a tool, and treat a successful response as evidence that the call ran, not that the geometry is correct.
 
 ## Requirements
 
@@ -50,7 +50,7 @@ The results are uneven, and the areas above are not equally proven. In the full-
 
 DeepSeek Harness is the host application: the plugin runs inside it and cannot install it for you. If you arrived from the DSH plugin catalogue, the host is already installed. Otherwise install DeepSeek Harness first and confirm `dsh --version` reports `>=0.1.7-rc.2` before continuing.
 
-SolidWorks **2026 SP4.1** is the only release this project has been exercised against on real hardware. Versions 2020–2025 are *claimed* to be compatible, but there is no version gate in the code and no real-machine evidence for them; see [Current status](#current-status).
+SolidWorks **2026 SP4.1** is the only release this project has been exercised against on real hardware. Other SolidWorks versions are unverified, but there is no version gate in the code and no real-machine evidence for them; see [Current status](#current-status).
 
 **Compatibility self-check (about 3 minutes).** On your own machine: (1) run `node bin/dsh-solidworks.js doctor --json` and confirm `solidworks.installed` is `true`; (2) open one known part in SolidWorks and call `solidworks_health_check`, then `solidworks_mass_properties`; (3) compare the numbers with the values SolidWorks shows under *Evaluate → Mass Properties*. If all three steps agree, read-only access works on your release; if step 2 or 3 fails, treat your release as unverified rather than assuming it works.
 
@@ -84,10 +84,10 @@ Full prerequisites, what setup creates, how to verify success, and how to uninst
 
 | Item | Status |
 | :--- | :--- |
-| Current release | **v0.5.0** (`package.json`, 74 MCP tools + 3 host meta-tools; fixes D-09, D-13, D-14, `solidworks_revolve` (`0.0000%` volume error), `solidworks_add_concentric_mate`, 2D drawing export, FeatureGraph IR rollback, and Stage 5 E2E) |
+| Current release | **v0.5.0** (`package.json`, 82 MCP tools + 3 host meta-tools; fixes D-09, D-13, D-14, `solidworks_revolve` (`0.0000%` volume error), `solidworks_add_concentric_mate`, 2D drawing export, FeatureGraph IR rollback, and Stage 5 E2E) |
 | DSH plugin catalogue | Entry currently serves **v0.3.2** (PR #16343 merged 2026-11-17); v0.5.0 update PR pending release approval |
 | Real SolidWorks verification | Windows 11 x64 + SolidWorks 2026 SP4.1: v0.5.0 real hardware verification + v0.3.2 full-matrix baseline in [docs/verification.md](docs/verification.md) |
-| SolidWorks 2020–2025 | **Not verified** — claimed compatibility only, no version gate in code |
+| Other SolidWorks versions (unverified) | **Not verified** — claimed compatibility only, no version gate in code |
 | Automated tests | `npm run test:all`: 204 assertions across 20 suites, plus 45 Python suites (341 cases); see [docs/verification.md](docs/verification.md) |
 | Drawings / DFM / FEA / motion | Registered tools that have not been exercised on real hardware to the same depth as part modelling |
 | Mock-only coverage | The fake-COM layer covers policy, schema and error paths, not real SolidWorks behaviour |

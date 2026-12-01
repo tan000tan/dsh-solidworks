@@ -27,6 +27,11 @@ class FeatureType(str, Enum):
     FILLET = "fillet"
     CHAMFER = "chamfer"
     HOLE_WIZARD = "hole_wizard"
+    RIB = "rib"
+    SWEEP = "sweep"
+    LOFT = "loft"
+    SHEET_METAL_BASE_FLANGE = "sheet_metal_base_flange"
+    SHEET_METAL_EDGE_FLANGE = "sheet_metal_edge_flange"
     LINEAR_PATTERN = "linear_pattern"
     CIRCULAR_PATTERN = "circular_pattern"
 
@@ -149,10 +154,15 @@ class FeatureGraphIR(BaseModel):
         TOOL_MAPPING = {
             FeatureType.SKETCH_2D: "solidworks_create_sketch",
             FeatureType.EXTRUDE_BOSS: "solidworks_create_extrude",
-            FeatureType.EXTRUDE_CUT: "solidworks_create_cut",
+            FeatureType.EXTRUDE_CUT: "solidworks_extrude_cut",
             FeatureType.FILLET: "solidworks_create_fillet",
             FeatureType.CHAMFER: "solidworks_create_chamfer",
-            FeatureType.HOLE_WIZARD: "solidworks_create_hole",
+            FeatureType.HOLE_WIZARD: "solidworks_hole_wizard",
+            FeatureType.RIB: "solidworks_rib",
+            FeatureType.SWEEP: "solidworks_sweep",
+            FeatureType.LOFT: "solidworks_loft",
+            FeatureType.SHEET_METAL_BASE_FLANGE: "solidworks_sheet_metal_base_flange",
+            FeatureType.SHEET_METAL_EDGE_FLANGE: "solidworks_sheet_metal_edge_flange",
         }
 
         for step_idx, node in enumerate(ordered_nodes, start=1):

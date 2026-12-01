@@ -4,7 +4,7 @@ What has actually been run for **v0.5.0** (targeted re-verification + runtime se
 Every claim here maps to a command you can re-run; v0.5.0 targeted fixes are explicitly separated from the
 v0.3.2 full-matrix baseline below. If a line says *not verified*, treat the corresponding capability as unknown.
 
-The plugin registers **74 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). The tool count is asserted by `tests/package.test.js` against
+The plugin registers **82 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). The tool count is asserted by `tests/package.test.js` against
 `lib/policy.js`'s `RISK_TABLE`, so this page cannot drift from the code.
 
 - Verification date: 2026-11-26 (v0.5.0 targeted L4 + offline suites; v0.3.2 full L4 baseline recorded 2026-11-18)
@@ -25,7 +25,7 @@ Verification levels used below: **L1** environment, **L2** MCP server, **L3** DS
 | L3 DSH host (bundle load, tool publication, read-only gate) | PASS for load and gating; GUI approval not exercised | §3, `tests/cordis_activation_test.mjs`, `tests/r5-…` |
 | L4 real SolidWorks | v0.3.2 full baseline: 71/71 tools reached (**33 `verified` (7 partial)**, 13 `failed`, 24 `blocked`, 1 `known-limitation`, 14 defects); v0.5.0 targeted re-test: D-01, D-02, D-03a/D-03b, D-04, D-05, D-06, D-07, D-08, D-10, D-11, D-12 PASS on SW 2026 SP4.1; D-09, D-13, `solidworks_revolve` deferred to v0.5.0 | §4, §4.4 |
 | Offline automated suites | PASS — 20 top-level suites, 204 assertions; 45 Python suites, 341 cases | §3 |
-| SolidWorks 2020–2025 | **not verified** | §5 |
+| Other SolidWorks versions (unverified) | **not verified** | §5 |
 
 ## 2. L1 — environment
 
@@ -154,7 +154,7 @@ registry keep their inherited v0.3.2 baseline status above and were NOT re-run i
 
 | Item | Status | Why |
 | :--- | :--- | :--- |
-| SolidWorks 2020–2025 | not verified | no real-machine evidence; no version gate in code |
+| Other SolidWorks versions (unverified) | not verified | no real-machine evidence; no version gate in code |
 | Educational / student / network licences | not verified | only a commercial-style install was exercised |
 | DSH GUI approval dialog (real click path) | not verified | approval is exercised through stubs and the CLI; the desktop UI was not driven |
 | Drawing generation / review / inspection | blocked | requires an existing `.SLDDRW`; spec layer rejects `schema_version` (D-09) |

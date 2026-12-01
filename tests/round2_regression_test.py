@@ -93,7 +93,7 @@ class TestRound2RemediationRegressions(unittest.TestCase):
     def test_04_def_f_004_validate_mcp_71_tools_parity(self):
         mcp_tools = set(server.mcp._tool_manager._tools.keys())
         req_tools = set(validate_mcp.REQUIRED_TOOLS)
-        self.assertEqual(len(mcp_tools), 74)
+        self.assertEqual(len(mcp_tools), 82)
         self.assertTrue(req_tools.issubset(mcp_tools))
 
     def test_05_bug_004_mcp_wire_sets_is_error_true_while_direct_returns_str(self):

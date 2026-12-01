@@ -139,7 +139,15 @@
           "solidworks_modify_dimension_safe",
           "solidworks_plan_multi_schemes",
           "solidworks_optimize_feature_tree",
-          "solidworks_inspect_cad_quality"
+          "solidworks_inspect_cad_quality",
+          "solidworks_extrude_cut",
+          "solidworks_rib",
+          "solidworks_hole_wizard",
+          "solidworks_sweep",
+          "solidworks_loft",
+          "solidworks_sheet_metal_base_flange",
+          "solidworks_sheet_metal_edge_flange",
+          "solidworks_sheet_metal_flat_pattern"
         ]
       }
     ],

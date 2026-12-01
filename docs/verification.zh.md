@@ -4,7 +4,7 @@
 每一条都能对应到一个可复现的命令；下文严格区分 **v0.5.0 定向复测项** 与 **沿用 v0.3.2 全量历史基线**。
 写着 *未验证* 的条目，请当成"能力未知"，而不要当成"可用"。
 
-插件注册 **74 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。工具总数由 `tests/package.test.js` 对着 `lib/policy.js` 的
+插件注册 **82 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。工具总数由 `tests/package.test.js` 对着 `lib/policy.js` 的
 `RISK_TABLE` 断言，因此这一页不会和代码脱节。
 
 - 验证日期：2026-11-26（v0.5.0 定向 L4 与离线回归；v0.3.2 全量 L4 基线采集于 2026-11-18）
@@ -24,7 +24,7 @@
 | L3 DSH 宿主（bundle 加载、工具发布、只读门禁） | 加载与门禁 PASS；GUI 审批未走 | §3，`tests/cordis_activation_test.mjs`、`tests/r5-…` |
 | L4 真实 SolidWorks | v0.3.2 全量基线：71/71 个工具都被触达（**33 个 `verified`（其中 7 个只是 partial）**、13 个 `failed`、24 个 `blocked`、1 个 `known-limitation`、14 条缺陷）；v0.5.0 定向复测：D-01、D-02、D-03a/D-03b、D-04、D-05、D-06、D-07、D-08、D-10、D-11、D-12 在 SW 2026 SP4.1 实机 PASS；D-09、D-13、`solidworks_revolve` 延后至 v0.5.0 | §4、§4.4 |
 | 离线自动化套件 | PASS —— 20 个顶层套件，204 项断言；45 个 Python 套件，341 个用例 | §3 |
-| SolidWorks 2020–2025 | **未验证** | §5 |
+| Other SolidWorks versions (unverified) | **未验证** | §5 |
 
 ## 2. L1 —— 环境
 
@@ -145,7 +145,7 @@ STEP/STL 导出（17083 / 55036 / 373684 字节）、装配组件插入与距离
 
 | 项目 | 状态 | 原因 |
 | :--- | :--- | :--- |
-| SolidWorks 2020–2025 | 未验证 | 无真机证据；代码里也没有版本门控 |
+| Other SolidWorks versions (unverified) | 未验证 | 无真机证据；代码里也没有版本门控 |
 | 教育版 / 学生版 / 网络许可 | 未验证 | 只走通过一次常规商业安装形态 |
 | DSH GUI 审批弹窗（真实点击路径） | 未验证 | 审批只经桩与 CLI 验证，桌面 UI 未被驱动 |
 | 图纸生成 / 审阅 / 检查 | blocked | 需要已有 `.SLDDRW`；且 spec 层拒收 `schema_version`（D-09） |

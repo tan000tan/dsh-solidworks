@@ -1,9 +1,9 @@
 # 功能能力矩阵
 
-本页列出插件当前注册的**全部 74 个 MCP 工具**（22 个 read、26 个 write、26 个 high）**+ 3 个宿主元工具**。本页由
+本页列出插件当前注册的**全部 82 个 MCP 工具**（22 个 read、26 个 write、26 个 high）**+ 3 个宿主元工具**。本页由
 `audit/promotion-phase/03-local-remediation/gen-feature-matrix.cjs` 从运行时注册表与源码生成，代码与文档一旦不同步，生成器就会失败。
 
-在这 74 个工具之外，插件自身还注册了 3 个 DSH 宿主元工具：`solidworks_status`、`solidworks_confirm` 与 `solidworks_setup_runtime`。`solidworks_confirm` 恒以
+在这 82 个工具之外，插件自身还注册了 3 个 DSH 宿主元工具：`solidworks_status`、`solidworks_confirm` 与 `solidworks_setup_runtime`。`solidworks_confirm` 恒以
 `SELF_APPROVAL_PROHIBITED` 失败关闭，存在的意义是让调用方能够证明它无法自我授权。
 
 ## 状态列怎么读
