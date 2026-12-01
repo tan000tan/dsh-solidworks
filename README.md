@@ -10,6 +10,11 @@
 - Plugin package: `dsh-solidworks`, AGPL-3.0-only
 - Execution engine: `solidworks-automation-skill` Python MCP server (MIT, vendored under `vendor/`, see `NOTICE`)
 - Chinese documentation: [README.zh.md](./README.zh.md)
+- **Live Proof (SolidWorks 2026 SP4.1)**: [docs/live-proof/README.md](docs/live-proof/README.md) — Sheet Metal Bracket (`28575.72 mm³`, DXF) & 3-Part Shaft Assembly (`49392.54 mm³`, 0 interferences, 2D Drawing PDF)
+
+| Sheet Metal Bracket (D1) | Multi-Part Shaft Assembly (D2) |
+| :---: | :---: |
+| ![Sheet Metal Bracket](docs/live-proof/case1_bracket_iso.png) | ![Multi-Part Shaft Assembly](docs/live-proof/case2_assembly_iso.png) |
 
 ---
 

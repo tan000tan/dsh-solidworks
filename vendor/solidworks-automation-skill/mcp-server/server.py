@@ -2783,6 +2783,19 @@ _atexit.register(_couninitialize)
 
 
 
+def _backend_connect(**kwargs):
+    """经 SolidWorksBackend 抽象建立连接（阶段 C1）。
+
+    默认 LocalComBackend 绑定本模块命名空间里的 connect_solidworks（保持既有行为与可 patch 性）；
+    注入其他后端（Mock / 远程 / 进程内）时直接走 backend.connect。
+    """
+    from scripts.sw_backend import LocalComBackend, get_backend
+    backend = get_backend()
+    if isinstance(backend, LocalComBackend):
+        backend.bind_connector(lambda **kw: connect_solidworks(**kw))
+    return backend.connect(**kwargs)
+
+
 def _active_model_required(doc_path: Optional[str] = None, title: Optional[str] = None, must_be_owned: bool = True, allow_launch: bool = False):
     _load_automation_modules()
 
@@ -2802,7 +2815,7 @@ def _active_model_required(doc_path: Optional[str] = None, title: Optional[str] 
 
     """
 
-    sw, model = connect_solidworks(wait_seconds=0.25 if not allow_launch else 1, allow_launch=allow_launch)
+    sw, model = _backend_connect(wait_seconds=0.25 if not allow_launch else 1, allow_launch=allow_launch)
 
     target = None
 
@@ -3960,7 +3973,7 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
             launch_allowed_by_env = env_launch in {"1", "true", "yes"}
             allow_launch = bool(params.start_if_needed) and launch_allowed_by_env
 
-        sw, model = connect_solidworks(
+        sw, model = _backend_connect(
             wait_seconds=params.wait_seconds,
             visible=params.visible,
             allow_launch=allow_launch,
@@ -4053,7 +4066,7 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
 
             _load_automation_modules()
 
-            sw, model = connect_solidworks(wait_seconds=15, allow_launch=True)
+            sw, model = _backend_connect(wait_seconds=15, allow_launch=True)
 
             checks["solidworks_revision"] = get_com_member(sw, "RevisionNumber")
 
@@ -4434,7 +4447,7 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                         _load_automation_modules()
 
                         with _com_initialized():
-                            sw, model = connect_solidworks(wait_seconds=1)
+                            sw, model = _backend_connect(wait_seconds=1)
 
                             com_detail = {
 
@@ -4675,7 +4688,7 @@ def solidworks_new_document(params: SolidWorksNewDocumentInput) -> str:
             if not os.path.isfile(tmpl):
                 raise FileNotFoundError(f"Template not found before COM connect: {tmpl}")
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         model = new_document(sw, params.doc_type.value, template_path=params.template_path)
 
@@ -4727,7 +4740,7 @@ def solidworks_create_basic_part(params: SolidWorksCreateBasicPartInput) -> str:
             if not validate_path_against_allowed_roots(norm_save):
                 raise PermissionError(f"Access denied: output_path '{params.output_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)")
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         from scripts.cad_task_context import CADTaskContext, CADTaskRollbackManager
 
@@ -6109,7 +6122,7 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
 
         normalized = validation["normalized"]
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         model = new_document(sw, "part", params.template_path)
 
@@ -6212,7 +6225,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
         if not os.path.isfile(norm_target):
             raise FileNotFoundError(f"Document not found before COM connect: {norm_target}")
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         model = open_document(
 
@@ -6512,7 +6525,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput) -> str:
 
 
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
 
 
@@ -7425,7 +7438,7 @@ def solidworks_batch_export_files(params: SolidWorksBatchExportInput) -> str:
 
                 raise PermissionError(f"Access denied: file_path '{fp}' is outside allowed roots (DSH_ALLOWED_ROOTS)")
 
-        sw, _model = connect_solidworks(wait_seconds=1)
+        sw, _model = _backend_connect(wait_seconds=1)
 
         # FIX BUG-018：批量导出此前没有任何所有权校验，可把用户自己打开的文档导出到磁盘
         # （并且 close_documents 默认 true 会顺带关闭它）。此处对“已打开但未登记”的文档拒绝。
@@ -7726,7 +7739,7 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
                 "manual_review_required": True,
             }
 
-        sw, _active = connect_solidworks(wait_seconds=1, visible=True)
+        sw, _active = _backend_connect(wait_seconds=1, visible=True)
         from scripts.sw_connect import register_owned_document
 
         def _is_doc_already_open(target_path: str) -> bool:
@@ -7853,7 +7866,7 @@ def solidworks_review_drawing(params: SolidWorksReviewDrawingInput) -> str:
 
         report_path = _drawing_report_path(output_dir, params.basename)
 
-        sw, _active = connect_solidworks(wait_seconds=1, visible=True)
+        sw, _active = _backend_connect(wait_seconds=1, visible=True)
 
         was_open = False
         try:
@@ -7959,7 +7972,7 @@ def solidworks_inspect_drawing(params: SolidWorksInspectDrawingInput) -> str:
 
         report_path = _drawing_report_path(output_dir, params.basename)
 
-        sw, _active = connect_solidworks(wait_seconds=1, visible=True)
+        sw, _active = _backend_connect(wait_seconds=1, visible=True)
 
         was_open = False
         try:
@@ -8519,7 +8532,7 @@ from scripts.sw_native_wire import register_tools as _register_native_wire_tools
 
 _register_native_wire_tools(
 
-    mcp, lambda **kwargs: connect_solidworks(**kwargs), _run_locked, ResponseFormat,
+    mcp, lambda **kwargs: _backend_connect(**kwargs), _run_locked, ResponseFormat,
 
 )
 

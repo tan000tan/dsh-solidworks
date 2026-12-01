@@ -1,0 +1,44 @@
+{
+  "case": "D1_sheet_metal_bracket",
+  "volume_mm3": 28575.7217,
+  "bbox_m": [
+    -0.06,
+    -0.04,
+    -0.003,
+    0.06,
+    0.04,
+    0.0
+  ],
+  "png_bytes": 198883,
+  "dxf_bytes": 20827,
+  "elapsed_ms": 33744.66,
+  "trace": [
+    {
+      "tool": "solidworks_sheet_metal_base_flange",
+      "tier": "write",
+      "feature": "基体-法兰1"
+    },
+    {
+      "tool": "solidworks_extrude_cut",
+      "tier": "write",
+      "feature": null
+    },
+    {
+      "tool": "solidworks_hole_wizard",
+      "tier": "write",
+      "feature": "M6 六角凹头螺钉的柱形沉头孔1"
+    },
+    {
+      "tool": "solidworks_export_png",
+      "tier": "high",
+      "output": "case1_bracket_iso.png",
+      "bytes": 198883
+    },
+    {
+      "tool": "solidworks_sheet_metal_flat_pattern",
+      "tier": "high",
+      "output": "case1_bracket_flat.dxf",
+      "bytes": 20827
+    }
+  ]
+}

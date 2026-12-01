@@ -10,6 +10,11 @@
 - 插件包：`dsh-solidworks`，AGPL-3.0-only
 - 执行引擎：`solidworks-automation-skill` Python MCP 服务器（MIT，内嵌于 `vendor/`，见 `NOTICE`）
 - 英文文档：[README.md](./README.md)
+- **实机 Live Proof（SolidWorks 2026 SP4.1）**：[docs/live-proof/README.zh.md](docs/live-proof/README.zh.md) —— 钣金安装支架（`28575.72 mm³`、展开 DXF）与多零件轴系装配体（`49392.54 mm³`、0 干涉、2D 工程图 PDF）
+
+| 钣金安装支架 (D1) | 多零件轴系装配体 (D2) |
+| :---: | :---: |
+| ![钣金安装支架](docs/live-proof/case1_bracket_iso.png) | ![多零件轴系装配体](docs/live-proof/case2_assembly_iso.png) |
 
 ---
 
