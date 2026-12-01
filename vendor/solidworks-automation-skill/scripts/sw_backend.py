@@ -81,6 +81,62 @@ class LocalComBackend(SolidWorksBackend):
         return connect_solidworks(**kwargs)
 
 
+class CSharpPipeBackend(SolidWorksBackend):
+    """C# 进程内 Named Pipe 快路径后端（阶段 1.1）。
+
+    当本机命名管道（默认 ``\\\\.\\pipe\\dsh_sw_fastpath``）可用时，优先通过命名管道
+    执行高频只读拓扑/边面查询；当管道未连接或遇到未下沉的接口时，无缝透明回退到
+    ``LocalComBackend``，确保 100% 向后兼容。
+    """
+
+    name = "csharp-pipe"
+
+    def __init__(
+        self,
+        pipe_name: str = r"\\.\pipe\dsh_sw_fastpath",
+        fallback: Optional[LocalComBackend] = None,
+    ) -> None:
+        self.pipe_name = pipe_name
+        self._fallback = fallback or LocalComBackend()
+
+    def is_pipe_available(self) -> bool:
+        try:
+            with open(self.pipe_name, "r+b", buffering=0):
+                return True
+        except Exception:
+            return False
+
+    def _call_pipe(self, method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        import json as _json
+
+        try:
+            req = _json.dumps({"method": method, "params": params or {}}, ensure_ascii=False).encode("utf-8") + b"\n"
+            with open(self.pipe_name, "r+b", buffering=0) as pipe:
+                pipe.write(req)
+                pipe.flush()
+                raw = pipe.readline()
+            if not raw:
+                return None
+            data = _json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict) and data.get("status") == "ok":
+                return data
+        except Exception:
+            return None
+        return None
+
+    def connect(self, **kwargs: Any) -> Tuple[Any, Any]:
+        return self._fallback.connect(**kwargs)
+
+    def query_edges(self, model: Any, body_index: Optional[int] = None) -> Tuple[List[dict], List[str]]:
+        res = self._call_pipe("query_edges", {"body_index": body_index})
+        if res is not None and isinstance(res.get("edges"), list):
+            return list(res["edges"]), []
+        return self._fallback.query_edges(model, body_index=body_index)
+
+    def describe(self) -> Dict[str, Any]:
+        return {"backend": self.name, "pipe_name": self.pipe_name, "pipe_available": self.is_pipe_available()}
+
+
 _registry_lock = threading.Lock()
 _active_backend: Optional[SolidWorksBackend] = None
 

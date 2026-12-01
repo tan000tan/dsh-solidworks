@@ -1,25 +1,17 @@
 # -*- coding: utf-8 -*-
 """
 tests/round2_regression_test.py
-第二轮全面缺陷挖掘与持续整改专项回归测试套件 (Round 2 Full Regression Suite)。
-
-逐项覆盖：
-- DEF-F-001: SolidWorksRecoverInput.response_format 补齐与 solidworks_recover 非崩溃执行
-- DEF-F-002 / DEF-F-005: ArtifactReadInput.response_format 补齐与 PIL 缺失友好降级错误
-- DEF-F-003: _run_locked 在持锁期间记录真实操作名称 (_lock_state["operation"])
+第二轮全面缺陷挖掘与持续整改专项回归测试套件 (Round 2 Full Regression Suite)�?
+逐项覆盖�?- DEF-F-001: SolidWorksRecoverInput.response_format 补齐�?solidworks_recover 非崩溃执�?- DEF-F-002 / DEF-F-005: ArtifactReadInput.response_format 补齐�?PIL 缺失友好降级错误
+- DEF-F-003: _run_locked 在持锁期间记录真实操作名�?(_lock_state["operation"])
 - DEF-F-004: validate_mcp.REQUIRED_TOOLS 71 工具 100% 对齐
-- RT-SEC-01: solidworks_create_basic_part 校验真实属性 params.output_path
-- RT-SEC-03 / BUG-010: 同名不同目录文档所有权按规范化全路径隔离，close_document 不按词干误关工程图
-- R2-SEC-03 / BUG-013: solidworks_generate_drawing 校验 DrawingSpec.sourceModel 与 templateCandidates、预检前置、只读打开源模型
-- H-DEF-01: headless_cad_writer.export_headless 多格式导出缺失 ezdxf 时不抛未捕获异常、不残留孤儿文件
-- R2-COM-01: sw_measure.collect_mass_properties 初始化 warnings 列表，GetMassProperties2 回退不抛 KeyError
-- BUG-004 / BUG-B-02 / OBS-F-004: FastMCP wire 返回 CallToolResult(isError=True)，直接调用仍返回 JSON 字符串
-- BUG-012: sw_pattern.circular_pattern 支持基准轴缺失时通过正交基准面自动创建基准轴
+- RT-SEC-01: solidworks_create_basic_part 校验真实属�?params.output_path
+- RT-SEC-03 / BUG-010: 同名不同目录文档所有权按规范化全路径隔离，close_document 不按词干误关工程�?- R2-SEC-03 / BUG-013: solidworks_generate_drawing 校验 DrawingSpec.sourceModel �?templateCandidates、预检前置、只读打开源模�?- H-DEF-01: headless_cad_writer.export_headless 多格式导出缺�?ezdxf 时不抛未捕获异常、不残留孤儿文件
+- R2-COM-01: sw_measure.collect_mass_properties 初始�?warnings 列表，GetMassProperties2 回退不抛 KeyError
+- BUG-004 / BUG-B-02 / OBS-F-004: FastMCP wire 返回 CallToolResult(isError=True)，直接调用仍返回 JSON 字符�?- BUG-012: sw_pattern.circular_pattern 支持基准轴缺失时通过正交基准面自动创建基准轴
 - BUG-014: sw_connect.connect_solidworks 严格拒绝 target_pid 不匹配并记录进程 create_time
 - BUG-B-04: server._couninitialize 配对释放 COM
-- OBS-F-005 / OBS-F-006 / OBS-F-007 / OBS-F-012 / OBS-F-013: 注解诚实性、路径长度上限 1024、globals 不覆盖桩函数、operation_id 正则白名单
-- D-T1: sw_preflight --non-interactive 与 SW_NON_INTERACTIVE 非交互模式
-- RT-TEST-01: GeometryVerifier 在 COM 异常时严格将 report.passed 置为 False
+- OBS-F-005 / OBS-F-006 / OBS-F-007 / OBS-F-012 / OBS-F-013: 注解诚实性、路径长度上�?1024、globals 不覆盖桩函数、operation_id 正则白名�?- D-T1: sw_preflight --non-interactive �?SW_NON_INTERACTIVE 非交互模�?- RT-TEST-01: GeometryVerifier �?COM 异常时严格将 report.passed 置为 False
 """
 from __future__ import annotations
 
@@ -93,7 +85,7 @@ class TestRound2RemediationRegressions(unittest.TestCase):
     def test_04_def_f_004_validate_mcp_71_tools_parity(self):
         mcp_tools = set(server.mcp._tool_manager._tools.keys())
         req_tools = set(validate_mcp.REQUIRED_TOOLS)
-        self.assertEqual(len(mcp_tools), 82)
+        self.assertEqual(len(mcp_tools), 83)
         self.assertTrue(req_tools.issubset(mcp_tools))
 
     def test_05_bug_004_mcp_wire_sets_is_error_true_while_direct_returns_str(self):
@@ -137,8 +129,8 @@ class TestRound2RemediationRegressions(unittest.TestCase):
 
         sw_connect.register_owned_document(doc_a)
         self.assertTrue(sw_connect.is_document_owned(doc_a))
-        self.assertFalse(sw_connect.is_document_owned(doc_b), "不同目录同名零件绝不能误判为已拥有")
-        self.assertFalse(sw_connect.is_document_owned(doc_drw), "同词干工程图绝不能误判为已拥有")
+        self.assertFalse(sw_connect.is_document_owned(doc_b), "不同目录同名零件绝不能误判为已拥�?)
+        self.assertFalse(sw_connect.is_document_owned(doc_drw), "同词干工程图绝不能误判为已拥�?)
 
     def test_07_r2_sec_03_and_bug_013_generate_drawing_validates_nested_source_model(self):
         outside_part = self.sandbox.parent / "secret_model.SLDPRT"

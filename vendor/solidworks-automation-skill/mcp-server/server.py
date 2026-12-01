@@ -9024,6 +9024,16 @@ def solidworks_sheet_metal_flat_pattern_tool(params: _SheetMetalFlatPatternInput
     return _run_locked(op, params.response_format)
 
 
+@mcp.tool(name="solidworks_extract_brep_graph", title="Extract B-Rep Topology Graph", annotations={"readOnlyHint": True, "destructiveHint": False})
+def solidworks_extract_brep_graph_tool(body_index: Optional[int] = None, response_format: str = "json") -> str:
+    """Extract face-edge B-Rep adjacency topology graph from active SolidWorks part."""
+    from sw_brep import extract_brep_graph
+    def op():
+        _sw, model = _active_model_required()
+        return extract_brep_graph(model, body_index=body_index)
+    return _run_locked(op, response_format)
+
+
 if __name__ == "__main__":
 
     main()
