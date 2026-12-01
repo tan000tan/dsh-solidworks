@@ -5,9 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-11-28
+## [0.5.0] - 2026-12-01
 
-Upgrades the registry to **74 MCP tools + 3 host meta-tools** (22 read, 26 write, 26 high).
+Upgrades the registry to **82 MCP tools + 3 host meta-tools** (85 declared tools: 22 read, 33 write, 27 high).
+
+### Security & Engineering Hygiene (Phase A)
+- Disabled unauthorized external PowerShell bridge by default (`NATIVE_SHELL_DISABLED`).
+- Enforced strict directory allowlist (`DSH_ALLOWED_ROOTS`), blocked Microsoft Store `WindowsApps\python.exe` 0-byte stubs, and enforced `PYTHONUTF8=1` across all Python/Node boundaries for Chinese/space paths.
+
+### Core Manufacturing Features & FeatureGraph IR (Phase B)
+- Added native SolidWorks 2026 manufacturing tools (`solidworks_extrude_cut`, `solidworks_rib`, `solidworks_hole_wizard`, `solidworks_sweep`, `solidworks_loft`, `solidworks_sheet_metal_base_flange`, `solidworks_sheet_metal_edge_flange`, `solidworks_sheet_metal_flat_pattern`) and wired them into `FeatureGraphIR`.
+- Real SolidWorks 2026 SP4.1 verified: `extrude_cut` (`0.0000%` error), `rib` (`20000 -> 21500 mm³`, `0.0000%` error), `hole_wizard` (`48926.5052 mm³`, `0.0000%` error), `sweep` (`3926.9908 mm³`, `0.0000%` error), `loft` (`35080.7490 mm³`), `sheet_metal_base_flange` (`12000.0000 mm³`), and `sheet_metal_flat_pattern` (`.DXF` `20,665 B`).
+
+### Performance & Architecture (Phase C)
+- Abstracted `SolidWorksBackend` & `LocalComBackend` (`sw_backend.py`), decoupling all 13 `connect_solidworks` entrypoints in `server.py`.
+- Added batched geometry/feature/component aggregation & `GetUpdateStamp` snapshot caching (`sw_batch_query.py`): SolidWorks 2026 benchmarked **3.57×** faster cold (`5870.80 -> 1644.61 ms`) and **95.6×** faster cached (`61.40 ms`, 94.3% fewer COM calls).
+- Added default-disabled Token-authenticated `RemoteBridgeServer` / `RemoteBridgeBackend` and `SessionRotator` (`sw_remote_bridge.py`).
+
+### Public Live Proof Hard Assets (Phase D)
+- Added `docs/live-proof/` (`run_live_proof.py`, `case1_bracket_iso.png`, `case1_bracket_flat.dxf`, `case2_assembly_iso.png`, `case2_assembly_bom.csv`, `case2_drawing.pdf`, `case1_trace.json`, `case2_trace.json`, `manifest.json`).
 
 ### Added
 - Integrated 3 Stage 5 offline workflow tools (solidworks_plan_multi_schemes, solidworks_optimize_feature_tree, solidworks_inspect_cad_quality) under READ tier.

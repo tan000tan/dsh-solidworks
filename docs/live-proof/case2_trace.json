@@ -1,0 +1,51 @@
+{
+  "case": "D2_shaft_assembly",
+  "part_volumes_mm3": {
+    "part_a": 42411.5008,
+    "part_b": 4153.6078,
+    "part_c": 2827.4334
+  },
+  "assembly_volume_mm3": 49392.542,
+  "interference_count": 0,
+  "bom_bytes": 117,
+  "png_bytes": 267150,
+  "pdf_bytes": 50132,
+  "elapsed_ms": 26660.4,
+  "trace": [
+    {
+      "tool": "solidworks_create_extrude+cut",
+      "tier": "write",
+      "part": "part_a_flange",
+      "volume_mm3": 42411.5008
+    },
+    {
+      "tool": "solidworks_revolve",
+      "tier": "write",
+      "part": "part_b_shaft",
+      "volume_mm3": 4153.6078
+    },
+    {
+      "tool": "solidworks_sweep",
+      "tier": "write",
+      "part": "part_c_guide",
+      "volume_mm3": 2827.4334
+    },
+    {
+      "tool": "solidworks_interference_check",
+      "tier": "read",
+      "interference_count": 0
+    },
+    {
+      "tool": "solidworks_export_png",
+      "tier": "high",
+      "output": "case2_assembly_iso.png",
+      "bytes": 267150
+    },
+    {
+      "tool": "solidworks_generate_drawing",
+      "tier": "high",
+      "output": "case2_drawing.pdf",
+      "bytes": 50132
+    }
+  ]
+}

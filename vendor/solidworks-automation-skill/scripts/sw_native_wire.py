@@ -97,6 +97,8 @@ def invoke_native(sw, target, action, **values):
     payload=dict(process_id=int(get(sw,'GetProcessID')),source=str(expected),action=action,**values)
     request=json.dumps(payload,ensure_ascii=False,allow_nan=False)
     if len(request.encode('utf-8'))>MAX_NATIVE_REQUEST_BYTES: raise ValueError('Native request exceeds 1 MiB')
+    if os.environ.get('DSH_ALLOW_NATIVE_PS_BRIDGE', '0').strip() != '1':
+        raise PermissionError('NATIVE_SHELL_DISABLED: 外部 PowerShell 子进程桥接默认已禁用，请使用纯 COM 接口或显式设置 DSH_ALLOW_NATIVE_PS_BRIDGE=1')
     proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(Path(__file__).with_suffix('.ps1')),'-InteropRoot',str(interop)],input=request,capture_output=True,encoding='utf-8',errors='replace',timeout=240,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if proc.returncode: raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
     return json.loads(proc.stdout.lstrip('\ufeff'))

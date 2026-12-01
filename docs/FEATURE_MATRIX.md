@@ -1,6 +1,6 @@
 # Feature matrix
 
-This page lists every tool the plugin registers today: **74 MCP tools** (22 read, 26 write, 26 high risk) **+ 3 host meta-tools**. It is generated from the runtime registry and the source tree by
+This page lists every tool the plugin registers today: **82 MCP tools** (22 read, 26 write, 26 high risk) **+ 3 host meta-tools**. It is generated from the runtime registry and the source tree by
 `audit/promotion-phase/03-local-remediation/gen-feature-matrix.cjs`, so the list cannot drift from the code without the generator failing.
 
 Three DSH host meta-tools exist on top of these 71: `solidworks_status`, `solidworks_confirm`, and `solidworks_setup_runtime`. They are registered by the plugin itself, not by the MCP server. `solidworks_confirm` always fails closed with `SELF_APPROVAL_PROHIBITED`; it exists so a caller can prove it cannot self-approve.

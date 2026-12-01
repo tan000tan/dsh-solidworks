@@ -6,13 +6,13 @@ This distribution bundles third-party code. Everything below is required to stay
 with any redistribution of this package.
 
 -------------------------------------------------------------------------------
-1. SolidWorks MCP server and CAD script package â€” MIT
+1. SolidWorks MCP server and CAD script package â€?MIT
 -------------------------------------------------------------------------------
 Location : vendor/solidworks-automation-skill/
 License  : MIT (vendor/solidworks-automation-skill/LICENSE)
 Copyright: (c) 2026 SolidWorks Automation Skill Contributors
 Source   : https://github.com/tan000tan/solidworks-automation-skill @ d8b9547 (plus local DSH security patches)
-Files       : 196 (upstream snapshot + path_security.py & DSH security hardening):
+Files       : 200 (upstream snapshot + path_security.py & DSH security hardening):
            mcp-server/ 8, scripts/ 91, apps/desktop/ 23,
            subskills/ 68, plus capabilities.yaml, manifest.json, LICENSE
 
@@ -21,7 +21,7 @@ That subtree is distributed inside an AGPL-3.0-only package; the MIT terms
 continue to apply to the vendored files, including their warranty disclaimer.
 
 -------------------------------------------------------------------------------
-2. Python runtime dependencies â€” NOT bundled
+2. Python runtime dependencies â€?NOT bundled
 -------------------------------------------------------------------------------
 The plugin does not ship Python wheels. The user's interpreter must satisfy:
 

@@ -81,6 +81,65 @@ for _stream in (_MCP_STDOUT, sys.stderr):
 
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
+class _ExtrudeCutInput(BaseModel):
+    sketch_name: str = Field(description="Closed sketch name to cut.")
+    depth_mm: float = Field(default=10.0, gt=0)
+    through_all: bool = Field(default=False)
+    response_format: str = Field(default="json")
+
+
+class _RibInput(BaseModel):
+    sketch_name: str = Field(description="Open rib profile sketch name.")
+    thickness_mm: float = Field(default=5.0, gt=0)
+    extrude_dir: int = Field(default=0)
+    flip_material: bool = Field(default=False)
+    response_format: str = Field(default="json")
+
+
+class _HoleWizardInput(BaseModel):
+    hole_type: str = Field(default="counterbore")
+    size: str = Field(default="M6")
+    depth_mm: float = Field(default=20.0, gt=0)
+    x_mm: float = Field(default=0.0)
+    y_mm: float = Field(default=0.0)
+    z_mm: float = Field(default=0.0)
+    counterbore_dia_mm: float = Field(default=11.0, gt=0)
+    counterbore_depth_mm: float = Field(default=6.0, gt=0)
+    hole_dia_mm: float = Field(default=6.6, gt=0)
+    response_format: str = Field(default="json")
+
+
+class _SweepInput(BaseModel):
+    profile_sketch_name: str
+    path_sketch_name: str
+    response_format: str = Field(default="json")
+
+
+class _LoftInput(BaseModel):
+    profile_sketch_names: list[str]
+    response_format: str = Field(default="json")
+
+
+class _SheetMetalBaseFlangeInput(BaseModel):
+    sketch_name: str
+    thickness_mm: float = Field(default=2.0, gt=0)
+    bend_radius_mm: float = Field(default=2.0, gt=0)
+    k_factor: float = Field(default=0.5, gt=0, lt=1)
+    response_format: str = Field(default="json")
+
+
+class _SheetMetalEdgeFlangeInput(BaseModel):
+    length_mm: float = Field(default=20.0, gt=0)
+    angle_deg: float = Field(default=90.0)
+    edge_index: int = Field(default=0, ge=0)
+    response_format: str = Field(default="json")
+
+
+class _SheetMetalFlatPatternInput(BaseModel):
+    output_dxf_path: str
+    response_format: str = Field(default="json")
+
+
 if __name__ == "__main__":
 
     sys.stdout = sys.stderr
@@ -2724,6 +2783,19 @@ _atexit.register(_couninitialize)
 
 
 
+def _backend_connect(**kwargs):
+    """经 SolidWorksBackend 抽象建立连接（阶段 C1）。
+
+    默认 LocalComBackend 绑定本模块命名空间里的 connect_solidworks（保持既有行为与可 patch 性）；
+    注入其他后端（Mock / 远程 / 进程内）时直接走 backend.connect。
+    """
+    from scripts.sw_backend import LocalComBackend, get_backend
+    backend = get_backend()
+    if isinstance(backend, LocalComBackend):
+        backend.bind_connector(lambda **kw: connect_solidworks(**kw))
+    return backend.connect(**kwargs)
+
+
 def _active_model_required(doc_path: Optional[str] = None, title: Optional[str] = None, must_be_owned: bool = True, allow_launch: bool = False):
     _load_automation_modules()
 
@@ -2743,7 +2815,7 @@ def _active_model_required(doc_path: Optional[str] = None, title: Optional[str] 
 
     """
 
-    sw, model = connect_solidworks(wait_seconds=0.25 if not allow_launch else 1, allow_launch=allow_launch)
+    sw, model = _backend_connect(wait_seconds=0.25 if not allow_launch else 1, allow_launch=allow_launch)
 
     target = None
 
@@ -3901,7 +3973,7 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
             launch_allowed_by_env = env_launch in {"1", "true", "yes"}
             allow_launch = bool(params.start_if_needed) and launch_allowed_by_env
 
-        sw, model = connect_solidworks(
+        sw, model = _backend_connect(
             wait_seconds=params.wait_seconds,
             visible=params.visible,
             allow_launch=allow_launch,
@@ -3994,7 +4066,7 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
 
             _load_automation_modules()
 
-            sw, model = connect_solidworks(wait_seconds=15, allow_launch=True)
+            sw, model = _backend_connect(wait_seconds=15, allow_launch=True)
 
             checks["solidworks_revision"] = get_com_member(sw, "RevisionNumber")
 
@@ -4375,7 +4447,7 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                         _load_automation_modules()
 
                         with _com_initialized():
-                            sw, model = connect_solidworks(wait_seconds=1)
+                            sw, model = _backend_connect(wait_seconds=1)
 
                             com_detail = {
 
@@ -4616,7 +4688,7 @@ def solidworks_new_document(params: SolidWorksNewDocumentInput) -> str:
             if not os.path.isfile(tmpl):
                 raise FileNotFoundError(f"Template not found before COM connect: {tmpl}")
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         model = new_document(sw, params.doc_type.value, template_path=params.template_path)
 
@@ -4668,7 +4740,7 @@ def solidworks_create_basic_part(params: SolidWorksCreateBasicPartInput) -> str:
             if not validate_path_against_allowed_roots(norm_save):
                 raise PermissionError(f"Access denied: output_path '{params.output_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)")
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         from scripts.cad_task_context import CADTaskContext, CADTaskRollbackManager
 
@@ -6050,7 +6122,7 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
 
         normalized = validation["normalized"]
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         model = new_document(sw, "part", params.template_path)
 
@@ -6153,7 +6225,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
         if not os.path.isfile(norm_target):
             raise FileNotFoundError(f"Document not found before COM connect: {norm_target}")
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
         model = open_document(
 
@@ -6453,7 +6525,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput) -> str:
 
 
 
-        sw, _ = connect_solidworks(wait_seconds=1)
+        sw, _ = _backend_connect(wait_seconds=1)
 
 
 
@@ -7366,7 +7438,7 @@ def solidworks_batch_export_files(params: SolidWorksBatchExportInput) -> str:
 
                 raise PermissionError(f"Access denied: file_path '{fp}' is outside allowed roots (DSH_ALLOWED_ROOTS)")
 
-        sw, _model = connect_solidworks(wait_seconds=1)
+        sw, _model = _backend_connect(wait_seconds=1)
 
         # FIX BUG-018：批量导出此前没有任何所有权校验，可把用户自己打开的文档导出到磁盘
         # （并且 close_documents 默认 true 会顺带关闭它）。此处对“已打开但未登记”的文档拒绝。
@@ -7667,7 +7739,7 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
                 "manual_review_required": True,
             }
 
-        sw, _active = connect_solidworks(wait_seconds=1, visible=True)
+        sw, _active = _backend_connect(wait_seconds=1, visible=True)
         from scripts.sw_connect import register_owned_document
 
         def _is_doc_already_open(target_path: str) -> bool:
@@ -7794,7 +7866,7 @@ def solidworks_review_drawing(params: SolidWorksReviewDrawingInput) -> str:
 
         report_path = _drawing_report_path(output_dir, params.basename)
 
-        sw, _active = connect_solidworks(wait_seconds=1, visible=True)
+        sw, _active = _backend_connect(wait_seconds=1, visible=True)
 
         was_open = False
         try:
@@ -7900,7 +7972,7 @@ def solidworks_inspect_drawing(params: SolidWorksInspectDrawingInput) -> str:
 
         report_path = _drawing_report_path(output_dir, params.basename)
 
-        sw, _active = connect_solidworks(wait_seconds=1, visible=True)
+        sw, _active = _backend_connect(wait_seconds=1, visible=True)
 
         was_open = False
         try:
@@ -8460,7 +8532,7 @@ from scripts.sw_native_wire import register_tools as _register_native_wire_tools
 
 _register_native_wire_tools(
 
-    mcp, lambda **kwargs: connect_solidworks(**kwargs), _run_locked, ResponseFormat,
+    mcp, lambda **kwargs: _backend_connect(**kwargs), _run_locked, ResponseFormat,
 
 )
 
@@ -8798,6 +8870,158 @@ def solidworks_inspect_cad_quality_tool(params: _Stage5QualityInput) -> str:
     from stage5_workflow import inspect_cad_quality
 
     return _run_locked(lambda: inspect_cad_quality(params.geometry_metrics), params.response_format, use_lock=False)
+
+
+class _ExtrudeCutInput(BaseModel):
+    sketch_name: str = Field(description="Closed sketch name to cut.")
+    depth_mm: float = Field(default=10.0, gt=0)
+    through_all: bool = Field(default=False)
+    response_format: str = Field(default="json")
+
+
+class _RibInput(BaseModel):
+    sketch_name: str = Field(description="Open rib profile sketch name.")
+    thickness_mm: float = Field(default=5.0, gt=0)
+    extrude_dir: int = Field(default=0)
+    flip_material: bool = Field(default=False)
+    response_format: str = Field(default="json")
+
+
+class _HoleWizardInput(BaseModel):
+    hole_type: str = Field(default="counterbore")
+    size: str = Field(default="M6")
+    depth_mm: float = Field(default=20.0, gt=0)
+    x_mm: float = Field(default=0.0)
+    y_mm: float = Field(default=0.0)
+    z_mm: float = Field(default=0.0)
+    counterbore_dia_mm: float = Field(default=11.0, gt=0)
+    counterbore_depth_mm: float = Field(default=6.0, gt=0)
+    hole_dia_mm: float = Field(default=6.6, gt=0)
+    response_format: str = Field(default="json")
+
+
+class _SweepInput(BaseModel):
+    profile_sketch_name: str
+    path_sketch_name: str
+    response_format: str = Field(default="json")
+
+
+class _LoftInput(BaseModel):
+    profile_sketch_names: list[str]
+    response_format: str = Field(default="json")
+
+
+class _SheetMetalBaseFlangeInput(BaseModel):
+    sketch_name: str
+    thickness_mm: float = Field(default=2.0, gt=0)
+    bend_radius_mm: float = Field(default=2.0, gt=0)
+    k_factor: float = Field(default=0.5, gt=0, lt=1)
+    response_format: str = Field(default="json")
+
+
+class _SheetMetalEdgeFlangeInput(BaseModel):
+    length_mm: float = Field(default=20.0, gt=0)
+    angle_deg: float = Field(default=90.0)
+    edge_index: int = Field(default=0, ge=0)
+    response_format: str = Field(default="json")
+
+
+class _SheetMetalFlatPatternInput(BaseModel):
+    output_dxf_path: str
+    response_format: str = Field(default="json")
+
+
+@mcp.tool(name="solidworks_extrude_cut", title="Extrude Cut", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_extrude_cut_tool(params: _ExtrudeCutInput) -> str:
+    """Create a native extrude cut feature via FeatureCut4."""
+    from sw_manufacturing import extrude_cut_native
+    def op():
+        _sw, model = _active_model_required()
+        feat = extrude_cut_native(model, params.sketch_name, params.depth_mm / 1000.0, through_all=params.through_all)
+        return {"status": "ok" if feat is not None else "error", "feature_created": feat is not None, "feature_name": getattr(feat, "Name", None) if feat else None}
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_rib", title="Create Rib Feature", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_rib_tool(params: _RibInput) -> str:
+    """Create a native structural rib feature via InsertRib."""
+    from sw_manufacturing import create_rib_native
+    def op():
+        _sw, model = _active_model_required()
+        feat = create_rib_native(model, params.sketch_name, params.thickness_mm / 1000.0, params.extrude_dir, params.flip_material)
+        return {"status": "ok" if feat is not None else "error", "feature_created": feat is not None, "feature_name": getattr(feat, "Name", None) if feat else None}
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_hole_wizard", title="Hole Wizard Feature", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_hole_wizard_tool(params: _HoleWizardInput) -> str:
+    """Create a standard Hole Wizard feature via HoleWizard5."""
+    from sw_manufacturing import create_hole_wizard_native
+    def op():
+        _sw, model = _active_model_required()
+        feat = create_hole_wizard_native(
+            model, hole_type=params.hole_type, size=params.size, depth_m=params.depth_mm / 1000.0,
+            x_m=params.x_mm / 1000.0, y_m=params.y_mm / 1000.0, z_m=params.z_mm / 1000.0,
+            counterbore_dia_m=params.counterbore_dia_mm / 1000.0,
+            counterbore_depth_m=params.counterbore_depth_mm / 1000.0,
+            hole_dia_m=params.hole_dia_mm / 1000.0,
+        )
+        return {"status": "ok" if feat is not None else "error", "feature_created": feat is not None, "feature_name": getattr(feat, "Name", None) if feat else None}
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_sweep", title="Sweep Boss Feature", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_sweep_tool(params: _SweepInput) -> str:
+    """Create a swept boss feature via InsertProtrusionSwept4."""
+    from sw_manufacturing import create_sweep_native
+    def op():
+        _sw, model = _active_model_required()
+        feat = create_sweep_native(model, params.profile_sketch_name, params.path_sketch_name)
+        return {"status": "ok" if feat is not None else "error", "feature_created": feat is not None, "feature_name": getattr(feat, "Name", None) if feat else None}
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_loft", title="Loft Boss Feature", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_loft_tool(params: _LoftInput) -> str:
+    """Create a lofted boss feature via InsertProtrusionBlend."""
+    from sw_manufacturing import create_loft_native
+    def op():
+        _sw, model = _active_model_required()
+        feat = create_loft_native(model, params.profile_sketch_names)
+        return {"status": "ok" if feat is not None else "error", "feature_created": feat is not None, "feature_name": getattr(feat, "Name", None) if feat else None}
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_sheet_metal_base_flange", title="Sheet Metal Base Flange", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_sheet_metal_base_flange_tool(params: _SheetMetalBaseFlangeInput) -> str:
+    """Create a sheet metal base flange via InsertSheetMetalBaseFlange2."""
+    from sw_manufacturing import sheet_metal_base_flange
+    def op():
+        _sw, model = _active_model_required()
+        feat = sheet_metal_base_flange(model, params.sketch_name, params.thickness_mm / 1000.0, params.bend_radius_mm / 1000.0, params.k_factor)
+        return {"status": "ok" if feat is not None else "error", "feature_created": feat is not None, "feature_name": getattr(feat, "Name", None) if feat else None}
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_sheet_metal_edge_flange", title="Sheet Metal Edge Flange", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_sheet_metal_edge_flange_tool(params: _SheetMetalEdgeFlangeInput) -> str:
+    """Create a sheet metal edge flange via InsertSheetMetalEdgeFlange2."""
+    from sw_manufacturing import sheet_metal_edge_flange
+    def op():
+        _sw, model = _active_model_required()
+        feat = sheet_metal_edge_flange(model, params.length_mm / 1000.0, params.angle_deg, params.edge_index)
+        return {"status": "ok" if feat is not None else "error", "feature_created": feat is not None, "feature_name": getattr(feat, "Name", None) if feat else None}
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_sheet_metal_flat_pattern", title="Export Sheet Metal Flat Pattern DXF", annotations={"readOnlyHint": False, "destructiveHint": True})
+def solidworks_sheet_metal_flat_pattern_tool(params: _SheetMetalFlatPatternInput) -> str:
+    """Flatten sheet metal and export 2D DXF within allowed roots."""
+    from sw_manufacturing import sheet_metal_flat_pattern_dxf
+    def op():
+        _sw, model = _active_model_required()
+        return sheet_metal_flat_pattern_dxf(model, params.output_dxf_path)
+    return _run_locked(op, params.response_format)
 
 
 if __name__ == "__main__":

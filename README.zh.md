@@ -10,6 +10,11 @@
 - 插件包：`dsh-solidworks`，AGPL-3.0-only
 - 执行引擎：`solidworks-automation-skill` Python MCP 服务器（MIT，内嵌于 `vendor/`，见 `NOTICE`）
 - 英文文档：[README.md](./README.md)
+- **实机 Live Proof（SolidWorks 2026 SP4.1）**：[docs/live-proof/README.zh.md](docs/live-proof/README.zh.md) —— 钣金安装支架（`28575.72 mm³`、展开 DXF）与多零件轴系装配体（`49392.54 mm³`、0 干涉、2D 工程图 PDF）
+
+| 钣金安装支架 (D1) | 多零件轴系装配体 (D2) |
+| :---: | :---: |
+| ![钣金安装支架](docs/live-proof/case1_bracket_iso.png) | ![多零件轴系装配体](docs/live-proof/case2_assembly_iso.png) |
 
 ---
 
@@ -34,9 +39,9 @@
 | 复核流程 | 当前文档复核、排除已复核实体、STEP 导入、零部件替换 |
 | 诊断 | 环境体检、插件状态、工具清单、策略与权限诊断 |
 
-当前经 MCP 注册 **74 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。逐个工具的状态——已实现、已注册、自动化测试通过、真实 SolidWorks 通过、尚未验证——见 [docs/FEATURE_MATRIX.zh.md](docs/FEATURE_MATRIX.zh.md)。
+当前经 MCP 注册 **82 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。逐个工具的状态——已实现、已注册、自动化测试通过、真实 SolidWorks 通过、尚未验证——见 [docs/FEATURE_MATRIX.zh.md](docs/FEATURE_MATRIX.zh.md)。
 
-上面的能力列表并不是同等成熟。沿用自 v0.3.2 的 71 工具全量真机走查基线里，**74 个工具中 33 个 `verified`（其中 7 个只验证了主路径）、13 个 `failed`、24 个 `blocked`**（缺前置条件，例如无 Motion 许可、目标不是 ActiveDoc）。在 v0.5.0 针对 SolidWorks 2026 SP4.1 的定向真机复测中，**D-01（冷启动门禁与 `connect`）、D-02（`open_document` 切换 `ActiveDoc`）、D-03a/D-03b（装配组件归属与跨进程账本）、D-04（`shell` `VT_VOID`）、D-05（`list_edges`）、D-06（`chamfer`）、D-07（`pattern`）、D-08（`solidworks_add_coincident_mate` 装饰器）、D-10（`export_active` PDF 导出）、D-11（`interference_check` 空装配体）、以及 D-12（尺寸 `ICE` 映射）** 均已实机复测通过；**D-09、D-13（`pack_and_go`）与 `solidworks_revolve` 明确延后至 v0.5.0 处理**。依赖某个工具前先看矩阵里的 `Real SolidWorks` 列；返回成功只说明调用跑到结束，不代表几何一定正确。
+上面的能力列表并不是同等成熟。沿用自 v0.3.2 的 71 工具全量真机走查基线里，**82 个工具中 33 个 `verified`（其中 7 个只验证了主路径）、13 个 `failed`、24 个 `blocked`**（缺前置条件，例如无 Motion 许可、目标不是 ActiveDoc）。在 v0.5.0 针对 SolidWorks 2026 SP4.1 的定向真机复测中，**D-01（冷启动门禁与 `connect`）、D-02（`open_document` 切换 `ActiveDoc`）、D-03a/D-03b（装配组件归属与跨进程账本）、D-04（`shell` `VT_VOID`）、D-05（`list_edges`）、D-06（`chamfer`）、D-07（`pattern`）、D-08（`solidworks_add_coincident_mate` 装饰器）、D-10（`export_active` PDF 导出）、D-11（`interference_check` 空装配体）、以及 D-12（尺寸 `ICE` 映射）** 均已实机复测通过；**D-09、D-13（`pack_and_go`）与 `solidworks_revolve` 明确延后至 v0.5.0 处理**。依赖某个工具前先看矩阵里的 `Real SolidWorks` 列；返回成功只说明调用跑到结束，不代表几何一定正确。
 
 ## 运行要求
 
@@ -50,7 +55,7 @@
 
 DeepSeek Harness 是宿主应用：插件运行在它里面，无法替你安装它。如果你是从 DSH 插件目录来到这里的，说明宿主已经装好；否则请先装好 DeepSeek Harness，并确认 `dsh --version` 输出 `>=0.1.7-rc.2` 再继续。
 
-本项目只在 **SolidWorks 2026 SP4.1** 上做过真机验证。2020–2025 属于**标称兼容**：代码里没有版本门控，也没有这些版本的真机证据，见[当前状态](#当前状态)。
+本项目只在 **SolidWorks 2026 SP4.1** 上做过真机验证。其他版本属于**未验证**：代码里没有版本门控，也没有这些版本的真机证据，见[当前状态](#当前状态)。
 
 **兼容性自检（约 3 分钟）。** 在你自己的机器上：(1) 运行 `node bin/dsh-solidworks.js doctor --json`，确认 `solidworks.installed` 为 `true`；(2) 在 SolidWorks 里打开一个已知零件，依次调用 `solidworks_health_check` 与 `solidworks_mass_properties`；(3) 把返回的数字与 SolidWorks 里「评估 → 质量属性」显示的数值对照。三步都对得上，说明只读访问在你的版本上可用；第 2 步或第 3 步失败，就把你的版本当作未验证，而不是默认它能用。
 
@@ -69,7 +74,7 @@ npm run doctor
 
 | 模式 | 行为 |
 | :--- | :--- |
-| `read-only`（默认） | 只发布读取与分析类工具（74 个中的 22 个）。创建/修改/保存/导出类工具不下发，无法调用。 |
+| `read-only`（默认） | 只发布读取与分析类工具（82 个中的 22 个）。创建/修改/保存/导出类工具不下发，无法调用。 |
 | `standard` | 发布建模类工具；保存、关闭、导出等破坏性工具仍然不下发。 |
 | `full` | 破坏性工具可调用，且每次高风险调用都需要宿主应用侧的人工确认。 |
 
@@ -84,10 +89,10 @@ npm run doctor
 
 | 项目 | 状态 |
 | :--- | :--- |
-| 当前版本 | **v0.5.0**（`package.json`，74 个 MCP 工具 + 3 个宿主元工具；完成 D-09、D-13、D-14、`solidworks_revolve`（`0.0000%` 体积误差）、同心配合、2D 工程图出图、FeatureGraph IR 执行/回滚与 Stage 5 实机闭环） |
+| 当前版本 | **v0.5.0**（`package.json`，82 个 MCP 工具 + 3 个宿主元工具；完成 D-09、D-13、D-14、`solidworks_revolve`（`0.0000%` 体积误差）、同心配合、2D 工程图出图、FeatureGraph IR 执行/回滚与 Stage 5 实机闭环） |
 | DSH 插件目录 | 当前线上目录指向 **v0.3.2**（PR #16343 于 2026-11-17 合并）；v0.5.0 目录更新 PR 待发布后提交 |
 | 真机验证 | Windows 11 x64 + SolidWorks 2026 SP4.1：含 v0.5.0 实机复测项与沿用 v0.3.2 全量基线，见 [docs/verification.zh.md](docs/verification.zh.md) |
-| SolidWorks 2020–2025 | **未验证**——仅为标称兼容，代码中无版本门控 |
+| Other SolidWorks versions (unverified) | **未验证**——仅为标称兼容，代码中无版本门控 |
 | 自动化测试 | `npm run test:all`：204 项断言，覆盖 20 个套件，另有 45 个 Python 套件（341 个用例）；具体见 [docs/verification.zh.md](docs/verification.zh.md) |
 | 工程图 / DFM / FEA / 运动 | 已注册工具，但真机验证深度不如零件建模 |
 | Mock 覆盖 | fake-COM 层只覆盖策略、schema 与错误路径，不代表真实 SolidWorks 行为 |
