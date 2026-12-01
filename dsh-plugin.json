@@ -3,7 +3,7 @@
   "manifestVersion": "0.15",
   "id": "dsh-solidworks.solidworks",
   "name": "dsh-solidworks",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "license": "AGPL-3.0-only",
   "facets": {
     "host": {
@@ -140,6 +140,7 @@
           "solidworks_plan_multi_schemes",
           "solidworks_optimize_feature_tree",
           "solidworks_inspect_cad_quality",
+        "solidworks_extract_brep_graph",
           "solidworks_extrude_cut",
           "solidworks_rib",
           "solidworks_hole_wizard",

@@ -1,0 +1,30 @@
+{
+  "schema_version": "0.6.0",
+  "templates": [
+    {
+      "id": "flange_bearing_housing",
+      "name": "法兰轴承座",
+      "parameters": {"outer_dia_mm": 80.0, "bore_dia_mm": 30.0, "thickness_mm": 15.0, "bolt_pcd_mm": 60.0}
+    },
+    {
+      "id": "stepped_drive_shaft",
+      "name": "阶梯传动轴",
+      "parameters": {"d1_mm": 20.0, "l1_mm": 30.0, "d2_mm": 14.0, "l2_mm": 30.0, "chamfer_mm": 1.0}
+    },
+    {
+      "id": "l_mounting_bracket",
+      "name": "L型安装支架",
+      "parameters": {"width_mm": 50.0, "height_mm": 35.0, "wall_mm": 5.0, "rib_thickness_mm": 5.0}
+    },
+    {
+      "id": "sheet_metal_enclosure_tray",
+      "name": "钣金折弯托盘",
+      "parameters": {"length_mm": 120.0, "width_mm": 80.0, "thickness_mm": 2.0, "bend_radius_mm": 2.0}
+    },
+    {
+      "id": "manifold_valve_block",
+      "name": "液压阀块多孔基体",
+      "parameters": {"x_mm": 80.0, "y_mm": 50.0, "z_mm": 40.0, "port_dia_mm": 6.6}
+    }
+  ]
+}
