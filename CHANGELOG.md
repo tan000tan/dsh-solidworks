@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Upgrades the registry to **83 MCP tools + 3 host meta-tools** (86 declared tools: 23 read, 33 write, 27 high).
 
 ### Added
-- **Phase 1 (Fast-Path & Guards)**: C# `.NET 8.0` Named Pipe fast-path scaffold (`native/SwFastPathAddin/`), `CSharpPipeBackend` with transparent `LocalComBackend` fallback (`sw_backend.py`), `SystemOptionGuard` crash-recovery journal (`.dsh-sw-guard.json`), and `SessionHealthMonitor` (`sw_guard.py`).
+- **Phase 1 (Fast-Path & Guards)**: C# `.NET 8.0` out-of-process Early-Bound Named Pipe Proxy scaffold (`native/SwFastPathAddin/`, distinct from in-process `sw_addin_host.py`), `CSharpPipeBackend` with transparent `LocalComBackend` fallback (`sw_backend.py`), `SystemOptionGuard` crash-recovery journal (`sw-guard.json`), and `SessionHealthMonitor` (`sw_guard.py`).
 - **Phase 2 (Topology-Aware B-Rep)**: `solidworks_extract_brep_graph` face-edge adjacency graph, zero-index semantic face selection (`select_face_by_semantics`), and STEP feature recognition (`sw_brep.py`), verified on SolidWorks 2026 SP4.1.
 - **Phase 3 (Symbolic IR 2.0 & DFM)**: `EquationMgr` global parameter linking (`apply_equations_to_model`) and pre-execution DFM static checker (`preflight_dfm_and_constraints` in `sw_symbolic_dfm.py`).
 - **Phase 4 (Self-Healing & Templates)**: `SelfHealingCadLoop` 3-round auto-rollback healing loop (`sw_self_heal.py`) and 5 parameterized industrial part templates (`industrial_templates.json`).

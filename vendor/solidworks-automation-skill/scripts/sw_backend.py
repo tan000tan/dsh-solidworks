@@ -12,7 +12,14 @@
 """
 from __future__ import annotations
 
+import os
+import sys
 import threading
+
+if __name__ == "sw_backend" and "scripts.sw_backend" not in sys.modules:
+    sys.modules["scripts.sw_backend"] = sys.modules[__name__]
+elif __name__ == "scripts.sw_backend" and "sw_backend" not in sys.modules:
+    sys.modules["sw_backend"] = sys.modules[__name__]
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -82,11 +89,12 @@ class LocalComBackend(SolidWorksBackend):
 
 
 class CSharpPipeBackend(SolidWorksBackend):
-    """C# 进程内 Named Pipe 快路径后端（阶段 1.1）。
+    """C# 独立进程早绑定 Named Pipe 代理后端（Early-Bound Named Pipe Proxy，阶段 1.1）。
 
-    当本机命名管道（默认 ``\\\\.\\pipe\\dsh_sw_fastpath``）可用时，优先通过命名管道
-    执行高频只读拓扑/边面查询；当管道未连接或遇到未下沉的接口时，无缝透明回退到
-    ``LocalComBackend``，确保 100% 向后兼容。
+    对应 ``native/SwFastPathAddin/`` 独立进程早绑定代理（区别于进程内 ``ISwAddin`` 宿主
+    ``sw_addin_host.py``）。当本机命名管道（默认 ``\\\\.\\pipe\\dsh_sw_fastpath``）
+    可用时，优先通过命名管道执行高频只读拓扑/边面查询；当管道未连接或遇到未下沉的接口
+    时，无缝透明回退到 ``LocalComBackend``，确保 100% 向后兼容。
     """
 
     name = "csharp-pipe"
@@ -99,10 +107,17 @@ class CSharpPipeBackend(SolidWorksBackend):
         self.pipe_name = pipe_name
         self._fallback = fallback or LocalComBackend()
 
+    def bind_connector(self, fn: Callable[..., Tuple[Any, Any]]) -> None:
+        """透传连接函数至回退后端，保持与服务端 ``connect_solidworks`` 打桩兼容。"""
+        self._fallback.bind_connector(fn)
+
     def is_pipe_available(self) -> bool:
+        if os.name != "nt":
+            return False
         try:
-            with open(self.pipe_name, "r+b", buffering=0):
-                return True
+            import ctypes
+
+            return bool(ctypes.windll.kernel32.WaitNamedPipeW(self.pipe_name, 50))
         except Exception:
             return False
 
@@ -142,11 +157,15 @@ _active_backend: Optional[SolidWorksBackend] = None
 
 
 def get_backend() -> SolidWorksBackend:
-    """返回当前后端；未设置时惰性创建默认 ``LocalComBackend``。"""
+    """返回当前后端；未设置时按 ``DSH_SW_BACKEND`` 受控惰性创建（默认 ``LocalComBackend``）。"""
     global _active_backend
     with _registry_lock:
         if _active_backend is None:
-            _active_backend = LocalComBackend()
+            mode = os.environ.get("DSH_SW_BACKEND", "com").strip().lower()
+            if mode in {"auto", "pipe"}:
+                _active_backend = CSharpPipeBackend(fallback=LocalComBackend())
+            else:
+                _active_backend = LocalComBackend()
         return _active_backend
 
 

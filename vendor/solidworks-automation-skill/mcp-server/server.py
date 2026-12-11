@@ -170,9 +170,14 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 
+from scripts.sw_guard import SessionHealthMonitor  # noqa: E402
+
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
+
+_SESSION_HEALTH = SessionHealthMonitor()
+_LAST_SW_INSTANCE_KEY: Optional[tuple] = None
 
 
 
@@ -2786,12 +2791,13 @@ _atexit.register(_couninitialize)
 def _backend_connect(**kwargs):
     """经 SolidWorksBackend 抽象建立连接（阶段 C1）。
 
-    默认 LocalComBackend 绑定本模块命名空间里的 connect_solidworks（保持既有行为与可 patch 性）；
-    注入其他后端（Mock / 远程 / 进程内）时直接走 backend.connect。
+    支持 ``bind_connector`` 的后端（如 ``LocalComBackend`` 与 ``CSharpPipeBackend``）
+    会绑定本模块命名空间里的 ``connect_solidworks``（保持既有行为与可 patch 性）；
+    注入其他后端（Mock / 远程）时直接走 ``backend.connect``。
     """
-    from scripts.sw_backend import LocalComBackend, get_backend
+    from scripts.sw_backend import get_backend
     backend = get_backend()
-    if isinstance(backend, LocalComBackend):
+    if hasattr(backend, "bind_connector"):
         backend.bind_connector(lambda **kw: connect_solidworks(**kw))
     return backend.connect(**kwargs)
 
@@ -3093,6 +3099,46 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
 
 
 
+_CONNECTION_PRECHECK_ERROR_CODES = frozenset({
+    "SW_LAUNCH_PROHIBITED",
+    "SW_LAUNCH_FAILED",
+    "SW_INSTANCE_NOT_READY",
+    "SW_PROCESS_STATE_UNAVAILABLE",
+    "SW_TARGET_PID_MISMATCH",
+    "SW_INVALID_TARGET_PID",
+    "SW_VERSION_MISMATCH",
+    "SW_NO_INSTANCE",
+    "SW_MUTEX",
+    "SW_MUTEX_TIMEOUT",
+    "SW_MUTEX_BUSY",
+})
+
+
+def _is_connection_precheck_error_payload(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    err_type = payload.get("error_type")
+    err_code = str(payload.get("error_code") or "")
+    return err_type == "SolidWorksConnectionError" or err_code in _CONNECTION_PRECHECK_ERROR_CODES
+
+
+def _sync_session_health_instance() -> None:
+    global _LAST_SW_INSTANCE_KEY
+    sw_connect_mod = sys.modules.get("scripts.sw_connect") or sys.modules.get("sw_connect")
+    if sw_connect_mod is None:
+        return
+    inst = getattr(sw_connect_mod, "_LAST_CONNECTED_INSTANCE", None)
+    if not isinstance(inst, dict):
+        return
+    pid = inst.get("pid")
+    if not pid:
+        return
+    current_key = (pid, inst.get("create_time"))
+    if _LAST_SW_INSTANCE_KEY is not None and current_key != _LAST_SW_INSTANCE_KEY:
+        _SESSION_HEALTH.reset()
+    _LAST_SW_INSTANCE_KEY = current_key
+
+
 def _run_locked(operation, response_format: ResponseFormat, load_automation: bool = True,
 
                 timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
@@ -3195,6 +3241,9 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
 
 
 
+        track_health = bool(load_automation and requires_lock)
+        com_t0 = time.perf_counter() if track_health else 0.0
+
         if load_automation and worker is not None and not is_on_worker_thread:
 
             with redirect_stdout(sys.stderr):
@@ -3210,6 +3259,10 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
                     payload = operation()
 
         payload = normalize_tool_payload(payload)
+
+        if track_health and not _is_connection_precheck_error_payload(payload):
+            _sync_session_health_instance()
+            _SESSION_HEALTH.record((time.perf_counter() - com_t0) * 1000.0)
 
         if payload.get("status") not in {"error", "failed", "fail", "blocked"}:
 
@@ -3987,6 +4040,8 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
 
             "active_document": _model_summary(model) if model else None,
 
+            "session_health": _SESSION_HEALTH.status(),
+
         }
 
 
@@ -4093,6 +4148,8 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
             "checks": checks,
 
             "issues": issues,
+
+            "session_health": _SESSION_HEALTH.status(),
 
         }
 
@@ -4508,6 +4565,8 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
             "probe": probe,
 
             "next_step": next_step,
+
+            "session_health": _SESSION_HEALTH.status(),
 
         }
 

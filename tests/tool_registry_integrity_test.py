@@ -126,8 +126,8 @@ class ToolRegistryIntegrityTest(unittest.TestCase):
 
     def test_r5_decorator_count_plausible(self) -> None:
         """R5: guard against a truncated or double-spaced merge losing tools."""
-        self.assertGreaterEqual(len(self.bindings), 60, "suspiciously few decorators")
-        self.assertLessEqual(len(self.bindings), 80, "suspiciously many decorators")
+        self.assertGreaterEqual(len(self.bindings), 75, "suspiciously few decorators")
+        self.assertLessEqual(len(self.bindings), 120, "suspiciously many decorators")
         print(f"[R5] decorator count within expected band: {len(self.bindings)}")
 
 
