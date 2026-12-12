@@ -4807,7 +4807,33 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
         )
 
         if params.self_heal:
-            from scripts.sw_self_heal import execute_graph_with_self_healing
+            from scripts.sw_self_heal import _cleanup_residual_features, execute_graph_with_self_healing
+
+            def _get_active_model():
+                try:
+                    _sw, active_model = _active_model_required()
+                    return active_model
+                except Exception:
+                    return None
+
+            def _rollback_failed_round(target_model, exec_dict):
+                if bool((exec_dict or {}).get("rollback_occurred")):
+                    return
+                created_doc_info = (exec_dict or {}).get("created_document") or {}
+                if bool(created_doc_info.get("is_newly_created")):
+                    doc_title = str(created_doc_info.get("title") or "")
+                    try:
+                        sw_app, active_doc = _active_model_required()
+                        if not doc_title and active_doc is not None and callable(getattr(active_doc, "GetTitle", None)):
+                            doc_title = str(active_doc.GetTitle() or "")
+                        if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
+                            sw_app.CloseDoc(doc_title)
+                            return
+                    except Exception:
+                        pass
+                created_features = list((exec_dict or {}).get("created_features") or [])
+                if target_model is not None and created_features:
+                    _cleanup_residual_features(target_model, created_features)
 
             return execute_graph_with_self_healing(
                 executor=executor,
@@ -4818,6 +4844,8 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                 preflight_dfm=params.preflight_dfm,
                 apply_equations=params.apply_equations,
                 review_output_dir=review_dir,
+                active_model_getter=_get_active_model,
+                rollback_fn=_rollback_failed_round,
             )
 
         result = executor.execute(

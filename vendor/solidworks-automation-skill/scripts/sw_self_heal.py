@@ -146,6 +146,48 @@ def default_graph_adjust_fn(
     return updated
 
 
+def _cleanup_residual_features(target_model: Any, feature_names: List[str]) -> int:
+    """在评审失败且执行器未自动回滚时，逆序清理本轮残留特征并重建文档。"""
+    if target_model is None or not feature_names:
+        return 0
+    cleaned = 0
+    for fname in reversed(list(feature_names)):
+        if not fname:
+            continue
+        try:
+            feat_fn = getattr(target_model, "FeatureByName", None)
+            feat = feat_fn(fname) if callable(feat_fn) else None
+            if feat is not None and callable(getattr(feat, "Select2", None)):
+                feat.Select2(False, 0)
+            else:
+                ext = getattr(target_model, "Extension", None)
+                if ext is not None and callable(getattr(ext, "SelectByID2", None)):
+                    ext.SelectByID2(fname, "BODYFEATURE", 0.0, 0.0, 0.0, False, 0, None, 0)
+            del_ok = False
+            ext = getattr(target_model, "Extension", None)
+            if ext is not None and callable(getattr(ext, "DeleteSelection2", None)):
+                try:
+                    del_ok = bool(ext.DeleteSelection2(0))
+                except Exception:
+                    del_ok = False
+            if not del_ok and callable(getattr(target_model, "EditDelete", None)):
+                del_ok = bool(target_model.EditDelete())
+            if del_ok:
+                cleaned += 1
+        except Exception:
+            continue
+    try:
+        if callable(getattr(target_model, "ForceRebuild3", None)):
+            target_model.ForceRebuild3(False)
+        elif callable(getattr(target_model, "EditRebuild3", None)):
+            target_model.EditRebuild3()
+        if callable(getattr(target_model, "ClearSelection2", None)):
+            target_model.ClearSelection2(True)
+    except Exception:
+        pass
+    return cleaned
+
+
 def execute_graph_with_self_healing(
     executor: Any,
     graph_dict: Dict[str, Any],
@@ -157,19 +199,53 @@ def execute_graph_with_self_healing(
     review_output_dir: Optional[str] = None,
     review_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     adjust_fn: Optional[Callable[[Dict[str, Any], int, str], Dict[str, Any]]] = None,
+    active_model_getter: Optional[Callable[[], Any]] = None,
+    rollback_fn: Optional[Callable[..., None]] = None,
 ) -> Dict[str, Any]:
     """
     高层自愈编排器：
     - 当 model_doc is None 时，每轮由 executor.execute(..., model_doc=None) 独立新建文档，绝不复用已关闭句柄；
-    - 当 model_doc 为外部文档时，依赖 CADTaskRollbackManager 清理该轮全部特征后重试；
+      若单轮成功并保留活动文档或提供 active_model_getter，视觉评审可获取该活跃模型句柄；
+    - 当 review_fn 失败或单轮未自动清理时，触发回滚回调/特征清理/关闭新建失败文档后再进入下一轮；
     - 可选接入多视角视觉评审 sw_review.run_review 或外部注入 review_fn。
     """
     loop = SelfHealingCadLoop(max_rounds=max_rounds)
     effective_adjust = adjust_fn or default_graph_adjust_fn
     last_exec_dict: Dict[str, Any] = {}
+    last_exec_obj: Any = None
+    last_active_model: Any = model_doc
+
+    def _resolve_active_model() -> Any:
+        if model_doc is not None:
+            return model_doc
+        if last_exec_obj is not None:
+            cand = getattr(last_exec_obj, "model_doc", None)
+            if cand is not None:
+                return cand
+        cand = getattr(executor, "last_model_doc", None)
+        if cand is not None:
+            return cand
+        if callable(active_model_getter):
+            try:
+                cand = active_model_getter()
+                if cand is not None:
+                    return cand
+            except Exception:
+                pass
+        sw_app = getattr(executor, "_sw_app", None)
+        if sw_app is not None:
+            try:
+                active = getattr(sw_app, "ActiveDoc", None)
+                if callable(active):
+                    active = active()
+                if active is not None:
+                    return active
+            except Exception:
+                pass
+        return None
 
     def _exec_round(curr_graph: Dict[str, Any]) -> Dict[str, Any]:
-        nonlocal last_exec_dict
+        nonlocal last_exec_dict, last_exec_obj, last_active_model
         exec_res = executor.execute(
             graph_input=curr_graph,
             output_part_path=output_part_path,
@@ -179,8 +255,10 @@ def execute_graph_with_self_healing(
             preflight_dfm=preflight_dfm,
             apply_equations=apply_equations,
         )
+        last_exec_obj = exec_res
         as_dict = exec_res.to_dict() if hasattr(exec_res, "to_dict") else dict(exec_res)
         last_exec_dict = as_dict
+        last_active_model = _resolve_active_model()
 
         mp = as_dict.get("mass_properties") or {}
         raw_vol = mp.get("volume_mm3", mp.get("volume", 0.0))
@@ -210,14 +288,50 @@ def execute_graph_with_self_healing(
         }
 
     def _rollback_round() -> None:
-        # 新建文档由 executor 的 CADTaskRollbackManager 在失败时自动关闭；
-        # 外部文档同样依赖 executor 的特征回滚（含脏特征差集）。
+        nonlocal last_active_model
+        target_model = last_active_model if last_active_model is not None else _resolve_active_model()
+        if callable(rollback_fn):
+            try:
+                rollback_fn(target_model, last_exec_dict)
+            except TypeError:
+                rollback_fn()
+            if model_doc is None:
+                last_active_model = None
+            return None
+
+        # 若本轮执行器未自动回滚（例如建模成功但视觉评审失败），主动清理残留文档或特征
+        if not bool(last_exec_dict.get("rollback_occurred")):
+            created_doc_info = last_exec_dict.get("created_document") or {}
+            is_newly_created = bool(created_doc_info.get("is_newly_created"))
+            doc_closed = False
+            if model_doc is None and is_newly_created:
+                sw_app = getattr(executor, "_sw_app", None)
+                doc_title = str(created_doc_info.get("title") or "")
+                if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
+                    try:
+                        doc_title = str(target_model.GetTitle() or "")
+                    except Exception:
+                        doc_title = ""
+                if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
+                    try:
+                        sw_app.CloseDoc(doc_title)
+                        doc_closed = True
+                    except Exception:
+                        doc_closed = False
+
+            if not doc_closed and target_model is not None:
+                created_features = list(last_exec_dict.get("created_features") or [])
+                if created_features:
+                    _cleanup_residual_features(target_model, created_features)
+
+        if model_doc is None:
+            last_active_model = None
         return None
 
     effective_review_fn = review_fn
     if effective_review_fn is None and review_output_dir:
         def _run_sw_review(round_res: Dict[str, Any]) -> Dict[str, Any]:
-            target_model = model_doc
+            target_model = last_active_model if last_active_model is not None else _resolve_active_model()
             if target_model is None:
                 return {"ok": True, "skipped": True, "reason": "no_active_model_handle"}
             try:

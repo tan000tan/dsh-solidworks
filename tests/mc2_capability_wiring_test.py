@@ -197,6 +197,64 @@ class TestM2SymbolicDfmAndExecutorDispatch(unittest.TestCase):
         eq_mgr.Delete.assert_called_once_with(0)
         self.assertEqual(eq_mgr.Add2.call_count, 2)
 
+    def test_p0_1_apply_equations_multi_update_descending_delete_no_index_shift(self):
+        class StatefulEquationMgr:
+            def __init__(self, initial):
+                self.items = list(initial)
+                self.delete_calls = []
+
+            def GetCount(self):
+                return len(self.items)
+
+            def Equation(self, idx):
+                return self.items[idx]
+
+            def Delete(self, idx):
+                self.delete_calls.append(idx)
+                self.items.pop(idx)
+
+            def Add2(self, _idx, line, _solve):
+                self.items.append(line)
+
+            def EvaluateAll(self):
+                return 0
+
+        eq_mgr = StatefulEquationMgr(['"width" = 50', '"keep_me" = 10', '"height" = 40', '"wall" = 5'])
+        model = mock.MagicMock()
+        model.GetEquationMgr.return_value = eq_mgr
+
+        res = sw_symbolic_dfm.apply_equations_to_model(
+            model,
+            {"width": 120, "height": 80, "wall": 8, "depth": '"width" * 0.5'},
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["updated_count"], 3)
+        self.assertEqual(res["added_count"], 1)
+        # 必须按索引降序删除（3 -> 2 -> 0），避免索引前移删错 "keep_me" 或刚新增的方程
+        self.assertEqual(eq_mgr.delete_calls, [3, 2, 0])
+        self.assertEqual(
+            eq_mgr.items,
+            ['"keep_me" = 10', '"width" = 120', '"height" = 80', '"wall" = 8', '"depth" = "width" * 0.5'],
+        )
+
+    def test_p0_2_symbolic_evaluator_blocks_chained_power_overflow_and_deep_ast(self):
+        # 链式幂运算触发指数爆炸 -> 必须安全转为 ValueError，不得抛出未捕获 OverflowError
+        with self.assertRaises(ValueError):
+            sw_symbolic_dfm.evaluate_symbolic_expression("((9 ** 16) ** 16) ** 16", {})
+        # 超长表达式
+        long_expr = "1 + " * 200 + "1"
+        with self.assertRaises(ValueError):
+            sw_symbolic_dfm.evaluate_symbolic_expression(long_expr, {})
+        # 超深嵌套表达式 -> 必须安全转为 ValueError，不得抛出 RecursionError
+        deep_expr = "abs(" * 30 + "1" + ")" * 30
+        with self.assertRaises(ValueError):
+            sw_symbolic_dfm.evaluate_symbolic_expression(deep_expr, {})
+        # 节点总数超限（长度 <= 512 但 AST 节点 > 128）
+        many_nodes_expr = "+".join(["1"] * 75)
+        self.assertLessEqual(len(many_nodes_expr), 512)
+        with self.assertRaises(ValueError):
+            sw_symbolic_dfm.evaluate_symbolic_expression(many_nodes_expr, {})
+
     def test_preflight_dfm_handles_symbolic_and_meter_keys(self):
         nodes = [
             {"id": "n1", "type": "extrude_cut", "parameters": {"depth_m": '"d" / 1000.0', "hole_dia_m": 0.0005}},
@@ -435,6 +493,141 @@ class TestM3SelfHealTemplatesAndSandbox(unittest.TestCase):
             with mock.patch("sw_symbolic_dfm.apply_equations_to_model", return_value={"status": "ok", "equation_count": 1}):
                 eq_raw = server.solidworks_apply_equations_tool(server._ApplyEquationsInput(equations={"w": 50}))
                 self.assertEqual(json.loads(eq_raw)["status"], "ok")
+
+    def test_p0_3_l_mounting_bracket_has_base_vertical_and_rib_chain_passing_dfm(self):
+        graph_dict = sw_symbolic_dfm.build_template_feature_graph("l_mounting_bracket")
+        self.assertEqual(graph_dict["dfm_preflight"]["error_count"], 0)
+        nodes = graph_dict["nodes"]
+        for req_id in ("sk_base", "boss_base", "sk_vertical", "boss_vertical", "sk_rib", "rib_support"):
+            self.assertIn(req_id, nodes)
+        self.assertEqual(nodes["sk_vertical"]["name"], "Sketch_Vertical")
+        self.assertEqual(nodes["boss_vertical"]["name"], "Boss_Vertical")
+        self.assertEqual(nodes["sk_vertical"]["depends_on"], ["boss_base"])
+        self.assertEqual(nodes["boss_vertical"]["depends_on"], ["sk_vertical"])
+        self.assertEqual(nodes["sk_rib"]["depends_on"], ["boss_vertical"])
+        ir = feature_graph_ir.compile_feature_graph_from_dict(graph_dict)
+        order = [n.id for n in ir.topological_sort()]
+        self.assertLess(order.index("boss_base"), order.index("boss_vertical"))
+        self.assertLess(order.index("boss_vertical"), order.index("sk_rib"))
+        self.assertLess(order.index("sk_rib"), order.index("rib_support"))
+
+    def test_p0_4_self_heal_visual_review_gets_handle_and_rolls_back_on_review_fail(self):
+        # 场景 A：通过 server.solidworks_execute_feature_graph (self_heal=True + run_visual_review=True)
+        # 验证 active_model_getter 拿到活跃模型句柄，且第 1 轮视觉评审失败后关闭失败新建文档再进入第 2 轮
+        with tempfile.TemporaryDirectory() as td:
+            allowed = Path(td) / "allowed"
+            allowed.mkdir()
+            rev_dir = allowed / "rev"
+
+            fake_sw = mock.MagicMock()
+            fake_model_r1 = mock.MagicMock()
+            fake_model_r1.GetTitle.return_value = "Part_R1"
+            fake_model_r2 = mock.MagicMock()
+            fake_model_r2.GetTitle.return_value = "Part_R2"
+            active_models = [fake_model_r1, fake_model_r2]
+            exec_round = {"n": 0}
+            review_seen_models = []
+
+            class FakeServerExecutor:
+                def __init__(self, **_kwargs):
+                    pass
+
+                def execute(self, graph_input, **_kwargs):
+                    exec_round["n"] += 1
+                    idx = exec_round["n"]
+                    return {
+                        "success": True,
+                        "status": "COMPLETED",
+                        "rollback_occurred": False,
+                        "created_document": {"title": f"Part_R{idx}", "is_newly_created": True},
+                        "created_features": ["Boss1", "Fillet1"],
+                        "mass_properties": {"volume_mm3": 2500.0},
+                        "diagnostics": {},
+                    }
+
+            def fake_active_required():
+                idx = max(0, min(exec_round["n"] - 1, len(active_models) - 1))
+                return fake_sw, active_models[idx]
+
+            def fake_run_review(target_model, _out_dir, basename="review"):
+                review_seen_models.append(target_model)
+                if len(review_seen_models) == 1:
+                    return {"status": "fail", "summary": "fillet seam defect"}, str(rev_dir / f"{basename}_r1.json")
+                return {"status": "ok", "summary": "clean"}, str(rev_dir / f"{basename}_r2.json")
+
+            g = {
+                "graph_id": "p04_visual",
+                "target_part_name": "p04_part",
+                "nodes": {"f1": {"type": "fillet", "name": "F1", "parameters": {"radius_mm": 6.0}, "depends_on": []}},
+            }
+            with (
+                mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([str(allowed)])}, clear=False),
+                mock.patch.object(server, "_active_model_required", side_effect=fake_active_required),
+                mock.patch("scripts.cad_graph_executor.CADGraphExecutor", FakeServerExecutor),
+                mock.patch("scripts.sw_review.run_review", side_effect=fake_run_review),
+            ):
+                raw = server.solidworks_execute_feature_graph(
+                    server.FeatureGraphExecuteInput(
+                        graph=g,
+                        self_heal=True,
+                        max_heal_rounds=3,
+                        run_visual_review=True,
+                        review_output_dir=str(rev_dir),
+                    )
+                )
+            payload = json.loads(raw)
+            self.assertEqual(payload["status"], "healed")
+            self.assertEqual(payload["rounds"], 2)
+            self.assertEqual(review_seen_models, [fake_model_r1, fake_model_r2])
+            fake_sw.CloseDoc.assert_called_once_with("Part_R1")
+
+        # 场景 B：外部已有文档 model_doc 在视觉评审失败后逆序清理残留特征再进入下一轮
+        ext_model = mock.MagicMock()
+        deleted_features = []
+
+        def fake_feat_by_name(fname):
+            feat = mock.MagicMock()
+            feat.Select2.side_effect = lambda *_a: deleted_features.append(fname) or True
+            return feat
+
+        ext_model.FeatureByName.side_effect = fake_feat_by_name
+        ext_model.Extension.DeleteSelection2.return_value = True
+
+        class FakeExtExecutor:
+            def __init__(self):
+                self.calls = 0
+
+            def execute(self, graph_input, model_doc=None, **_kwargs):
+                self.calls += 1
+                return {
+                    "success": True,
+                    "status": "COMPLETED",
+                    "rollback_occurred": False,
+                    "created_document": {"title": "ExtPart", "is_newly_created": False},
+                    "created_features": ["Sketch1", "Boss1", "Fillet1"],
+                    "mass_properties": {"volume_mm3": 3000.0},
+                    "diagnostics": {},
+                }
+
+        review_attempts = {"n": 0}
+
+        def ext_review_fn(_res):
+            review_attempts["n"] += 1
+            if review_attempts["n"] == 1:
+                return {"ok": False, "error": "fillet visual defect"}
+            return {"ok": True, "summary": "pass"}
+
+        out_ext = sw_self_heal.execute_graph_with_self_healing(
+            FakeExtExecutor(),
+            {"graph_id": "p04_ext", "nodes": {"f1": {"type": "fillet", "name": "F1", "parameters": {"radius_mm": 8.0}}}},
+            max_rounds=3,
+            model_doc=ext_model,
+            review_fn=ext_review_fn,
+        )
+        self.assertEqual(out_ext["status"], "healed")
+        self.assertEqual(out_ext["rounds"], 2)
+        self.assertEqual(deleted_features, ["Fillet1", "Boss1", "Sketch1"])
+        ext_model.ForceRebuild3.assert_called_once_with(False)
 
 
 if __name__ == "__main__":

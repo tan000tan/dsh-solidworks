@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import math
 import operator
 import re
 from dataclasses import dataclass
@@ -43,11 +44,29 @@ _ALLOWED_FUNCS = {
 
 _QUOTED_VAR_RE = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
 _MAX_EXPONENT = 16
+_MAX_EXPR_LENGTH = 512
+_MAX_AST_NODES = 128
+_MAX_AST_DEPTH = 24
 
 
 def _preprocess_solidworks_expr(expr: str) -> str:
     """将 SolidWorks 风格双引号变量引用（如 \"width\" * 0.5）转为标准标识符。"""
     return _QUOTED_VAR_RE.sub(r"\1", expr.strip())
+
+
+def _validate_ast_limits(tree: ast.AST, expr: str) -> None:
+    """非递归校验 AST 节点总数与最大嵌套深度，防止超深递归或复杂度爆炸。"""
+    node_count = 0
+    stack: List[Tuple[ast.AST, int]] = [(tree, 0)]
+    while stack:
+        current, depth = stack.pop()
+        node_count += 1
+        if node_count > _MAX_AST_NODES:
+            raise ValueError(f"符号表达式 AST 节点数超限（上限 {_MAX_AST_NODES}）: '{expr[:64]}'")
+        if depth > _MAX_AST_DEPTH:
+            raise ValueError(f"符号表达式嵌套深度超限（上限 {_MAX_AST_DEPTH}）: '{expr[:64]}'")
+        for child in ast.iter_child_nodes(current):
+            stack.append((child, depth + 1))
 
 
 def evaluate_symbolic_expression(
@@ -58,18 +77,28 @@ def evaluate_symbolic_expression(
     if isinstance(expr, bool):
         raise ValueError(f"符号表达式不支持布尔值: {expr!r}")
     if isinstance(expr, (int, float)):
-        return float(expr)
+        val = float(expr)
+        if not math.isfinite(val):
+            raise ValueError(f"符号表达式数值非法（非有限数）: {expr!r}")
+        return val
     if not isinstance(expr, str):
         raise ValueError(f"不支持的符号表达式类型: {type(expr).__name__}")
+
+    if len(expr) > _MAX_EXPR_LENGTH:
+        raise ValueError(f"符号表达式长度超限（上限 {_MAX_EXPR_LENGTH} 字符）")
 
     cleaned = _preprocess_solidworks_expr(expr)
     if not cleaned:
         raise ValueError("符号表达式不能为空")
+    if len(cleaned) > _MAX_EXPR_LENGTH:
+        raise ValueError(f"符号表达式长度超限（上限 {_MAX_EXPR_LENGTH} 字符）")
 
     try:
         tree = ast.parse(cleaned, mode="eval")
-    except SyntaxError as exc:
-        raise ValueError(f"符号表达式语法错误 '{expr}': {exc}") from exc
+    except (SyntaxError, RecursionError, MemoryError) as exc:
+        raise ValueError(f"符号表达式语法或嵌套错误 '{expr[:64]}': {exc}") from exc
+
+    _validate_ast_limits(tree, expr)
 
     scope = env or {}
 
@@ -79,11 +108,17 @@ def evaluate_symbolic_expression(
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
                 raise ValueError(f"不支持的常量类型: {node.value!r}")
-            return float(node.value)
+            val = float(node.value)
+            if not math.isfinite(val):
+                raise ValueError(f"不支持的非有限常量: {node.value!r}")
+            return val
         if isinstance(node, ast.Name):
             if node.id not in scope:
                 raise ValueError(f"未定义的符号变量: {node.id}")
-            return float(scope[node.id])
+            val = float(scope[node.id])
+            if not math.isfinite(val):
+                raise ValueError(f"符号变量数值非法（非有限数）: {node.id}")
+            return val
         if isinstance(node, ast.UnaryOp):
             op_fn = _ALLOWED_UNARY_OPS.get(type(node.op))
             if op_fn is None:
@@ -99,7 +134,10 @@ def evaluate_symbolic_expression(
                 raise ValueError(f"符号表达式除零错误: '{expr}'")
             if isinstance(node.op, ast.Pow) and abs(right) > _MAX_EXPONENT:
                 raise ValueError(f"符号表达式指数过大（上限 {_MAX_EXPONENT}）: '{expr}'")
-            return float(op_fn(left, right))
+            res = float(op_fn(left, right))
+            if not math.isfinite(res):
+                raise ValueError(f"符号表达式计算溢出（非有限数）: '{expr}'")
+            return res
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_FUNCS:
                 raise ValueError(f"不允许调用未授权函数: {ast.dump(node.func)}")
@@ -107,19 +145,33 @@ def evaluate_symbolic_expression(
                 raise ValueError("白名单函数不支持关键字参数")
             fn = _ALLOWED_FUNCS[node.func.id]
             args = [_eval_node(a) for a in node.args]
-            return float(fn(*args))
+            res = float(fn(*args))
+            if not math.isfinite(res):
+                raise ValueError(f"符号表达式函数结果溢出（非有限数）: '{expr}'")
+            return res
         raise ValueError(f"不支持的 AST 语法节点: {type(node).__name__}")
 
-    return _eval_node(tree)
+    try:
+        result = _eval_node(tree)
+    except ValueError:
+        raise
+    except (OverflowError, RecursionError, ArithmeticError, TypeError) as exc:
+        raise ValueError(f"符号表达式求值异常 '{expr[:64]}': {exc}") from exc
+
+    if not math.isfinite(result):
+        raise ValueError(f"符号表达式计算结果溢出（非有限数）: '{expr[:64]}'")
+    return result
 
 
 def _extract_referenced_names(expr: Any) -> List[str]:
-    if not isinstance(expr, str):
+    if not isinstance(expr, str) or len(expr) > _MAX_EXPR_LENGTH:
         return []
     cleaned = _preprocess_solidworks_expr(expr)
+    if not cleaned or len(cleaned) > _MAX_EXPR_LENGTH:
+        return []
     try:
         tree = ast.parse(cleaned, mode="eval")
-    except SyntaxError:
+    except (SyntaxError, RecursionError, MemoryError):
         return []
     names: List[str] = []
     for node in ast.walk(tree):
@@ -249,21 +301,28 @@ def apply_equations_to_model(model: Any, equations: Dict[str, Any]) -> Dict[str,
             except Exception:
                 continue
 
+    # 先收集所有待替换的旧方程索引并按降序删除，彻底避免前排删除导致后排索引前移错删
+    indices_to_delete: List[Tuple[int, str]] = [
+        (existing_index_by_name[name], name)
+        for name in equations
+        if name in existing_index_by_name
+    ]
+    deleted_names: set[str] = set()
+    for idx, name in sorted(indices_to_delete, key=lambda item: item[0], reverse=True):
+        try:
+            eq_mgr.Delete(idx)
+            deleted_names.add(name)
+        except Exception:
+            continue
+
     added: List[str] = []
     updated: List[str] = []
     for name, expr in equations.items():
         line = f'"{name}" = {expr}'
-        if name in existing_index_by_name:
-            idx = existing_index_by_name[name]
-            try:
-                eq_mgr.Delete(idx)
-                eq_mgr.Add2(-1, line, True)
-                updated.append(line)
-            except Exception:
-                eq_mgr.Add2(-1, line, True)
-                added.append(line)
+        eq_mgr.Add2(-1, line, True)
+        if name in deleted_names:
+            updated.append(line)
         else:
-            eq_mgr.Add2(-1, line, True)
             added.append(line)
 
     try:
@@ -471,18 +530,37 @@ def build_template_feature_graph(
                 "parameters": {"depth_m": '"wall" / 1000.0'},
                 "depends_on": ["sk_base"],
             },
+            "sk_vertical": {
+                "type": "sketch_2d",
+                "name": "Sketch_Vertical",
+                "parameters": {
+                    "plane": "Front Plane",
+                    "shape": "rectangle",
+                    "width_m": '"width" / 1000.0',
+                    "height_m": '"height" / 1000.0',
+                    "cx_m": 0.0,
+                    "cy_m": '("height" / 2.0) / 1000.0',
+                },
+                "depends_on": ["boss_base"],
+            },
+            "boss_vertical": {
+                "type": "extrude_boss",
+                "name": "Boss_Vertical",
+                "parameters": {"depth_m": '"wall" / 1000.0'},
+                "depends_on": ["sk_vertical"],
+            },
             "sk_rib": {
                 "type": "sketch_2d",
                 "name": "Sketch_Rib",
                 "parameters": {
                     "plane": "Right Plane",
                     "shape": "line",
-                    "x1_m": 0.0,
-                    "y1_m": '"wall" / 1000.0',
+                    "x1_m": '"wall" / 1000.0',
+                    "y1_m": '"height" / 1000.0',
                     "x2_m": '"width" / 2000.0',
-                    "y2_m": '"height" / 1000.0',
+                    "y2_m": '"wall" / 1000.0',
                 },
-                "depends_on": ["boss_base"],
+                "depends_on": ["boss_vertical"],
             },
             "rib_support": {
                 "type": "rib",
