@@ -74,6 +74,7 @@ class FeatureGraphIR(BaseModel):
     graph_id: str = Field(default="fg_default", description="图唯一标识")
     target_part_name: str = Field(default="part_1", description="目标零件名称")
     nodes: Dict[str, FeatureNode] = Field(default_factory=dict, description="节点字典: id -> FeatureNode")
+    equations: Dict[str, Any] = Field(default_factory=dict, description="符号化全局变量/公式字典")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="元数据")
 
     def add_node(self, node: FeatureNode) -> "FeatureGraphIR":
@@ -279,6 +280,7 @@ def compile_feature_graph_from_dict(data: Dict[str, Any]) -> FeatureGraphIR:
         graph_id=data.get("graph_id", "fg_default"),
         target_part_name=data.get("target_part_name", "part_1"),
         nodes=parsed_nodes,
+        equations=dict(data.get("equations") or {}),
         metadata=data.get("metadata", {}),
     )
     graph.validate_dag()

@@ -221,6 +221,38 @@ class ExecutionResult:
         }
 
 
+def _dim_m(params: Dict[str, Any], key_m: str, key_mm: str, default: Optional[float] = None) -> Optional[float]:
+    """统一兼容米键 (*_m) 与毫米键 (*_mm -> /1000.0)。"""
+    if key_m in params and params[key_m] is not None:
+        return float(params[key_m])
+    if key_mm in params and params[key_mm] is not None:
+        return float(params[key_mm]) / 1000.0
+    return default
+
+
+def _snapshot_feature_names(model: Any) -> Set[str]:
+    """采样当前模型特征树中的特征名集合，用于回滚脏特征差集捕获。"""
+    names: Set[str] = set()
+    if model is None:
+        return names
+    try:
+        feat = get_com_member(model, "FirstFeature", default=None)
+        seen = 0
+        while feat is not None and seen < 2000:
+            seen += 1
+            try:
+                fname = getattr(feat, "Name", None)
+                if isinstance(fname, str) and fname:
+                    names.add(fname)
+                next_fn = getattr(feat, "GetNextFeature", None)
+                feat = next_fn() if callable(next_fn) else None
+            except Exception:
+                break
+    except Exception:
+        pass
+    return names
+
+
 class CADGraphExecutor:
     """
     生产级 CAD 特征图执行引擎。
@@ -259,6 +291,8 @@ class CADGraphExecutor:
         model_doc: Optional[Any] = None,
         collect_metrics: bool = True,
         close_on_finish: bool = False,
+        preflight_dfm: bool = False,
+        apply_equations: bool = True,
     ) -> ExecutionResult:
         """
         统一外部执行入口。
@@ -285,6 +319,8 @@ class CADGraphExecutor:
                     model_doc=model_doc,
                     collect_metrics=collect_metrics,
                     close_on_finish=close_on_finish,
+                    preflight_dfm=preflight_dfm,
+                    apply_equations=apply_equations,
                 )
             )
 
@@ -295,6 +331,8 @@ class CADGraphExecutor:
             model_doc=model_doc,
             collect_metrics=collect_metrics,
             close_on_finish=close_on_finish,
+            preflight_dfm=preflight_dfm,
+            apply_equations=apply_equations,
         )
 
     def _execute_internal(
@@ -304,6 +342,8 @@ class CADGraphExecutor:
         model_doc: Optional[Any],
         collect_metrics: bool,
         close_on_finish: bool,
+        preflight_dfm: bool = False,
+        apply_equations: bool = True,
     ) -> ExecutionResult:
         """实际在 STA 线程中运行的执行主循环。"""
         task_id = f"graph_task_{ir_graph.graph_id}_{int(time.time()*1000)}"
@@ -338,6 +378,50 @@ class CADGraphExecutor:
         )
 
         try:
+            # 1.5 符号化表达式展开与可选 DFM 执行前静态预检
+            try:
+                from .sw_symbolic_dfm import (
+                    apply_equations_to_model,
+                    preflight_dfm_and_constraints,
+                    resolve_symbolic_parameters,
+                )
+            except ImportError:
+                from sw_symbolic_dfm import (
+                    apply_equations_to_model,
+                    preflight_dfm_and_constraints,
+                    resolve_symbolic_parameters,
+                )
+
+            node_dicts = [
+                {
+                    "id": nid,
+                    "type": n.type.value if hasattr(n.type, "value") else str(n.type),
+                    "name": n.name,
+                    "parameters": dict(n.parameters or {}),
+                    "depends_on": list(n.depends_on or []),
+                }
+                for nid, n in ir_graph.nodes.items()
+            ]
+            resolved_list, _resolved_env, _sym_findings = resolve_symbolic_parameters(
+                node_dicts,
+                equations=ir_graph.equations or None,
+            )
+            resolved_params_map: Dict[str, Dict[str, Any]] = {
+                item["id"]: dict(item.get("parameters") or {}) for item in resolved_list
+            }
+            self._resolved_params_map = resolved_params_map
+            if preflight_dfm:
+                dfm_res = preflight_dfm_and_constraints(
+                    node_dicts,
+                    equations=ir_graph.equations or None,
+                )
+                result.diagnostics["dfm_preflight"] = dfm_res
+                if int(dfm_res.get("error_count", 0)) > 0:
+                    result.status = "FAILED"
+                    result.diagnostics["primary_failure"] = "DFM_PREFLIGHT_FAILED"
+                    result.duration_ms = (time.time() - start_wall_time) * 1000.0
+                    return result
+
             # 2. 如果未传入已有模型，则连接 SolidWorks 并创建新零件
             if model is None:
                 if sw is None:
@@ -365,6 +449,12 @@ class CADGraphExecutor:
                         path=effective_path,
                         is_newly_created=created_doc,
                     )
+                if apply_equations and ir_graph.equations:
+                    try:
+                        eq_res = apply_equations_to_model(model, ir_graph.equations)
+                        result.diagnostics["equations_applied"] = eq_res
+                    except Exception as eq_err:
+                        result.diagnostics["equations_error"] = str(eq_err)
 
             # 3. 获取 Kahn 拓扑排序时序计划
             ordered_nodes = ir_graph.topological_sort()
@@ -400,6 +490,7 @@ class CADGraphExecutor:
                 rec.start_time = time.time()
                 result.executed_count += 1
 
+                pre_feats = _snapshot_feature_names(model)
                 try:
                     cad_entity_name = self._dispatch_feature(
                         model=model,
@@ -422,6 +513,11 @@ class CADGraphExecutor:
                     result.succeeded_nodes.append(node.id)
 
                 except Exception as ex:
+                    # 修复脏特征回滚漏洞：捕获 _dispatch_feature 抛异常前已写入特征树的半成品特征
+                    if task_ctx is not None:
+                        post_feats = _snapshot_feature_names(model)
+                        for dirty_name in sorted(post_feats - pre_feats):
+                            task_ctx.register_feature(dirty_name, node.type.value)
                     rec.end_time = time.time()
                     rec.duration_ms = (rec.end_time - rec.start_time) * 1000.0
                     rec.status = NodeStatus.FAILED
@@ -535,6 +631,7 @@ class CADGraphExecutor:
             return result
 
         finally:
+            self._resolved_params_map = None
             # 7. 清理或关闭文档
             # 安全铁律：只有由本任务全新创建的文档 (created_doc=True) 才允许自动关闭，绝对不得误关用户已有文档！
             if close_on_finish and created_doc and sw is not None and model is not None:
@@ -567,7 +664,24 @@ class CADGraphExecutor:
         同时支持从前置节点自动继承实体名称句柄。
         """
         ftype = node.type
-        args = dict(node.parameters)
+        params_override = kwargs.get("params_override")
+        if params_override is None:
+            rmap = getattr(self, "_resolved_params_map", None)
+            if isinstance(rmap, dict) and node.id in rmap:
+                params_override = rmap[node.id]
+        args = dict(params_override if params_override is not None else node.parameters)
+
+        # 辅助解析前置多个草图名称（按 depends_on 顺序）
+        def resolve_parent_sketches() -> List[str]:
+            cur_graph = getattr(self, "_current_graph", None)
+            sketches: List[str] = []
+            for dep_id in node.depends_on:
+                dep_node = cur_graph.nodes.get(dep_id) if cur_graph else None
+                if dep_node and dep_node.type == FeatureType.SKETCH_2D:
+                    name = node_entity_map.get(dep_id) or dep_node.created_cad_entity or dep_node.name
+                    if name:
+                        sketches.append(name)
+            return sketches
 
         # 辅助解析前置草图名称
         def resolve_parent_sketch() -> str:
@@ -783,7 +897,40 @@ class CADGraphExecutor:
         elif ftype == FeatureType.CHAMFER:
             distance_m = float(args["distance_m"])
             angle_deg = float(args.get("angle_deg", 45.0))
+            edge_sem = args.get("edge_semantics")
+            try:
+                sm = getattr(model, "SelectionManager", None)
+                sel_cnt = int(sm.GetSelectedObjectCount2(-1)) if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)) else 0
+            except Exception:
+                sel_cnt = 0
+            if edge_sem or sel_cnt <= 0:
+                try:
+                    try:
+                        from .sw_brep import select_edge_by_semantics
+                    except ImportError:
+                        from sw_brep import select_edge_by_semantics
+                    if isinstance(edge_sem, dict) and edge_sem:
+                        select_edge_by_semantics(model, **edge_sem)
+                    else:
+                        # 优先选圆边（如阶梯轴端面圆边），无圆边则退回选任意一条边
+                        res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
+                        if int(res_sel.get("selected_count", 0)) < 1:
+                            select_edge_by_semantics(model, max_edges=1, clear_first=True)
+                except Exception:
+                    pass
             feat = chamfer(model, distance_m, angle_deg=angle_deg)
+            if (feat is False or feat is None) and not edge_sem:
+                try:
+                    try:
+                        from .sw_brep import select_edge_by_semantics
+                    except ImportError:
+                        from sw_brep import select_edge_by_semantics
+                    res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
+                    if int(res_sel.get("selected_count", 0)) < 1:
+                        select_edge_by_semantics(model, max_edges=1, clear_first=True)
+                    feat = chamfer(model, distance_m, angle_deg=angle_deg)
+                except Exception:
+                    pass
             if feat is False or feat is None:
                 raise RuntimeError(f"SolidWorks 倒角特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
             if feat and node.name:
@@ -890,6 +1037,178 @@ class CADGraphExecutor:
             z = float(args.get("z_m", 0.0))
             hole_wizard(model, hole_type, standard, fastener_type, size, depth_m, x, y, z)
             return node.name or "HoleWizard1"
+
+        # -------------------------------------------------------------
+        # 10. 偏移基准面 (REFERENCE_PLANE)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.REFERENCE_PLANE:
+            base_plane = str(args.get("base_plane") or args.get("plane") or "Front Plane")
+            offset_m = _dim_m(args, "offset_m", "offset_mm", default=0.0) or 0.0
+            try:
+                from .sw_part import _get_plane_name_candidates, _callout_variant
+            except ImportError:
+                from sw_part import _get_plane_name_candidates, _callout_variant
+
+            selected = False
+            model.ClearSelection2(True)
+            for cand in _get_plane_name_candidates(base_plane):
+                try:
+                    if model.Extension.SelectByID2(cand, "PLANE", 0, 0, 0, False, 0, _callout_variant(), 0):
+                        selected = True
+                        break
+                except Exception:
+                    continue
+            if not selected:
+                raise RuntimeError(f"无法选中偏移基准面的基础参考面: {base_plane}")
+
+            first_constraint = 8 if offset_m >= 0 else (8 | 256)
+            feat = model.FeatureManager.InsertRefPlane(
+                first_constraint, abs(float(offset_m)), 0, 0.0, 0, 0.0
+            )
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 偏移基准面创建失败: [{node.id}:{node.name}]")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Plane1"
+
+        # -------------------------------------------------------------
+        # 11. 加强筋 (RIB)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.RIB:
+            sk_name = resolve_parent_sketch()
+            thickness_m = _dim_m(args, "thickness_m", "thickness_mm", default=0.005)
+            extrude_dir = int(args.get("extrude_dir", 0))
+            flip_material = bool(args.get("flip_material", False))
+            try:
+                from .sw_manufacturing import create_rib_native
+            except ImportError:
+                from sw_manufacturing import create_rib_native
+            feat = create_rib_native(
+                model,
+                sk_name,
+                float(thickness_m),
+                extrude_dir=extrude_dir,
+                flip_material=flip_material,
+            )
+            if feat is False:
+                raise RuntimeError(f"SolidWorks 加强筋创建失败: [{node.id}:{node.name}]")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return (getattr(feat, "Name", None) if feat is not None else None) or node.name or "Rib1"
+
+        # -------------------------------------------------------------
+        # 12. 扫掠凸台 (SWEEP)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.SWEEP:
+            profile_sketch = args.get("profile_sketch_name")
+            path_sketch = args.get("path_sketch_name")
+            if not profile_sketch or not path_sketch:
+                sk_list = resolve_parent_sketches()
+                if not profile_sketch and len(sk_list) >= 1:
+                    profile_sketch = sk_list[0]
+                if not path_sketch and len(sk_list) >= 2:
+                    path_sketch = sk_list[1]
+            if not profile_sketch or not path_sketch:
+                raise ValueError(f"扫掠节点 [{node.id}:{node.name}] 需要 profile_sketch_name 与 path_sketch_name（或 2 个前置草图依赖）")
+            try:
+                from .sw_manufacturing import create_sweep_native
+            except ImportError:
+                from sw_manufacturing import create_sweep_native
+            feat = create_sweep_native(model, str(profile_sketch), str(path_sketch))
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 扫掠创建失败: [{node.id}:{node.name}]")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Sweep1"
+
+        # -------------------------------------------------------------
+        # 13. 放样凸台 (LOFT)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.LOFT:
+            profiles = args.get("profile_sketch_names")
+            if not profiles:
+                profiles = resolve_parent_sketches()
+            profiles = [str(p) for p in (profiles or [])]
+            if len(profiles) < 2:
+                raise ValueError(f"放样节点 [{node.id}:{node.name}] 至少需要 2 个截面草图")
+            try:
+                from .sw_manufacturing import create_loft_native
+            except ImportError:
+                from sw_manufacturing import create_loft_native
+            feat = create_loft_native(model, profiles)
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 放样创建失败: [{node.id}:{node.name}]")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Loft1"
+
+        # -------------------------------------------------------------
+        # 14. 钣金基体法兰 (SHEET_METAL_BASE_FLANGE)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.SHEET_METAL_BASE_FLANGE:
+            sk_name = resolve_parent_sketch()
+            thickness_m = _dim_m(args, "thickness_m", "thickness_mm", default=0.002)
+            bend_radius_m = _dim_m(args, "bend_radius_m", "bend_radius_mm", default=0.002)
+            k_factor = float(args.get("k_factor", 0.5))
+            try:
+                from .sw_manufacturing import sheet_metal_base_flange
+            except ImportError:
+                from sw_manufacturing import sheet_metal_base_flange
+            feat = sheet_metal_base_flange(
+                model,
+                sk_name,
+                thickness_m=float(thickness_m),
+                bend_radius_m=float(bend_radius_m),
+                k_factor=k_factor,
+            )
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 钣金基体法兰创建失败: [{node.id}:{node.name}]")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "BaseFlange1"
+
+        # -------------------------------------------------------------
+        # 15. 钣金边线法兰 (SHEET_METAL_EDGE_FLANGE)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.SHEET_METAL_EDGE_FLANGE:
+            length_m = _dim_m(args, "length_m", "length_mm", default=0.02)
+            angle_deg = float(args.get("angle_deg", 90.0))
+            edge_index = int(args.get("edge_index", 0))
+            edge_semantics = args.get("edge_semantics")
+            try:
+                from .sw_manufacturing import sheet_metal_edge_flange
+            except ImportError:
+                from sw_manufacturing import sheet_metal_edge_flange
+            feat = sheet_metal_edge_flange(
+                model,
+                length_m=float(length_m),
+                angle_deg=angle_deg,
+                edge_index=edge_index,
+                edge_semantics=edge_semantics,
+            )
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 钣金边线法兰创建失败: [{node.id}:{node.name}]")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "EdgeFlange1"
 
         # -------------------------------------------------------------
         # 其他或扩展特征类型

@@ -127,15 +127,22 @@ def describe_edge(edge, index=0):
             descriptor["direction"] = _normalize(
                 [end_mm[axis] - start_mm[axis] for axis in range(3)]
             )
+            if descriptor["length_mm"] is None:
+                descriptor["length_mm"] = round(
+                    math.sqrt(sum((end_mm[axis] - start_mm[axis]) ** 2 for axis in range(3))),
+                    6,
+                )
 
     # 曲线参数仅用于圆边直径/直线方向兜底；不同版本排列不同，因此做长度合法性校验：
     # 换算后的直径必须为正且与边长同量级，否则视为解析失败而不写脏数据。
     if curve_params and len(curve_params) >= 7:
         if descriptor["is_circle"]:
             candidate = abs(float(curve_params[6])) * 2.0 * _MM_PER_M
-            length = descriptor.get("length_mm") or 0.0
-            # 整圆时周长 = π*d；圆弧时直径仍应不大于边长。
-            if 0.0 < candidate <= max(length, 1e-6) * 4.0 + 1e-6:
+            length = descriptor.get("length_mm")
+            if length is None and candidate > 0.0:
+                descriptor["diameter_mm"] = round(candidate, 6)
+                descriptor["length_mm"] = round(math.pi * candidate, 6)
+            elif length is not None and 0.0 < candidate <= max(length, 1e-6) * 4.0 + 1e-6:
                 descriptor["diameter_mm"] = round(candidate, 6)
         elif descriptor["direction"] is None:
             descriptor["direction"] = _normalize(

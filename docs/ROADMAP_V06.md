@@ -8,7 +8,7 @@
 ## 五阶段演进路线
 
 1. **阶段 1（底座革命）**：
-   - C# `.NET 8.0` 进程内 Named Pipe 快路径（`native/SwFastPathAddin/` + `\\.\pipe\dsh_sw_fastpath`）与 `CSharpPipeBackend`（无缝回退 `LocalComBackend`）；
+   - C# `.NET 8.0` 独立进程早绑定 Named Pipe 代理（Early-Bound Named Pipe Proxy，`native/SwFastPathAddin/` + `\\.\pipe\dsh_sw_fastpath`，区别于进程内 `sw_addin_host.py`）与 `CSharpPipeBackend`（无缝回退 `LocalComBackend`）；
    - `SystemOptionGuard` 事务级系统设置崩溃恢复（`.dsh-sw-guard.json`）；
    - 单 STA 线程队列序列化与 `SessionHealthMonitor` 长会话健康探针。
 2. **阶段 2（拓扑感知）**：

@@ -1,0 +1,83 @@
+{
+  "case": "D3_mc3_flagship_suite",
+  "l_bracket_volume_mm3": 21250.0,
+  "flange_volume_mm3": 64795.3485,
+  "brep_faces": 4,
+  "brep_edges": 4,
+  "brep_adjacency": 8,
+  "brep_ambiguous_adjacency": 0,
+  "step_bytes": 17071,
+  "step_recognized": {
+    "planar_faces": 2,
+    "cylindrical_faces": 4,
+    "circular_edges": 4,
+    "hole_or_boss_candidates": 4
+  },
+  "equations_final_count": 4,
+  "equations_final": [
+    "\"height\" = 50.0",
+    "\"width\" = 140.0",
+    "\"wall\" = 8.0",
+    "\"rib\" = 5.0"
+  ],
+  "self_heal_visual_loop_status": "ok",
+  "png_bytes": 209006,
+  "elapsed_ms": 122859.55,
+  "trace": [
+    {
+      "tool": "solidworks_execute_feature_graph",
+      "template": "l_mounting_bracket",
+      "status": "COMPLETED",
+      "created_features": [
+        "Sketch_Base",
+        "Boss_Base",
+        "Sketch_Vertical",
+        "Boss_Vertical",
+        "Sketch_Rib",
+        "Rib_Support"
+      ],
+      "volume_mm3": 21250.0,
+      "output": "case3_l_bracket_iso.png",
+      "bytes": 209006
+    },
+    {
+      "tool": "solidworks_extract_brep_graph+select_by_semantics+recognize_step_features",
+      "template": "flange_bearing_housing",
+      "volume_mm3": 64795.3485,
+      "face_count": 4,
+      "edge_count": 4,
+      "adjacency_count": 8,
+      "ambiguous_adjacency_count": 0,
+      "select_face": {
+        "body_index": 0,
+        "face_index": 2,
+        "surface_type": "plane",
+        "area_mm2": 4319.6899
+      },
+      "select_edge_count": 1,
+      "step_output": "case3_flange.step",
+      "step_bytes": 17071,
+      "step_recognized": {
+        "planar_faces": 2,
+        "cylindrical_faces": 4,
+        "circular_edges": 4,
+        "hole_or_boss_candidates": 4
+      }
+    },
+    {
+      "tool": "solidworks_apply_equations",
+      "final_equation_count": 4,
+      "equations": [
+        "\"height\" = 50.0",
+        "\"width\" = 140.0",
+        "\"wall\" = 8.0",
+        "\"rib\" = 5.0"
+      ]
+    },
+    {
+      "tool": "solidworks_execute_feature_graph(preflight_dfm+self_heal+visual_review)",
+      "status": "ok",
+      "rounds": 1
+    }
+  ]
+}

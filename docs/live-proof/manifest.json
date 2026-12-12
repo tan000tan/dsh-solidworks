@@ -12,6 +12,15 @@
       "assembly_volume_mm3": 49392.542,
       "interference_count": 0,
       "elapsed_ms": 26660.4
+    },
+    {
+      "id": "D3",
+      "l_bracket_volume_mm3": 21250.0,
+      "flange_volume_mm3": 64795.3485,
+      "brep_ambiguous_adjacency": 0,
+      "equations_final_count": 4,
+      "self_heal_visual_loop_status": "ok",
+      "elapsed_ms": 122859.55
     }
   ],
   "artifacts": {
@@ -34,6 +43,14 @@
     "case2_drawing.pdf": {
       "bytes": 50132,
       "sha256": "ef17489f06dafe7c0bcc4fa18ec5c7c0430167b8721842c871cbd9e078a4835a"
+    },
+    "case3_l_bracket_iso.png": {
+      "bytes": 209006,
+      "sha256": "dfc25e422bd8f869001b1378fd3e73f94761022bf5764a6c79d0c1ddcbeddd28"
+    },
+    "case3_flange.step": {
+      "bytes": 17071,
+      "sha256": "0882585f2e26477641fb00a7ed6d787fa1eb081344f7d1e7dd2b03247f7756eb"
     }
   }
 }

@@ -1639,7 +1639,18 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
         raise SolidWorksConnectionError("SW_NO_INSTANCE", "connect", "未获得 SolidWorks COM 实例")
 
-
+    global _GUARD_RECOVERED_ONCE
+    if not _GUARD_RECOVERED_ONCE:
+        try:
+            try:
+                from .sw_guard import SystemOptionGuard
+            except ImportError:
+                from sw_guard import SystemOptionGuard
+            SystemOptionGuard(sw).recover_if_dirty()
+        except Exception as guard_err:
+            print(f"[警告] SystemOptionGuard 崩溃恢复检查异常（已忽略）: {guard_err}")
+        finally:
+            _GUARD_RECOVERED_ONCE = True
 
     model = _read_active_document(sw)
 
@@ -1686,6 +1697,7 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
 
 _LAST_CONNECTED_INSTANCE = {"pid": None, "create_time": None}
+_GUARD_RECOVERED_ONCE = False
 
 
 def _get_process_create_time(pid):

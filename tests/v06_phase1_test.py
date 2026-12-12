@@ -30,12 +30,15 @@ class TestV06Phase1(unittest.TestCase):
 
     def test_system_option_guard_crash_recovery(self):
         with tempfile.TemporaryDirectory() as td:
-            journal = Path(td) / ".dsh-sw-guard.json"
-            journal.write_text(json.dumps({"prefs": {"42": True}}), encoding="utf-8")
+            journal = Path(td) / "sw-guard.json"
+            journal.write_text(json.dumps({"pid": -1, "prefs": {"42": True}}), encoding="utf-8")
             fake_sw = mock.MagicMock()
             guard = sw_guard.SystemOptionGuard(fake_sw, journal_path=journal)
-            restored = guard.recover_if_dirty()
-            self.assertEqual(restored, [42])
+            res = guard.recover_if_dirty()
+            self.assertIsInstance(res, dict)
+            self.assertEqual(res.get("recovered"), 1)
+            self.assertEqual(res.get("restored"), [42])
+            self.assertEqual(res.get("errors"), 0)
             fake_sw.SetUserPreferenceToggle.assert_called_once_with(42, True)
             self.assertFalse(journal.exists())
 

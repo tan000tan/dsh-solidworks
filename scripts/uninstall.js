@@ -13,6 +13,7 @@
  */
 
 import { existsSync, rmSync, readdirSync, lstatSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { unregisterFromDshProfile } from './dsh_adapter.js';
@@ -58,7 +59,30 @@ const SAFE_CLEANUP_TARGETS = [
     path: path.join(ROOT_DIR, 'diagnostic-report.md'),
     desc: 'doctor 生成的 Markdown 诊断摘要',
   },
+  {
+    path: path.join(ROOT_DIR, '.dsh-sw-guard.json'),
+    desc: '历史遗留根目录系统设置保护日志 (.dsh-sw-guard.json)',
+  },
+  {
+    path: path.join(ROOT_DIR, 'vendor', 'solidworks-automation-skill', 'mcp-server', '.dsh-sw-guard.json'),
+    desc: '历史遗留 MCP 服务端系统设置保护日志 (.dsh-sw-guard.json)',
+  },
 ];
+
+const guardPathOverride = process.env.DSH_SW_GUARD_PATH?.trim();
+const isIsolatedTestEnv = Boolean(process.env.DSH_HOME || process.env.DSH_PROFILE_DIR);
+if (guardPathOverride) {
+  SAFE_CLEANUP_TARGETS.push({
+    path: path.resolve(guardPathOverride),
+    desc: '系统设置保护事务日志 (DSH_SW_GUARD_PATH)',
+  });
+} else if (!isIsolatedTestEnv) {
+  const localAppData = process.env.LOCALAPPDATA || os.homedir();
+  SAFE_CLEANUP_TARGETS.push({
+    path: path.join(localAppData, 'dsh-solidworks', 'sw-guard.json'),
+    desc: '用户级系统设置保护事务日志 (sw-guard.json)',
+  });
+}
 
 console.log('[1/2] 扫描安全可清理资源...');
 let itemsFound = 0;

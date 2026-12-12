@@ -55,7 +55,7 @@ const SUITES = [
   { id: 'phase3-productization', file: 'tests/phase3_productization_test.js', needsPython: false },
   { id: 'd02-d12-d13-discovery', file: 'tests/d02_d12_d13_config_and_discovery_test.mjs', needsPython: false },
   // Full Python test aggregator (discovers all tests/*_test.py strictly; fails on any FAIL/EMPTY/SKIPPED)
-  { id: 'python-all', file: 'scripts/run_all_python_tests.py', needsPython: true, runtime: 'python' },
+  { id: 'python-all', file: 'scripts/run_all_python_tests.py', needsPython: true, runtime: 'python', timeoutMs: 300_000 },
 ];
 
 function parseStats(output, exitCode) {
@@ -139,7 +139,7 @@ for (const suite of SUITES) {
     env,
     encoding: 'utf8',
     windowsHide: true,
-    timeout: 120_000,
+    timeout: suite.timeoutMs || 120_000,
   });
   const durationMs = Date.now() - t0;
   const combined = `${proc.stdout || ''}\n${proc.stderr || ''}`;

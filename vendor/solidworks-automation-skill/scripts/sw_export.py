@@ -8,10 +8,12 @@ from pathlib import Path
 try:
     from .sw_preflight import import_com_dependencies
     from .sw_connect import create_empty_dispatch_variant, get_com_member, open_document
+    from .sw_guard import SystemOptionGuard
     from .path_security import require_allowed_path, safe_ensure_parent_dir
 except ImportError:
     from sw_preflight import import_com_dependencies
     from sw_connect import create_empty_dispatch_variant, get_com_member, open_document
+    from sw_guard import SystemOptionGuard
     from path_security import require_allowed_path, safe_ensure_parent_dir
 
 pythoncom, _win32com, VARIANT = import_com_dependencies()
@@ -24,15 +26,29 @@ def _ensure_parent_dir(file_path):
     return safe_ensure_parent_dir(file_path, label="output_path")
 
 
-def export_to_step(model, output_path):
+def _resolve_sw_app(model):
     try:
-        sw = model.GetSldWorksObject() or getattr(model, 'Application', None)
-        if sw:
-            sw.SetUserPreferenceIntegerValue(75, 214)  # 75 = swStepAP, 214 = AP214
+        return model.GetSldWorksObject() or getattr(model, 'Application', None)
     except Exception:
-        pass
+        return None
+
+
+def _run_with_step_ap214(sw, fn):
+    """使用 SystemOptionGuard 保护应用级 STEP AP214 系统设置（75=swStepAP, 214=AP214）。"""
+    if not sw:
+        return fn()
+    with SystemOptionGuard(sw) as guard:
+        try:
+            guard.set_integer(75, 214)  # 75 = swStepAP, 214 = AP214
+        except Exception:
+            pass
+        return fn()
+
+
+def export_to_step(model, output_path):
     """导出为 STEP 格式"""
-    return _export_generic(model, output_path)
+    sw = _resolve_sw_app(model)
+    return _run_with_step_ap214(sw, lambda: _export_generic(model, output_path))
 
 
 def export_to_stl(model, output_path, quality="fine"):
@@ -324,11 +340,6 @@ def batch_export_formats(
 
         try:
             for extension in extensions:
-                if extension in ('.step', '.stp'):
-                    try:
-                        sw.SetUserPreferenceIntegerValue(75, 214)  # 75 = swStepAP, 214 = AP214
-                    except Exception:
-                        pass
                 output_path = output_root / f"{source.stem}{extension}"
                 output_key = str(output_path).casefold()
                 before = _file_signature(output_path)
@@ -343,8 +354,14 @@ def batch_export_formats(
                     document_result["outputs"].append(output_result)
                     continue
                 try:
-                    _activate_source_document(sw, model, source_path)
-                    api_success = bool(_export_for_format(model, str(output_path), extension, stl_quality))
+                    def _run_single_export():
+                        _activate_source_document(sw, model, source_path)
+                        return bool(_export_for_format(model, str(output_path), extension, stl_quality))
+
+                    if extension in ('.step', '.stp'):
+                        api_success = bool(_run_with_step_ap214(sw, _run_single_export))
+                    else:
+                        api_success = bool(_run_single_export())
                     after = _file_signature(output_path)
                     produced = api_success and after is not None and after != before
                     output_result.update({
@@ -390,27 +407,25 @@ def batch_export_formats(
 
 
 def _export_generic(model, output_path):
+    """通用导出函数（STEP/STL/IGES/Parasolid/DXF）"""
+    def _do_save():
+        model.ClearSelection2(True)
+        resolved_output = safe_ensure_parent_dir(output_path, label="output_path")
+        errors = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        warnings = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+
+        success = model.Extension.SaveAs(
+            resolved_output, 0, 1, create_empty_dispatch_variant(), errors, warnings
+        )
+
+        ext = os.path.splitext(resolved_output)[1].upper()
+        _print_result(ext, resolved_output, success, errors, warnings)
+        return success
+
     ext_lower = os.path.splitext(output_path)[1].lower()
     if ext_lower in ('.step', '.stp'):
-        try:
-            sw = model.GetSldWorksObject() or getattr(model, 'Application', None)
-            if sw:
-                sw.SetUserPreferenceIntegerValue(75, 214)  # 75 = swStepAP, 214 = AP214
-        except Exception:
-            pass
-    """通用导出函数（STEP/STL/IGES/Parasolid/DXF）"""
-    model.ClearSelection2(True)
-    output_path = safe_ensure_parent_dir(output_path, label="output_path")
-    errors = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-    warnings = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-
-    success = model.Extension.SaveAs(
-        output_path, 0, 1, create_empty_dispatch_variant(), errors, warnings
-    )
-
-    ext = os.path.splitext(output_path)[1].upper()
-    _print_result(ext, output_path, success, errors, warnings)
-    return success
+        return _run_with_step_ap214(_resolve_sw_app(model), _do_save)
+    return _do_save()
 
 
 def _print_result(format_name, path, success, errors, warnings):

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from sw_connect import register_owned_document, validate_path_against_allowed_roots
 from sw_part import _callout_variant, _ensure_sketch_selected
@@ -257,31 +257,73 @@ def sheet_metal_edge_flange(
     length_m: float = 0.02,
     angle_deg: float = 90.0,
     edge_index: int = 0,
+    edge_semantics: Optional[Dict[str, Any]] = None,
 ):
-    """原生钣金边线法兰（InsertSheetMetalEdgeFlange2）。"""
+    """原生钣金边线法兰（InsertSheetMetalEdgeFlange2）。支持按 edge_semantics 语义选边或回退 edge_index。"""
     _exit_sketch_if_active(model)
-    bodies = model.GetBodies2(0, True) or []
-    edges = []
-    for b in bodies:
-        for e in (b.GetEdges() or []):
-            edges.append(e)
-    if not edges or edge_index >= len(edges):
-        raise RuntimeError("未找到可用于创建边线法兰的实体边线")
+    if edge_semantics:
+        try:
+            from .sw_brep import select_edge_by_semantics
+        except ImportError:
+            from sw_brep import select_edge_by_semantics
+        sel_kwargs = dict(edge_semantics)
+        sel_kwargs.setdefault("clear_first", True)
+        sel_kwargs.setdefault("mark", 1)
+        sel_res = select_edge_by_semantics(model, **sel_kwargs)
+        if sel_res.get("status") != "ok" or int(sel_res.get("selected_count", 0)) < 1:
+            raise RuntimeError(f"未找到满足语义条件 {edge_semantics} 的钣金边线")
+    else:
+        bodies = model.GetBodies2(0, True) or []
+        edges = []
+        for b in bodies:
+            for e in (b.GetEdges() or []):
+                edges.append(e)
+        if not edges or edge_index >= len(edges):
+            raise RuntimeError("未找到可用于创建边线法兰的实体边线")
 
-    model.ClearSelection2(True)
-    target_edge = edges[edge_index]
-    try:
-        sd = model.SelectionManager.CreateSelectData()
-        sd.Mark = 1
-        target_edge.Select4(False, sd)
-    except Exception:
-        target_edge.Select2(False, 1)
+        model.ClearSelection2(True)
+        target_edge = edges[edge_index]
+        try:
+            sd = model.SelectionManager.CreateSelectData()
+            sd.Mark = 1
+            target_edge.Select4(False, sd)
+        except Exception:
+            target_edge.Select2(False, 1)
 
     angle_rad = math.radians(float(angle_deg))
-    feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
-        _callout_variant(), _callout_variant(), 0, angle_rad, 0.002, 0,
-        float(length_m), 0, 0.5, 0.0001, 0.0001, 0, _callout_variant(),
-    )
+    feat = None
+    # SolidWorks 2026 原生 COM 中 InsertSheetMetalEdgeFlange2 要求传入选中的 IEdge 数组（14 参数）
+    selected_edge_obj = None
+    try:
+        sm = getattr(model, "SelectionManager", None)
+        if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)):
+            if int(sm.GetSelectedObjectCount2(-1)) > 0:
+                selected_edge_obj = sm.GetSelectedObject6(1, -1)
+    except Exception:
+        selected_edge_obj = None
+
+    if selected_edge_obj is not None:
+        try:
+            import pythoncom
+            import win32com.client
+            edge_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [selected_edge_obj])
+            sk_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [])
+            # 14-arg SolidWorks API signature:
+            # InsertSheetMetalEdgeFlange2(FlangeEdges, SketchFeats, BooleanOptions, FlangeAngle, FlangeRadius,
+            #   BendPosition, FlangeLength, ReliefType, FlangeOffsetDist, ReliefRatio, ReliefWidth, ReliefDepth,
+            #   FlangeSharpType, CustomBendAllowance)
+            feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
+                edge_arr, sk_arr, 1 | 2, angle_rad, 0.002, 1,
+                float(length_m), 1, 0.0, 0.5, 0.001, 0.001, 0, _callout_variant(),
+            )
+        except Exception:
+            feat = None
+
+    if feat is None:
+        feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
+            _callout_variant(), _callout_variant(), 0, angle_rad, 0.002, 0,
+            float(length_m), 0, 0.5, 0.0001, 0.0001, 0, _callout_variant(),
+        )
     try:
         model.EditRebuild3()
     except Exception:

@@ -14,7 +14,7 @@
  * 8. LIVE_COM_ECHO          SolidWorks 进程与 COM 接口在线回响与当前文档探测
  * 9. DSH_CLIENT_INTEGRATION DeepSeek Harness 桌面客户端集成与配置段校验
  * 10. MCP_CONFIG_VALIDITY   MCP 客户端配置文件格式合规性
- * 11. MCP_TOOLSET_INTEGRITY 71 个 CAD 工具集注册与 Manifest 完整性校验
+ * 11. MCP_TOOLSET_INTEGRITY CAD 工具集注册与 Manifest 完整性校验（与 lib/policy.js RISK_TABLE 动态同源）
  * 12. SANDBOX_ROOTS_SAFETY  读写沙箱物理目录存在性与路径穿越防御
  *
  * 自动输出脱敏诊断报告：
@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { checkDshRegistration, getDshDesktopProfileDir, resolveSandboxDir } from './dsh_adapter.js';
+import { RISK_TABLE } from '../lib/policy.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -553,11 +554,30 @@ except Exception as e:
     if (existsSync(manifestPath)) {
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
       const tools = manifest?.contributes?.['x-tool-namespaces']?.[0]?.tools || [];
-      if (tools.length === 73 || tools.length === 71) {
+      const metaTools = ['solidworks_status', 'solidworks_confirm', 'solidworks_setup_runtime'];
+      const coreTools = Object.keys(RISK_TABLE);
+      const expectedTools = [...metaTools, ...coreTools].sort();
+      const expectedCount = expectedTools.length;
+      const actualSorted = [...new Set(tools)].sort();
+      const parityOk =
+        tools.length === expectedCount &&
+        actualSorted.length === expectedCount &&
+        actualSorted.every((name, idx) => name === expectedTools[idx]);
+      if (parityOk) {
         toolCountPass = true;
-        record('MCP_TOOLSET_INTEGRITY', 'PASS', `73 项工具完整性校验通过 (2 个宿主策略工具 + 71 个核心 CAD 工具)`, `命名空间: solidworks-cad, 声明工具数: ${tools.length}`);
+        record(
+          'MCP_TOOLSET_INTEGRITY',
+          'PASS',
+          `${expectedCount} 项工具完整性校验通过 (${metaTools.length} 个宿主元工具 + ${coreTools.length} 个核心 CAD 工具)`,
+          `命名空间: solidworks-cad, 声明工具数: ${tools.length}`
+        );
       } else {
-        record('MCP_TOOLSET_INTEGRITY', 'WARN', `工具数量与规范不符 (${tools.length}/73)`, '声明的工具集数量不为 73');
+        record(
+          'MCP_TOOLSET_INTEGRITY',
+          'WARN',
+          `工具数量或清单与 RISK_TABLE 不一致 (${tools.length}/${expectedCount})`,
+          `声明的工具集数量或条目与 RISK_TABLE + ${metaTools.length} 个宿主元工具不匹配`
+        );
       }
     }
   } catch (e) {
