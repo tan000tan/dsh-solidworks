@@ -116,8 +116,13 @@ class CSharpPipeBackend(SolidWorksBackend):
             return False
         try:
             import ctypes
+            from ctypes import wintypes
 
-            return bool(ctypes.windll.kernel32.WaitNamedPipeW(self.pipe_name, 50))
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            wait_fn = kernel32.WaitNamedPipeW
+            wait_fn.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+            wait_fn.restype = wintypes.BOOL
+            return bool(wait_fn(self.pipe_name, 50))
         except Exception:
             return False
 

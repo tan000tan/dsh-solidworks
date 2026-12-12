@@ -7,9 +7,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 try:
     from .sw_connect import get_com_member
     from .sw_part import _callout_variant
+    from .sw_edge_select import _select_edge, filter_edges, iter_model_edges
 except ImportError:
     from sw_connect import get_com_member
     from sw_part import _callout_variant
+    from sw_edge_select import _select_edge, filter_edges, iter_model_edges
 
 
 def _safe_call(obj: Any, attr: str, *args: Any, default: Any = None) -> Any:
@@ -19,18 +21,68 @@ def _safe_call(obj: Any, attr: str, *args: Any, default: Any = None) -> Any:
         return default
 
 
+def _face_persist_key(model: Any, face: Any) -> Optional[Tuple[str, Any]]:
+    """提取面的二级稳定键：合法非零整数 GetFaceId 或 GetPersistReference3 字节键。"""
+    raw_fid = _safe_call(face, "GetFaceId", default=None)
+    if isinstance(raw_fid, int) and not isinstance(raw_fid, bool) and raw_fid != 0:
+        return ("face_id", raw_fid)
+    ext = _safe_call(model, "Extension", default=None)
+    if ext is not None:
+        raw_ref = _safe_call(ext, "GetPersistReference3", face, default=None)
+        if isinstance(raw_ref, (bytes, bytearray)) and len(raw_ref) > 0:
+            return ("persist_ref", bytes(raw_ref))
+        if isinstance(raw_ref, (list, tuple)) and len(raw_ref) > 0 and all(isinstance(x, int) and not isinstance(x, bool) for x in raw_ref):
+            return ("persist_ref", tuple(raw_ref))
+    return None
+
+
+def _face_geom_fingerprint(face: Any, body_index: int) -> Tuple[Any, ...]:
+    """提取面的三级几何指纹：(body_index, surface_type, round(area_mm2, 4), normal_tuple[, box6_tuple])。"""
+    surf = _safe_call(face, "GetSurface", default=None)
+    is_plane = bool(_safe_call(surf, "IsPlane", default=False)) if surf is not None else False
+    is_cyl = bool(_safe_call(surf, "IsCylinder", default=False)) if surf is not None else False
+    stype = "plane" if is_plane else ("cylinder" if is_cyl else "other")
+    area_mm2 = round(float(_safe_call(face, "GetArea", default=0.0) or 0.0) * 1e6, 4)
+    normal = _safe_call(face, "Normal", default=None)
+    normal_tuple = (
+        tuple(round(float(v), 5) for v in normal[:3])
+        if isinstance(normal, (list, tuple)) and len(normal) >= 3
+        else None
+    )
+    box = _safe_call(face, "GetBox", default=None)
+    if isinstance(box, (list, tuple)) and len(box) >= 6:
+        try:
+            box6_tuple = tuple(round(float(v), 6) for v in box[:6])
+            return (body_index, stype, area_mm2, normal_tuple, box6_tuple)
+        except Exception:
+            pass
+    return (body_index, stype, area_mm2, normal_tuple)
+
+
+def _register_unique_key(mapping: Dict[Any, Optional[int]], key: Any, fid: int) -> None:
+    """向映射表写入唯一键；若同一键对应 >=2 个面则标记为 None（ambiguous），绝不静默覆盖。"""
+    if key in mapping:
+        if mapping[key] != fid:
+            mapping[key] = None
+    else:
+        mapping[key] = fid
+
+
 def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str, Any]:
     """提取模型 B-Rep 面-边邻接拓扑图（faces, edges, adjacency）。"""
     bodies = list(_safe_call(model, "GetBodies2", 0, False, default=[]) or [])
     faces_out: List[Dict[str, Any]] = []
     edges_out: List[Dict[str, Any]] = []
     adjacency: List[Dict[str, int]] = []
+    ambiguous_adjacency_count = 0
 
     for b_idx, body in enumerate(bodies):
         if body_index is not None and b_idx != body_index:
             continue
         raw_faces = list(_safe_call(body, "GetFaces", default=[]) or [])
-        face_id_map: Dict[int, int] = {}
+        face_id_by_pyid: Dict[int, int] = {}
+        face_id_by_persist: Dict[Tuple[str, Any], Optional[int]] = {}
+        face_id_by_fp: Dict[Tuple[Any, ...], Optional[int]] = {}
 
         for f_idx, face in enumerate(raw_faces):
             surf = _safe_call(face, "GetSurface", default=None)
@@ -38,10 +90,16 @@ def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str
             is_cyl = bool(_safe_call(surf, "IsCylinder", default=False)) if surf is not None else False
             area_m2 = float(_safe_call(face, "GetArea", default=0.0) or 0.0)
             normal = _safe_call(face, "Normal", default=None)
-            normal_vec = [round(float(v), 6) for v in normal[:3]] if normal and len(normal) >= 3 else None
+            normal_vec = [round(float(v), 6) for v in normal[:3]] if isinstance(normal, (list, tuple)) and len(normal) >= 3 else None
 
             fid = len(faces_out)
-            face_id_map[id(face)] = fid
+            face_id_by_pyid[id(face)] = fid
+            pkey = _face_persist_key(model, face)
+            if pkey is not None:
+                _register_unique_key(face_id_by_persist, pkey, fid)
+            fp = _face_geom_fingerprint(face, b_idx)
+            _register_unique_key(face_id_by_fp, fp, fid)
+
             faces_out.append({
                 "face_id": fid,
                 "body_index": b_idx,
@@ -66,8 +124,30 @@ def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str
             })
             adj_faces = list(_safe_call(edge, "GetTwoAdjacentFaces2", default=[]) or [])
             for af in adj_faces:
-                fid = face_id_map.get(id(af))
-                if fid is not None:
+                # 1. 一级：id(face) 快路径
+                fid = face_id_by_pyid.get(id(af))
+                ambiguous = False
+                # 2. 二级：合法整数 GetFaceId / GetPersistReference3 字节键
+                if fid is None:
+                    pkey = _face_persist_key(model, af)
+                    if pkey is not None and pkey in face_id_by_persist:
+                        cand = face_id_by_persist[pkey]
+                        if cand is None:
+                            ambiguous = True
+                        else:
+                            fid = cand
+                # 3. 三级：几何指纹（含可选 GetBox 6 坐标）
+                if fid is None and not ambiguous:
+                    fp = _face_geom_fingerprint(af, b_idx)
+                    if fp in face_id_by_fp:
+                        cand = face_id_by_fp[fp]
+                        if cand is None:
+                            ambiguous = True
+                        else:
+                            fid = cand
+                if ambiguous:
+                    ambiguous_adjacency_count += 1
+                elif fid is not None:
                     adjacency.append({"face_id": fid, "edge_id": eid})
 
     return {
@@ -78,6 +158,7 @@ def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str
         "faces": faces_out,
         "edges": edges_out,
         "adjacency": adjacency,
+        "ambiguous_adjacency_count": ambiguous_adjacency_count,
     }
 
 
@@ -137,6 +218,110 @@ def select_face_by_semantics(
     except Exception:
         best_face.Select2(not clear_first, 0)
     return best_meta
+
+
+def select_edge_by_semantics(
+    model: Any,
+    normal_dir: Optional[Sequence[float]] = None,
+    surface_type: Optional[str] = None,
+    axis: str = "all",
+    min_length_mm: Optional[float] = None,
+    max_length_mm: Optional[float] = None,
+    circular: Optional[bool] = None,
+    diameter_mm: Optional[float] = None,
+    convex_only: bool = False,
+    concave_only: bool = False,
+    body_index: Optional[int] = None,
+    max_edges: int = 1,
+    clear_first: bool = True,
+    mark: int = 0,
+) -> Dict[str, Any]:
+    """按几何语义（邻接面法向/曲面类型 + 长度/轴向/圆边/凸凹）选择边线。"""
+    descriptors, errors = iter_model_edges(model, body_index=body_index)
+    if not descriptors:
+        return {"status": "not_found", "selected_count": 0, "selected": [], "errors": errors}
+
+    candidates, _rejected = filter_edges(
+        descriptors,
+        axis=axis,
+        min_length_mm=min_length_mm,
+        max_length_mm=max_length_mm,
+        circular=circular,
+        diameter_mm=diameter_mm,
+        convex_only=convex_only,
+        concave_only=concave_only,
+    )
+
+    target_norm = None
+    if normal_dir is not None and len(normal_dir) >= 3:
+        mag = math.sqrt(sum(float(x) ** 2 for x in normal_dir[:3]))
+        if mag > 1e-12:
+            target_norm = [float(x) / mag for x in normal_dir[:3]]
+
+    matched: List[Dict[str, Any]] = []
+    for desc in candidates:
+        edge = desc.get("edge")
+        if edge is None:
+            continue
+        if target_norm is not None or surface_type:
+            adj_faces = list(_safe_call(edge, "GetTwoAdjacentFaces2", default=[]) or [])
+            adj_ok = False
+            for af in adj_faces:
+                norm_ok = target_norm is None
+                stype_ok = not surface_type
+                if target_norm is not None:
+                    fnorm = _safe_call(af, "Normal", default=None)
+                    if isinstance(fnorm, (list, tuple)) and len(fnorm) >= 3:
+                        dot = sum(float(fnorm[i]) * target_norm[i] for i in range(3))
+                        if dot >= 0.7:
+                            norm_ok = True
+                if surface_type:
+                    surf = _safe_call(af, "GetSurface", default=None)
+                    is_plane = bool(_safe_call(surf, "IsPlane", default=False)) if surf is not None else False
+                    is_cyl = bool(_safe_call(surf, "IsCylinder", default=False)) if surf is not None else False
+                    stype = "plane" if is_plane else ("cylinder" if is_cyl else "other")
+                    if stype == surface_type:
+                        stype_ok = True
+                if norm_ok and stype_ok:
+                    adj_ok = True
+                    break
+            if not adj_ok:
+                continue
+        matched.append(desc)
+
+    if not matched:
+        return {"status": "not_found", "selected_count": 0, "selected": [], "errors": errors}
+
+    limit = max(1, int(max_edges))
+    if clear_first:
+        try:
+            model.ClearSelection2(True)
+        except Exception:
+            pass
+
+    selected_out: List[Dict[str, Any]] = []
+    for desc in matched[:limit]:
+        edge = desc.get("edge")
+        if edge is not None and _select_edge(edge, append=len(selected_out) > 0, mark=mark):
+            selected_out.append({
+                "index": desc.get("index"),
+                "body_index": desc.get("body_index"),
+                "edge_index": desc.get("edge_index"),
+                "length_mm": desc.get("length_mm"),
+                "is_circle": desc.get("is_circle"),
+                "diameter_mm": desc.get("diameter_mm"),
+                "convexity": desc.get("convexity"),
+            })
+
+    if not selected_out:
+        return {"status": "not_found", "selected_count": 0, "selected": [], "errors": errors}
+
+    return {
+        "status": "ok",
+        "selected_count": len(selected_out),
+        "selected": selected_out,
+        "errors": errors,
+    }
 
 
 def recognize_step_features(model: Any) -> Dict[str, Any]:

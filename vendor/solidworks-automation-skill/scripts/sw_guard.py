@@ -116,8 +116,7 @@ class SystemOptionGuard:
             orig = bool(self._sw.GetUserPreferenceToggle(pref_id))
             self._saved[key] = orig
             self._types[key] = "toggle"
-            if not self._is_nested:
-                self._flush_journal()
+            self._flush_journal(merge_existing=self._is_nested)
         self._sw.SetUserPreferenceToggle(pref_id, bool(new_value))
 
     def set_integer(self, pref_id: int, value: int) -> None:
@@ -126,14 +125,31 @@ class SystemOptionGuard:
             orig = int(self._sw.GetUserPreferenceIntegerValue(pref_id))
             self._saved[key] = orig
             self._types[key] = "integer"
-            if not self._is_nested:
-                self._flush_journal()
+            self._flush_journal(merge_existing=self._is_nested)
         self._sw.SetUserPreferenceIntegerValue(pref_id, int(value))
 
-    def _flush_journal(self) -> None:
+    def _flush_journal(self, merge_existing: bool = False) -> None:
         self.journal_path.parent.mkdir(parents=True, exist_ok=True)
+        prefs_to_write = dict(self._saved)
+        types_to_write = dict(self._types)
+        if merge_existing and self.journal_path.exists():
+            try:
+                existing = json.loads(self.journal_path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and existing.get("pid") == os.getpid():
+                    old_prefs = existing.get("prefs") if isinstance(existing.get("prefs"), dict) else {}
+                    old_types = existing.get("types") if isinstance(existing.get("types"), dict) else {}
+                    merged_prefs = dict(old_prefs)
+                    merged_types = dict(old_types)
+                    for k, v in self._saved.items():
+                        if k not in merged_prefs:
+                            merged_prefs[k] = v
+                            merged_types[k] = self._types.get(k, "toggle")
+                    prefs_to_write = merged_prefs
+                    types_to_write = merged_types
+            except Exception:
+                pass
         payload = json.dumps(
-            {"pid": os.getpid(), "prefs": self._saved, "types": self._types},
+            {"pid": os.getpid(), "prefs": prefs_to_write, "types": types_to_write},
             indent=2,
             ensure_ascii=False,
         )

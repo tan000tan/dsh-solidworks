@@ -39,9 +39,9 @@
 | 复核流程 | 当前文档复核、排除已复核实体、STEP 导入、零部件替换 |
 | 诊断 | 环境体检、插件状态、工具清单、策略与权限诊断 |
 
-当前经 MCP 注册 **83 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。逐个工具的状态——已实现、已注册、自动化测试通过、真实 SolidWorks 通过、尚未验证——见 [docs/FEATURE_MATRIX.zh.md](docs/FEATURE_MATRIX.zh.md)。
+当前经 MCP 注册 **87 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。逐个工具的状态——已实现、已注册、自动化测试通过、真实 SolidWorks 通过、尚未验证——见 [docs/FEATURE_MATRIX.zh.md](docs/FEATURE_MATRIX.zh.md)。
 
-上面的能力列表并不是同等成熟。沿用自 v0.3.2 的 71 工具全量真机走查基线里，**83 个工具中 33 个 `verified`（其中 7 个只验证了主路径）、13 个 `failed`、24 个 `blocked`**（缺前置条件，例如无 Motion 许可、目标不是 ActiveDoc）。在 v0.6.0 针对 SolidWorks 2026 SP4.1 的定向真机复测中，**D-01（冷启动门禁与 `connect`）、D-02（`open_document` 切换 `ActiveDoc`）、D-03a/D-03b（装配组件归属与跨进程账本）、D-04（`shell` `VT_VOID`）、D-05（`list_edges`）、D-06（`chamfer`）、D-07（`pattern`）、D-08（`solidworks_add_coincident_mate` 装饰器）、D-10（`export_active` PDF 导出）、D-11（`interference_check` 空装配体）、以及 D-12（尺寸 `ICE` 映射）** 均已实机复测通过；**D-09、D-13（`pack_and_go`）与 `solidworks_revolve` 明确延后至 v0.6.0 处理**。依赖某个工具前先看矩阵里的 `Real SolidWorks` 列；返回成功只说明调用跑到结束，不代表几何一定正确。
+上面的能力列表并不是同等成熟。沿用自 v0.3.2 的 71 工具全量真机走查基线里，**v0.3.2 基线共 71 项，其中 33 项 `verified`（其中 7 项只验证了主路径）、13 项 `failed`、24 项 `blocked`**（缺前置条件，例如无 Motion 许可、目标不是 ActiveDoc）。在 v0.6.0 针对 SolidWorks 2026 SP4.1 的定向真机复测中，**D-01（冷启动门禁与 `connect`）、D-02（`open_document` 切换 `ActiveDoc`）、D-03a/D-03b（装配组件归属与跨进程账本）、D-04（`shell` `VT_VOID`）、D-05（`list_edges`）、D-06（`chamfer`）、D-07（`pattern`）、D-08（`solidworks_add_coincident_mate` 装饰器）、D-10（`export_active` PDF 导出）、D-11（`interference_check` 空装配体）、以及 D-12（尺寸 `ICE` 映射）** 均已实机复测通过；**D-09、D-13（`pack_and_go`）与 `solidworks_revolve` 明确延后至 v0.6.0 处理**。依赖某个工具前先看矩阵里的 `Real SolidWorks` 列；返回成功只说明调用跑到结束，不代表几何一定正确。
 
 ## 运行要求
 
@@ -74,7 +74,7 @@ npm run doctor
 
 | 模式 | 行为 |
 | :--- | :--- |
-| `read-only`（默认） | 只发布读取与分析类工具（83 个中的 22 个）。创建/修改/保存/导出类工具不下发，无法调用。 |
+| `read-only`（默认） | 只发布读取与分析类工具（87 个中的 25 个）。创建/修改/保存/导出类工具不下发，无法调用。 |
 | `standard` | 发布建模类工具；保存、关闭、导出等破坏性工具仍然不下发。 |
 | `full` | 破坏性工具可调用，且每次高风险调用都需要宿主应用侧的人工确认。 |
 
@@ -89,7 +89,7 @@ npm run doctor
 
 | 项目 | 状态 |
 | :--- | :--- |
-| 当前版本 | **v0.6.0**（`package.json`，83 个 MCP 工具 + 3 个宿主元工具；完成 D-09、D-13、D-14、`solidworks_revolve`（`0.0000%` 体积误差）、同心配合、2D 工程图出图、FeatureGraph IR 执行/回滚与 Stage 5 实机闭环） |
+| 当前版本 | **v0.6.0**（`package.json`，87 个 MCP 工具 + 3 个宿主元工具；完成 D-09、D-13、D-14、`solidworks_revolve`（`0.0000%` 体积误差）、同心配合、2D 工程图出图、FeatureGraph IR 执行/回滚与 Stage 5 实机闭环） |
 | DSH 插件目录 | 当前线上目录指向 **v0.3.2**（PR #16343 于 2026-11-17 合并）；v0.6.0 目录更新 PR 待发布后提交 |
 | 真机验证 | Windows 11 x64 + SolidWorks 2026 SP4.1：含 v0.6.0 实机复测项与沿用 v0.3.2 全量基线，见 [docs/verification.zh.md](docs/verification.zh.md) |
 | Other SolidWorks versions (unverified) | **未验证**——仅为标称兼容，代码中无版本门控 |

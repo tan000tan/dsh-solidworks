@@ -1,0 +1,441 @@
+"""MC-2 离线回归测试：B-Rep 语义选边、符号化 AST/DFM、制造派发、双闭环自愈、5 套工业模板与 4 个新 MCP 工具（零 COM / 零 SKIP）。"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MCP_SERVER_DIR = REPO_ROOT / "vendor" / "solidworks-automation-skill" / "mcp-server"
+SCRIPTS_DIR = REPO_ROOT / "vendor" / "solidworks-automation-skill" / "scripts"
+VENDOR_ROOT = REPO_ROOT / "vendor" / "solidworks-automation-skill"
+
+for _p in (str(VENDOR_ROOT), str(SCRIPTS_DIR), str(MCP_SERVER_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cad_graph_executor
+import feature_graph_ir
+import server
+import sw_brep
+import sw_manufacturing
+import sw_self_heal
+import sw_symbolic_dfm
+
+
+def _make_face(
+    *,
+    is_plane: bool = True,
+    is_cyl: bool = False,
+    area_m2: float = 0.0025,
+    normal=(0.0, 0.0, 1.0),
+    face_id: int = 0,
+    box=None,
+):
+    surf = mock.MagicMock()
+    surf.IsPlane.return_value = is_plane
+    surf.IsCylinder.return_value = is_cyl
+    face = mock.MagicMock()
+    face.GetSurface.return_value = surf
+    face.GetArea.return_value = area_m2
+    face.Normal = normal
+    face.GetFaceId.return_value = face_id
+    if box is not None:
+        face.GetBox.return_value = box
+    else:
+        face.GetBox.return_value = None
+    face.Select4.return_value = True
+    face.Select2.return_value = True
+    return face
+
+
+class TestM1BRepSemanticsAndTools(unittest.TestCase):
+    def test_extract_brep_graph_com_different_wrapper_matches_by_face_id(self):
+        f_top_a = _make_face(is_plane=True, area_m2=0.0025, normal=(0.0, 0.0, 1.0), face_id=101)
+        f_top_b = _make_face(is_plane=True, area_m2=0.0025, normal=(0.0, 0.0, 1.0), face_id=101)
+        f_cyl_a = _make_face(is_plane=False, is_cyl=True, area_m2=0.0005, normal=(1.0, 0.0, 0.0), face_id=202)
+        f_cyl_b = _make_face(is_plane=False, is_cyl=True, area_m2=0.0005, normal=(1.0, 0.0, 0.0), face_id=202)
+
+        edge = mock.MagicMock()
+        edge.GetCurveParams2.return_value = [0, 0, 0, 0.05, 0, 0, 0.0]
+        edge.GetLength.return_value = 0.05
+        edge.GetTwoAdjacentFaces2.return_value = [f_top_b, f_cyl_b]
+
+        body = mock.MagicMock()
+        body.GetFaces.return_value = [f_top_a, f_cyl_a]
+        body.GetEdges.return_value = [edge]
+
+        model = mock.MagicMock()
+        model.GetBodies2.return_value = [body]
+        model.Extension.GetPersistReference3.return_value = None
+
+        graph = sw_brep.extract_brep_graph(model)
+        self.assertEqual(graph["status"], "ok")
+        self.assertEqual(graph["ambiguous_adjacency_count"], 0)
+        self.assertEqual(len(graph["adjacency"]), 2)
+        self.assertEqual({a["face_id"] for a in graph["adjacency"]}, {0, 1})
+
+    def test_extract_brep_graph_parallel_equal_area_collision_marked_ambiguous(self):
+        # 两个对称平行等面积平面且无 FaceId / PersistRef / GetBox，绝不静默误合并
+        f1 = _make_face(is_plane=True, area_m2=0.001, normal=(0.0, 0.0, 1.0), face_id=0, box=None)
+        f2 = _make_face(is_plane=True, area_m2=0.001, normal=(0.0, 0.0, 1.0), face_id=0, box=None)
+        f_wrapper = _make_face(is_plane=True, area_m2=0.001, normal=(0.0, 0.0, 1.0), face_id=0, box=None)
+
+        edge = mock.MagicMock()
+        edge.GetCurveParams2.return_value = [0, 0, 0, 0.02, 0, 0, 0.0]
+        edge.GetLength.return_value = 0.02
+        edge.GetTwoAdjacentFaces2.return_value = [f_wrapper]
+
+        body = mock.MagicMock()
+        body.GetFaces.return_value = [f1, f2]
+        body.GetEdges.return_value = [edge]
+
+        model = mock.MagicMock()
+        model.GetBodies2.return_value = [body]
+        model.Extension.GetPersistReference3.return_value = None
+
+        graph = sw_brep.extract_brep_graph(model)
+        self.assertEqual(graph["status"], "ok")
+        self.assertEqual(graph["ambiguous_adjacency_count"], 1)
+        self.assertEqual(graph["adjacency"], [])
+
+    def test_select_edge_by_semantics_and_sheet_metal_flange(self):
+        f_top = _make_face(is_plane=True, normal=(0.0, 0.0, 1.0), face_id=1)
+        f_side = _make_face(is_plane=True, normal=(1.0, 0.0, 0.0), face_id=2)
+
+        e_short = mock.MagicMock()
+        e_short.GetCurveParams2.return_value = [0, 0, 0, 1, 0, 0, 0.0]
+        e_short.GetLength.return_value = 0.01  # 10 mm
+        e_short.GetStartVertex.return_value.GetPoint.return_value = [0.0, 0.0, 0.0]
+        e_short.GetEndVertex.return_value.GetPoint.return_value = [0.01, 0.0, 0.0]
+        e_short.GetTwoAdjacentFaces2.return_value = [f_side]
+        e_short.Select2.return_value = True
+
+        e_long = mock.MagicMock()
+        e_long.GetCurveParams2.return_value = [0, 0, 0, 1, 0, 0, 0.0]
+        e_long.GetLength.return_value = 0.08  # 80 mm
+        e_long.GetStartVertex.return_value.GetPoint.return_value = [0.0, 0.0, 0.0]
+        e_long.GetEndVertex.return_value.GetPoint.return_value = [0.08, 0.0, 0.0]
+        e_long.GetTwoAdjacentFaces2.return_value = [f_top]
+        e_long.Select2.return_value = True
+
+        body = mock.MagicMock()
+        body.GetEdges.return_value = [e_short, e_long]
+        model = mock.MagicMock()
+        model.GetBodies2.return_value = [body]
+        model.FeatureManager.InsertSheetMetalEdgeFlange2.return_value = mock.MagicMock(Name="EdgeFlange1")
+
+        res = sw_brep.select_edge_by_semantics(
+            model,
+            normal_dir=(0, 0, 1),
+            surface_type="plane",
+            min_length_mm=50.0,
+            max_edges=1,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["selected_count"], 1)
+        self.assertAlmostEqual(res["selected"][0]["length_mm"], 80.0, places=2)
+
+        feat = sw_manufacturing.sheet_metal_edge_flange(
+            model,
+            length_m=0.02,
+            angle_deg=90.0,
+            edge_semantics={"normal_dir": (0, 0, 1), "min_length_mm": 50.0},
+        )
+        self.assertIsNotNone(feat)
+        model.FeatureManager.InsertSheetMetalEdgeFlange2.assert_called_once()
+
+    def test_m1_mcp_tools_wired(self):
+        tools = server.mcp._tool_manager._tools
+        self.assertIn("solidworks_select_by_semantics", tools)
+        self.assertIn("solidworks_recognize_step_features", tools)
+
+        fake_model = mock.MagicMock()
+        with mock.patch.object(server, "_active_model_required", return_value=(mock.MagicMock(), fake_model)):
+            with mock.patch("sw_brep.select_edge_by_semantics", return_value={"status": "ok", "selected_count": 1, "selected": [{"index": 0}]}):
+                raw = server.solidworks_select_by_semantics_tool(
+                    server._SelectBySemanticsInput(target="edge", normal_dir=[0, 0, 1])
+                )
+                data = json.loads(raw)
+                self.assertEqual(data["status"], "ok")
+                self.assertEqual(data["selected_count"], 1)
+
+            with mock.patch("sw_brep.recognize_step_features", return_value={"status": "ok", "recognized": {"planar_faces": 2}}):
+                raw_rec = server.solidworks_recognize_step_features_tool(
+                    server._RecognizeStepFeaturesInput()
+                )
+                self.assertEqual(json.loads(raw_rec)["recognized"]["planar_faces"], 2)
+
+
+class TestM2SymbolicDfmAndExecutorDispatch(unittest.TestCase):
+    def test_restricted_ast_evaluator_safe_and_blocks_injection(self):
+        self.assertAlmostEqual(sw_symbolic_dfm.evaluate_symbolic_expression('"width" * 0.5 + max(2, 5)', {"width": 100.0}), 55.0)
+        with self.assertRaises(ValueError):
+            sw_symbolic_dfm.evaluate_symbolic_expression('__import__("os").system("echo hi")', {})
+        with self.assertRaises(ValueError):
+            sw_symbolic_dfm.evaluate_symbolic_expression("10 / 0", {})
+        with self.assertRaises(ValueError):
+            sw_symbolic_dfm._resolve_equation_env({"a": '"b" + 1', "b": '"a" + 1'})
+        _rn, _renv, cyc_findings = sw_symbolic_dfm.resolve_symbolic_parameters([], equations={"a": '"b" + 1', "b": '"a" + 1'})
+        self.assertTrue(any(f.code == "SYMBOLIC_EXPR_ERROR" for f in cyc_findings))
+
+    def test_apply_equations_updates_existing_and_mock_compatible(self):
+        eq_mgr = mock.MagicMock()
+        eq_mgr.GetCount.return_value = 1
+        eq_mgr.Equation.return_value = '"width" = 50'
+        model = mock.MagicMock()
+        model.GetEquationMgr.return_value = eq_mgr
+
+        res = sw_symbolic_dfm.apply_equations_to_model(model, {"width": 120, "depth": '"width" * 0.2'})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["updated_count"], 1)
+        self.assertEqual(res["added_count"], 1)
+        eq_mgr.Delete.assert_called_once_with(0)
+        self.assertEqual(eq_mgr.Add2.call_count, 2)
+
+    def test_preflight_dfm_handles_symbolic_and_meter_keys(self):
+        nodes = [
+            {"id": "n1", "type": "extrude_cut", "parameters": {"depth_m": '"d" / 1000.0', "hole_dia_m": 0.0005}},
+            {"id": "n2", "type": "rib", "parameters": {"thickness_m": 0.001}},
+            {"id": "n3", "type": "extrude_boss", "parameters": {"depth_m": '"bad_var" + 1'}},
+        ]
+        res = sw_symbolic_dfm.preflight_dfm_and_constraints(nodes, equations={"d": 10.0})
+        self.assertEqual(res["status"], "fail")
+        codes = {f["code"] for f in res["findings"]}
+        self.assertIn("DFM_MIN_HOLE_DIA", codes)
+        self.assertIn("DFM_THIN_RIB", codes)
+        self.assertIn("SYMBOLIC_EXPR_ERROR", codes)
+
+    def test_executor_dispatches_extended_primitives_and_rolls_back_dirty_feature(self):
+        fake_sw = mock.MagicMock()
+        fake_model = mock.MagicMock()
+        fake_model.GetTitle.return_value = "Part1"
+        fake_model.GetPathName.return_value = ""
+        fake_model.FirstFeature.return_value = None
+        fake_model.Extension.SelectByID2.return_value = True
+        fake_model.FeatureManager.InsertRefPlane.return_value = mock.MagicMock(Name="Plane1")
+
+        graph = {
+            "graph_id": "dispatch_ext",
+            "target_part_name": "ext_part",
+            "equations": {"thk": 2.0},
+            "nodes": {
+                "p1": {"type": "reference_plane", "name": "Plane_Off", "parameters": {"base_plane": "Front Plane", "offset_mm": 10.0}, "depends_on": []},
+                "sk1": {"type": "sketch_2d", "name": "Sk1", "parameters": {"plane": "Front Plane", "shape": "circle", "radius_m": 0.01}, "depends_on": ["p1"]},
+                "sk2": {"type": "sketch_2d", "name": "Sk2", "parameters": {"plane": "Plane_Off", "shape": "circle", "radius_m": 0.005}, "depends_on": ["sk1"]},
+                "sw1": {"type": "sweep", "name": "Sweep1", "parameters": {}, "depends_on": ["sk1", "sk2"]},
+                "lf1": {"type": "loft", "name": "Loft1", "parameters": {}, "depends_on": ["sk1", "sk2"]},
+                "rb1": {"type": "rib", "name": "Rib1", "parameters": {"thickness_mm": 4.0}, "depends_on": ["sk1"]},
+                "bf1": {"type": "sheet_metal_base_flange", "name": "BF1", "parameters": {"thickness_mm": '"thk"'}, "depends_on": ["sk1"]},
+                "ef1": {"type": "sheet_metal_edge_flange", "name": "EF1", "parameters": {"length_mm": 15.0, "angle_deg": 90.0}, "depends_on": ["bf1"]},
+            },
+        }
+
+        executor = cad_graph_executor.CADGraphExecutor(sta_worker=None, sw_app=fake_sw, auto_rollback_on_failure=True)
+        with (
+            mock.patch.object(cad_graph_executor, "start_sketch"),
+            mock.patch.object(cad_graph_executor, "sketch_circle"),
+            mock.patch.object(cad_graph_executor, "end_sketch"),
+            mock.patch.object(cad_graph_executor, "current_sketch_name", side_effect=lambda _m, fallback="Sk": fallback),
+            mock.patch.object(cad_graph_executor, "get_sta_worker", return_value=None),
+            mock.patch("sw_manufacturing.create_sweep_native", return_value=mock.MagicMock(Name="Sweep1")) as m_sweep,
+            mock.patch("sw_manufacturing.create_loft_native", return_value=mock.MagicMock(Name="Loft1")) as m_loft,
+            mock.patch("sw_manufacturing.create_rib_native", return_value=mock.MagicMock(Name="Rib1")) as m_rib,
+            mock.patch("sw_manufacturing.sheet_metal_base_flange", return_value=mock.MagicMock(Name="BF1")) as m_bf,
+            mock.patch("sw_manufacturing.sheet_metal_edge_flange", return_value=mock.MagicMock(Name="EF1")) as m_ef,
+        ):
+            res = executor.execute(graph, model_doc=fake_model, collect_metrics=False, preflight_dfm=True, apply_equations=True)
+            self.assertTrue(res.success, res.diagnostics)
+            m_sweep.assert_called_once()
+            m_loft.assert_called_once()
+            m_rib.assert_called_once()
+            m_bf.assert_called_once()
+            m_ef.assert_called_once()
+
+        fake_model.FirstFeature.return_value = None
+        fake_model.FirstFeature.side_effect = None
+        dirty_model = mock.MagicMock()
+        dirty_model.GetTitle.return_value = "DirtyPart"
+        dirty_model.GetPathName.return_value = ""
+
+        # 验证脏特征回滚差集捕获（模拟 _dispatch_feature 抛异常前已向特征树写入半成品特征）
+        registered = []
+        dirty_feat = mock.MagicMock()
+        dirty_feat.Name = "DirtyHalfFeat"
+        dirty_feat.GetNextFeature.return_value = None
+        dirty_model.FirstFeature.return_value = None
+
+        def dispatch_and_dirty(**_kwargs):
+            dirty_model.FirstFeature.return_value = dirty_feat
+            raise RuntimeError("boom_mid_feature")
+
+        bad_graph = {
+            "graph_id": "dirty_rb",
+            "nodes": {"sk_bad": {"type": "sketch_2d", "name": "SkBad", "parameters": {"shape": "circle", "radius_m": 0.01}, "depends_on": []}},
+        }
+        orig_register = cad_graph_executor.CADTaskContext.register_feature
+
+        def spy_register(self_ctx, feature_name, feature_type="feature"):
+            registered.append(feature_name)
+            return orig_register(self_ctx, feature_name, feature_type)
+
+        with (
+            mock.patch.object(cad_graph_executor, "get_sta_worker", return_value=None),
+            mock.patch.object(cad_graph_executor.CADTaskContext, "register_feature", spy_register),
+            mock.patch.object(executor, "_dispatch_feature", side_effect=dispatch_and_dirty),
+        ):
+            res_bad = executor.execute(bad_graph, model_doc=dirty_model, collect_metrics=False)
+            self.assertFalse(res_bad.success)
+            self.assertTrue(res_bad.rollback_occurred)
+            self.assertIn("DirtyHalfFeat", registered)
+
+
+class TestM3SelfHealTemplatesAndSandbox(unittest.TestCase):
+    def test_self_heal_loop_visual_review_triggers_retry(self):
+        loop = sw_self_heal.SelfHealingCadLoop(max_rounds=3)
+        rollbacks = []
+        review_calls = []
+
+        def exec_fn(p):
+            return {"ok": True, "volume_mm3": 5000.0, "fillet_mm": p["fillet_mm"]}
+
+        def review_fn(res):
+            review_calls.append(res["fillet_mm"])
+            if res["fillet_mm"] > 3.0:
+                return {"ok": False, "error": "visual_seam_defect"}
+            return {"ok": True, "summary": "clean"}
+
+        out = loop.run_with_healing(
+            {"fillet_mm": 5.0},
+            exec_fn,
+            lambda: rollbacks.append(1),
+            lambda p, _r, _e: {**p, "fillet_mm": p["fillet_mm"] * 0.5},
+            review_fn=review_fn,
+        )
+        self.assertEqual(out["status"], "healed")
+        self.assertEqual(out["rounds"], 2)
+        self.assertEqual(len(rollbacks), 1)
+        self.assertEqual(review_calls, [5.0, 2.5])
+
+    def test_all_5_industrial_templates_pass_dfm_and_mock_executor(self):
+        tpls = sw_symbolic_dfm.load_industrial_templates()
+        self.assertEqual(len(tpls), 5)
+
+        fake_sw = mock.MagicMock()
+        fake_model = mock.MagicMock()
+        fake_model.GetTitle.return_value = "TplPart"
+        fake_model.GetPathName.return_value = ""
+        fake_model.FirstFeature.return_value = None
+        fake_model.Extension.SelectByID2.return_value = True
+        fake_model.FeatureManager.InsertRefPlane.return_value = mock.MagicMock(Name="Plane_Step")
+
+        executor = cad_graph_executor.CADGraphExecutor(sta_worker=None, sw_app=fake_sw)
+        with (
+            mock.patch.object(cad_graph_executor, "get_sta_worker", return_value=None),
+            mock.patch.object(cad_graph_executor, "start_sketch"),
+            mock.patch.object(cad_graph_executor, "end_sketch"),
+            mock.patch.object(cad_graph_executor, "sketch_circle"),
+            mock.patch.object(cad_graph_executor, "sketch_rectangle"),
+            mock.patch.object(cad_graph_executor, "sketch_line"),
+            mock.patch.object(cad_graph_executor, "extrude_boss", return_value=mock.MagicMock(Name="Boss1")),
+            mock.patch.object(cad_graph_executor, "extrude_cut", return_value=mock.MagicMock(Name="Cut1")),
+            mock.patch.object(cad_graph_executor, "chamfer", return_value=mock.MagicMock(Name="Chamfer1")),
+            mock.patch.object(cad_graph_executor, "current_sketch_name", side_effect=lambda _m, fallback="Sk": fallback),
+            mock.patch("sw_manufacturing.create_rib_native", return_value=mock.MagicMock(Name="Rib1")),
+            mock.patch("sw_manufacturing.sheet_metal_base_flange", return_value=mock.MagicMock(Name="BF1")),
+            mock.patch("sw_manufacturing.sheet_metal_edge_flange", return_value=mock.MagicMock(Name="EF1")),
+        ):
+            for tpl in tpls:
+                graph_dict = sw_symbolic_dfm.build_template_feature_graph(tpl["id"])
+                self.assertEqual(graph_dict["dfm_preflight"]["error_count"], 0, tpl["id"])
+                ir = feature_graph_ir.compile_feature_graph_from_dict(graph_dict)
+                self.assertTrue(len(ir.nodes) >= 3)
+                exec_res = executor.execute(graph_dict, model_doc=fake_model, collect_metrics=False, preflight_dfm=True)
+                self.assertTrue(exec_res.success, f"{tpl['id']}: {exec_res.diagnostics}")
+
+    def test_execute_graph_with_self_healing_new_doc_vs_external_doc(self):
+        seen_model_docs = []
+
+        class FakeExecutor:
+            def __init__(self):
+                self.calls = 0
+
+            def execute(self, graph_input, model_doc=None, **_kwargs):
+                self.calls += 1
+                seen_model_docs.append(model_doc)
+                ok = self.calls >= 2
+                return {
+                    "success": ok,
+                    "status": "COMPLETED" if ok else "ROLLED_BACK",
+                    "failed_nodes": [] if ok else ["f1"],
+                    "node_records": {} if ok else {"f1": {"error_message": "fillet radius too large"}},
+                    "mass_properties": {"volume_mm3": 1000.0 if ok else 0.0},
+                    "diagnostics": {},
+                }
+
+        g = {"graph_id": "sh1", "nodes": {"f1": {"type": "fillet", "name": "F1", "parameters": {"radius_mm": 10.0}}}}
+        ex = FakeExecutor()
+        out = sw_self_heal.execute_graph_with_self_healing(ex, g, max_rounds=3, model_doc=None)
+        self.assertEqual(out["status"], "healed")
+        self.assertEqual(seen_model_docs, [None, None])
+
+    def test_execute_feature_graph_visual_review_sandbox_blocks_outside_and_no_vendor_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            allowed = Path(td) / "allowed"
+            outside = Path(td) / "outside"
+            allowed.mkdir()
+            outside.mkdir()
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([str(allowed)])}, clear=False):
+                os.environ.pop("DSH_DEFAULT_CWD", None)
+                raw = server.solidworks_execute_feature_graph(
+                    server.FeatureGraphExecuteInput(
+                        graph={"graph_id": "g1", "nodes": {}},
+                        run_visual_review=True,
+                        review_output_dir=str(outside / "rev"),
+                    )
+                )
+                payload = json.loads(raw)
+                self.assertEqual(payload["status"], "error")
+                self.assertIn("outside allowed roots", str(payload.get("message", "")))
+
+            # 无 review_output_dir / output_path / DSH_ALLOWED_ROOTS / DSH_DEFAULT_CWD 时拒绝回退到仓库根或 vendor
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("DSH_ALLOWED_ROOTS", "DSH_DEFAULT_CWD")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                raw2 = server.solidworks_execute_feature_graph(
+                    server.FeatureGraphExecuteInput(
+                        graph={"graph_id": "g2", "nodes": {}},
+                        run_visual_review=True,
+                    )
+                )
+                payload2 = json.loads(raw2)
+                self.assertEqual(payload2["status"], "error")
+                self.assertIn("refusing to write into repository/vendor root", str(payload2.get("message", "")))
+
+    def test_m2_mcp_tools_wired(self):
+        tools = server.mcp._tool_manager._tools
+        self.assertIn("solidworks_apply_equations", tools)
+        self.assertIn("solidworks_list_industrial_templates", tools)
+
+        list_raw = server.solidworks_list_industrial_templates_tool(server._ListIndustrialTemplatesInput())
+        list_data = json.loads(list_raw)
+        self.assertEqual(list_data["status"], "ok")
+        self.assertEqual(list_data["count"], 5)
+
+        tpl_raw = server.solidworks_list_industrial_templates_tool(
+            server._ListIndustrialTemplatesInput(template_id="flange_bearing_housing", overrides={"outer_dia_mm": 100.0})
+        )
+        tpl_data = json.loads(tpl_raw)
+        self.assertEqual(tpl_data["graph"]["equations"]["outer_dia"], 100.0)
+
+        with mock.patch.object(server, "_active_model_required", return_value=(mock.MagicMock(), mock.MagicMock())):
+            with mock.patch("sw_symbolic_dfm.apply_equations_to_model", return_value={"status": "ok", "equation_count": 1}):
+                eq_raw = server.solidworks_apply_equations_tool(server._ApplyEquationsInput(equations={"w": 50}))
+                self.assertEqual(json.loads(eq_raw)["status"], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

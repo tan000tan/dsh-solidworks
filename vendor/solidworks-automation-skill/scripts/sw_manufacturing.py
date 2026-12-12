@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from sw_connect import register_owned_document, validate_path_against_allowed_roots
 from sw_part import _callout_variant, _ensure_sketch_selected
@@ -257,25 +257,38 @@ def sheet_metal_edge_flange(
     length_m: float = 0.02,
     angle_deg: float = 90.0,
     edge_index: int = 0,
+    edge_semantics: Optional[Dict[str, Any]] = None,
 ):
-    """原生钣金边线法兰（InsertSheetMetalEdgeFlange2）。"""
+    """原生钣金边线法兰（InsertSheetMetalEdgeFlange2）。支持按 edge_semantics 语义选边或回退 edge_index。"""
     _exit_sketch_if_active(model)
-    bodies = model.GetBodies2(0, True) or []
-    edges = []
-    for b in bodies:
-        for e in (b.GetEdges() or []):
-            edges.append(e)
-    if not edges or edge_index >= len(edges):
-        raise RuntimeError("未找到可用于创建边线法兰的实体边线")
+    if edge_semantics:
+        try:
+            from .sw_brep import select_edge_by_semantics
+        except ImportError:
+            from sw_brep import select_edge_by_semantics
+        sel_kwargs = dict(edge_semantics)
+        sel_kwargs.setdefault("clear_first", True)
+        sel_kwargs.setdefault("mark", 1)
+        sel_res = select_edge_by_semantics(model, **sel_kwargs)
+        if sel_res.get("status") != "ok" or int(sel_res.get("selected_count", 0)) < 1:
+            raise RuntimeError(f"未找到满足语义条件 {edge_semantics} 的钣金边线")
+    else:
+        bodies = model.GetBodies2(0, True) or []
+        edges = []
+        for b in bodies:
+            for e in (b.GetEdges() or []):
+                edges.append(e)
+        if not edges or edge_index >= len(edges):
+            raise RuntimeError("未找到可用于创建边线法兰的实体边线")
 
-    model.ClearSelection2(True)
-    target_edge = edges[edge_index]
-    try:
-        sd = model.SelectionManager.CreateSelectData()
-        sd.Mark = 1
-        target_edge.Select4(False, sd)
-    except Exception:
-        target_edge.Select2(False, 1)
+        model.ClearSelection2(True)
+        target_edge = edges[edge_index]
+        try:
+            sd = model.SelectionManager.CreateSelectData()
+            sd.Mark = 1
+            target_edge.Select4(False, sd)
+        except Exception:
+            target_edge.Select2(False, 1)
 
     angle_rad = math.radians(float(angle_deg))
     feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(

@@ -14,7 +14,7 @@
  * 8. LIVE_COM_ECHO          SolidWorks 进程与 COM 接口在线回响与当前文档探测
  * 9. DSH_CLIENT_INTEGRATION DeepSeek Harness 桌面客户端集成与配置段校验
  * 10. MCP_CONFIG_VALIDITY   MCP 客户端配置文件格式合规性
- * 11. MCP_TOOLSET_INTEGRITY 71 个 CAD 工具集注册与 Manifest 完整性校验
+ * 11. MCP_TOOLSET_INTEGRITY CAD 工具集注册与 Manifest 完整性校验（与 lib/policy.js RISK_TABLE 动态同源）
  * 12. SANDBOX_ROOTS_SAFETY  读写沙箱物理目录存在性与路径穿越防御
  *
  * 自动输出脱敏诊断报告：

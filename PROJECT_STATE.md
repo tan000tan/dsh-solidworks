@@ -10,8 +10,8 @@
 | 基线分支 / Commit | `main` @ `fd3eab6` |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.6.0`（发布冻结，MC-1 不升版本号） |
 | 线上 DSH 市场已发布版本 | `v0.5.0`（`awesome-dsh-plugin` PR `#20379`） |
-| 当前微循环 | **MC-1**：SOP 基线立规 + 底座安全网真接线 + 历史契约拆弹（基于 `fd3eab6` 单原子提交，实际 SHA 以 `git rev-parse --short HEAD` 为准） |
-| 门禁状态 | `[本地门禁通过/待MC-2与实机]`（`npm.cmd test`=0；`run_test_all.mjs` 20/20 套件、`206/206` 顶层断言、`54/54` Python 套件 `371` 用例 0 跳过 0 失败；`doc-check.mjs` 28 PASS / 0 FAIL；`fault-injection.mjs` 25/25 PASS） |
+| 当前微循环 | **MC-2**：B-Rep 语义选体 + 符号化 IR/DFM + 视觉自愈闭环 + 工业模板库真接线 + MC-1 P1/P2 清零（基于 `abe66a0` 单原子提交，待步骤 5 Diff 复盘） |
+| 门禁状态 | `[本地门禁通过/待Diff复盘与实机]`（`npm.cmd test`=0；`run_test_all.mjs` 20/20 套件、`206/206` 顶层断言、`55/55` Python 套件 0 跳过 0 失败；`doc-check.mjs` 24 PASS / 0 FAIL / 0 SKIP；`fault-injection.mjs` 25/25 PASS） |
 
 ## 2. MC-1 关键改动指针
 
@@ -33,9 +33,10 @@
    - `lib/policy.js:11-13`、`tests/round2_regression_test.py:4-14,132-133`：MC-1 定向豁免修复基线 `fd3eab6` 遗留的截断 UTF-8 注释/断言文本坏字节（零逻辑/零 `RISK_TABLE`/零断言变更）。
    - `tests/v06_phase1_test.py`、`tests/mc1_safety_wiring_test.py`：补全离线死锁、崩溃恢复、路由、健康探针与 doctor 校验测试。
 
-## 3. 已知非阻断遗留项（Tracked Non-Blocking Tech Debt）
+## 3. MC-2 关键改动指针与遗留项状态
 
-以下已知问题在 MC-1 **刻意保留不改**，已登记待后续微循环处理：
-1. `vendor/solidworks-automation-skill/mcp-server/server.py:2772`：`atexit` 清理函数 `_couninitialize()` 中 `from scripts.sw_connect import _GLOBAL_STA_WORKER` 存在大小写笔误（`sw_connect.py` 中实际为 `_global_sta_worker`），被外层 `try/except` 吞掉，排入后续阶段统一治理。
-2. `docs/verification.md:7`（及中英文证据口径）：当前提及 `82 MCP tools + 3 host meta-tools`，而 `RISK_TABLE` 实际为 `83` 个 MCP 工具（`83 + 3 = 86`）；`docs/verification.md` 同步更新排入后续版本文档封版阶段。
-3. `sw_brep.py`、`sw_symbolic_dfm.py`、`sw_self_heal.py`、`templates/industrial_templates.json` 以及 `native/SwFastPathAddin/` 与真实 SolidWorks 2026 实机联调：明确排入 **MC-2** 接线与实机验证。
+1. **M1**：`sw_brep.py` 三级邻接匹配防误合并（`id` -> `GetFaceId`/`GetPersistReference3` -> 含 `GetBox` 几何指纹 + `ambiguous_adjacency_count`）与 `select_edge_by_semantics`；`sw_manufacturing.py:sheet_metal_edge_flange` 支持 `edge_semantics`；新增 `solidworks_select_by_semantics`（WRITE）、`solidworks_recognize_step_features`（READ）。
+2. **M2**：`sw_symbolic_dfm.py` 新增无 `eval()` 受限 AST 求值器、EquationMgr 同名更新兼容、双单位 `*_m`/`*_mm` DFM 预检与 5 套工业模板 IR 生成器；`feature_graph_ir.py` 新增 `equations`；`cad_graph_executor.py` 补齐 `REFERENCE_PLANE`/`RIB`/`SWEEP`/`LOFT`/`SHEET_METAL_BASE_FLANGE`/`SHEET_METAL_EDGE_FLANGE` 与半成品脏特征回滚差集捕获；新增 `solidworks_apply_equations`（WRITE）、`solidworks_list_industrial_templates`（READ）。
+3. **M3**：`sw_self_heal.py` 扩展 `review_fn`/`geometry_check_fn` 与 `execute_graph_with_self_healing`；`server.py:solidworks_execute_feature_graph` 接入 `preflight_dfm`/`apply_equations`/`self_heal`/`run_visual_review` 与 `validate_path_against_allowed_roots` 强沙箱校验。
+4. **M4 & M5**：工具契约全仓同步为 **87 MCP 工具（25 read / 35 write / 27 high）+ 3 宿主元工具 = 90 声明工具**；已清零 MC-1 P1/P2 瑕疵（`WaitNamedPipeW` `argtypes`/`restype`、`_run_locked` 实时刷新 `session_health`、`solidworks_recover` 实例同步、`_global_sta_worker` 大小写修正、嵌套 Guard 异键刷盘、`doctor.js` 注释更新）。
+5. **待后续处理**：SolidWorks 2026 SP4.1 实机端到端回归与 `native/SwFastPathAddin/` 早绑定 Named Pipe 代理联调，以及 MC-3 版本号升级封版。

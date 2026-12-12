@@ -1761,6 +1761,60 @@ class FeatureGraphExecuteInput(BaseInput):
 
     close_on_finish: bool = Field(default=False, description="Whether to close the document upon completion.")
 
+    preflight_dfm: bool = Field(default=True, description="Run symbolic expression resolution and DFM static preflight before modeling.")
+
+    apply_equations: bool = Field(default=True, description="Apply graph.equations to SolidWorks EquationMgr when present.")
+
+    self_heal: bool = Field(default=False, description="Enable multi-round rollback and parameter adjustment self-healing loop.")
+
+    max_heal_rounds: int = Field(default=3, ge=1, le=5, description="Maximum self-healing rounds when self_heal=True.")
+
+    run_visual_review: bool = Field(default=False, description="Run multi-view visual review after successful geometry execution.")
+
+    review_output_dir: Optional[str] = Field(default=None, description="Optional allowed directory for visual review artifacts.")
+
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class _SelectBySemanticsInput(BaseInput):
+    """Input for semantic face or edge selection without fragile index guessing."""
+
+    target: Literal["face", "edge"] = Field(default="face", description="Entity kind to select: 'face' or 'edge'.")
+    normal_dir: Optional[list[float]] = Field(default=None, description="Optional target normal vector [x, y, z].")
+    surface_type: Optional[str] = Field(default=None, description="Optional surface type filter: 'plane' or 'cylinder'.")
+    min_area_mm2: Optional[float] = Field(default=None, description="Minimum face area in mm^2 (target='face').")
+    axis: str = Field(default="all", description="Edge axis filter (target='edge'): 'x', 'y', 'z', 'vertical', or 'all'.")
+    min_length_mm: Optional[float] = Field(default=None, description="Minimum edge length in mm (target='edge').")
+    max_length_mm: Optional[float] = Field(default=None, description="Maximum edge length in mm (target='edge').")
+    circular: Optional[bool] = Field(default=None, description="Filter circular edges (target='edge').")
+    diameter_mm: Optional[float] = Field(default=None, description="Target circular edge diameter in mm (target='edge').")
+    convex_only: bool = Field(default=False, description="Select only convex edges (target='edge').")
+    concave_only: bool = Field(default=False, description="Select only concave edges (target='edge').")
+    body_index: Optional[int] = Field(default=None, description="Optional body index filter (target='edge').")
+    max_edges: int = Field(default=1, ge=1, le=100, description="Maximum edges to select (target='edge').")
+    clear_first: bool = Field(default=True, description="Clear current selection before selecting.")
+    mark: int = Field(default=0, description="Selection mark for edge selection (target='edge').")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class _RecognizeStepFeaturesInput(BaseInput):
+    """Input for recognizing geometric features on imported STEP/neutral bodies."""
+
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class _ApplyEquationsInput(BaseInput):
+    """Input for applying symbolic equations to active SolidWorks EquationMgr."""
+
+    equations: Dict[str, Any] = Field(..., description="Mapping of global variable names to numeric values or expressions.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class _ListIndustrialTemplatesInput(BaseInput):
+    """Input for listing industrial templates or instantiating a template FeatureGraphIR."""
+
+    template_id: Optional[str] = Field(default=None, description="Optional template ID to build a runnable FeatureGraphIR dict.")
+    overrides: Optional[Dict[str, Any]] = Field(default=None, description="Optional parameter overrides when template_id is provided.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -2774,9 +2828,9 @@ def _couninitialize() -> None:
         except Exception:
             pass
     try:
-        from scripts.sw_connect import _GLOBAL_STA_WORKER
-        if _GLOBAL_STA_WORKER is not None:
-            _GLOBAL_STA_WORKER.stop()
+        from scripts.sw_connect import _global_sta_worker
+        if _global_sta_worker is not None:
+            _global_sta_worker.stop()
     except Exception:
         pass
 
@@ -3263,6 +3317,8 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
         if track_health and not _is_connection_precheck_error_payload(payload):
             _sync_session_health_instance()
             _SESSION_HEALTH.record((time.perf_counter() - com_t0) * 1000.0)
+            if isinstance(payload, dict) and "session_health" in payload:
+                payload["session_health"] = _SESSION_HEALTH.status()
 
         if payload.get("status") not in {"error", "failed", "fail", "blocked"}:
 
@@ -4558,6 +4614,8 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
 
 
 
+        _sync_session_health_instance()
+
         return {
 
             "status": com_status,
@@ -4622,6 +4680,22 @@ def solidworks_compile_feature_graph(params: FeatureGraphCompileInput) -> str:
 
         plan = graph.compile_execution_plan()
 
+        from scripts.sw_symbolic_dfm import preflight_dfm_and_constraints
+        node_dicts = [
+            {
+                "id": nid,
+                "type": n.type.value if hasattr(n.type, "value") else str(n.type),
+                "name": n.name,
+                "parameters": dict(n.parameters or {}),
+                "depends_on": list(n.depends_on or []),
+            }
+            for nid, n in graph.nodes.items()
+        ]
+        dfm_preflight = preflight_dfm_and_constraints(
+            node_dicts,
+            equations=graph.equations or None,
+        )
+
         result = {
 
             "status": "success",
@@ -4633,6 +4707,10 @@ def solidworks_compile_feature_graph(params: FeatureGraphCompileInput) -> str:
             "node_count": len(graph.nodes),
 
             "execution_plan": plan,
+
+            "equations": dict(graph.equations or {}),
+
+            "dfm_preflight": dfm_preflight,
 
         }
 
@@ -4680,9 +4758,45 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
 
     """Execute a Feature Graph IR DAG in live SolidWorks."""
 
+    def _resolve_safe_review_dir() -> str:
+        from scripts.sw_connect import validate_path_against_allowed_roots
+
+        if params.review_output_dir:
+            candidate = str(params.review_output_dir)
+        elif params.output_path:
+            out_p = Path(params.output_path)
+            candidate = str(out_p.parent / f"{out_p.stem}_review")
+        else:
+            default_root = os.environ.get("DSH_DEFAULT_CWD", "").strip()
+            if not default_root:
+                raw_roots = os.environ.get("DSH_ALLOWED_ROOTS", "").strip()
+                if raw_roots:
+                    try:
+                        parsed_roots = json.loads(raw_roots)
+                        if isinstance(parsed_roots, list) and parsed_roots:
+                            default_root = str(parsed_roots[0])
+                    except Exception:
+                        default_root = raw_roots.split(os.pathsep)[0].strip()
+            if not default_root:
+                raise PermissionError(
+                    "Access denied: run_visual_review=True requires review_output_dir, output_path, "
+                    "DSH_DEFAULT_CWD, or DSH_ALLOWED_ROOTS (refusing to write into repository/vendor root)."
+                )
+            candidate = str(Path(default_root) / "_review")
+
+        if not validate_path_against_allowed_roots(candidate):
+            raise PermissionError(
+                f"Access denied: review_output_dir '{candidate}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
+            )
+        return candidate
+
     def op():
 
         from scripts.cad_graph_executor import CADGraphExecutor
+
+        review_dir: Optional[str] = None
+        if params.run_visual_review:
+            review_dir = _resolve_safe_review_dir()
 
         executor = CADGraphExecutor(
 
@@ -4691,6 +4805,20 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
             auto_rollback_on_failure=params.auto_rollback,
 
         )
+
+        if params.self_heal:
+            from scripts.sw_self_heal import execute_graph_with_self_healing
+
+            return execute_graph_with_self_healing(
+                executor=executor,
+                graph_dict=params.graph,
+                max_rounds=params.max_heal_rounds,
+                output_part_path=params.output_path,
+                model_doc=None,
+                preflight_dfm=params.preflight_dfm,
+                apply_equations=params.apply_equations,
+                review_output_dir=review_dir,
+            )
 
         result = executor.execute(
 
@@ -4702,9 +4830,24 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
 
             close_on_finish=params.close_on_finish,
 
+            preflight_dfm=params.preflight_dfm,
+
+            apply_equations=params.apply_equations,
+
         )
 
-        return result.to_dict()
+        out = result.to_dict()
+        if review_dir and out.get("success"):
+            out["review_output_dir"] = review_dir
+            try:
+                from scripts.sw_review import run_review
+                _sw, active_model = _active_model_required()
+                basename = str(out.get("target_part_name") or out.get("graph_id") or "review")
+                report, report_path = run_review(active_model, review_dir, basename=basename)
+                out["visual_review"] = {"status": "ok", "report_path": str(report_path), "report": report}
+            except Exception as rev_err:
+                out["visual_review"] = {"status": "error", "error": str(rev_err)}
+        return out
 
 
 
@@ -9091,6 +9234,86 @@ def solidworks_extract_brep_graph_tool(body_index: Optional[int] = None, respons
         _sw, model = _active_model_required()
         return extract_brep_graph(model, body_index=body_index)
     return _run_locked(op, response_format)
+
+
+@mcp.tool(name="solidworks_select_by_semantics", title="Select Face or Edge by Semantics", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_select_by_semantics_tool(params: _SelectBySemanticsInput) -> str:
+    """Select faces or edges in the active SolidWorks part using geometric semantics."""
+    from sw_brep import select_edge_by_semantics, select_face_by_semantics
+
+    def op():
+        _sw, model = _active_model_required()
+        if params.target == "edge":
+            return select_edge_by_semantics(
+                model,
+                normal_dir=params.normal_dir,
+                surface_type=params.surface_type,
+                axis=params.axis,
+                min_length_mm=params.min_length_mm,
+                max_length_mm=params.max_length_mm,
+                circular=params.circular,
+                diameter_mm=params.diameter_mm,
+                convex_only=params.convex_only,
+                concave_only=params.concave_only,
+                body_index=params.body_index,
+                max_edges=params.max_edges,
+                clear_first=params.clear_first,
+                mark=params.mark,
+            )
+        meta = select_face_by_semantics(
+            model,
+            normal_dir=params.normal_dir,
+            surface_type=params.surface_type,
+            min_area_mm2=params.min_area_mm2,
+            clear_first=params.clear_first,
+        )
+        if meta is None:
+            return {"status": "not_found", "selected_count": 0, "selected": None}
+        return {"status": "ok", "selected_count": 1, "selected": meta}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_recognize_step_features", title="Recognize STEP Geometric Features", annotations={"readOnlyHint": True, "destructiveHint": False})
+def solidworks_recognize_step_features_tool(params: _RecognizeStepFeaturesInput) -> str:
+    """Recognize planar/cylindrical faces and hole/boss candidates on imported STEP/neutral bodies."""
+    from sw_brep import recognize_step_features
+
+    def op():
+        _sw, model = _active_model_required()
+        return recognize_step_features(model)
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_apply_equations", title="Apply Symbolic Equations", annotations={"readOnlyHint": False, "destructiveHint": False})
+def solidworks_apply_equations_tool(params: _ApplyEquationsInput) -> str:
+    """Write or update global variables/equations in SolidWorks EquationMgr and rebuild."""
+    from sw_symbolic_dfm import apply_equations_to_model
+
+    def op():
+        _sw, model = _active_model_required()
+        return apply_equations_to_model(model, params.equations)
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(name="solidworks_list_industrial_templates", title="List Industrial Templates", annotations={"readOnlyHint": True, "destructiveHint": False})
+def solidworks_list_industrial_templates_tool(params: _ListIndustrialTemplatesInput) -> str:
+    """List built-in industrial part templates or build a runnable FeatureGraphIR dict for a template."""
+    from scripts.sw_symbolic_dfm import build_template_feature_graph, load_industrial_templates
+
+    def op():
+        if params.template_id:
+            return {
+                "status": "ok",
+                "template_id": params.template_id,
+                "graph": build_template_feature_graph(params.template_id, overrides=params.overrides),
+            }
+        tpls = load_industrial_templates()
+        return {"status": "ok", "count": len(tpls), "templates": tpls}
+
+    return _run_locked(op, params.response_format, load_automation=False, use_lock=False)
 
 
 if __name__ == "__main__":

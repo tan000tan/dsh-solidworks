@@ -376,8 +376,147 @@ class TestDoctorToolsetIntegrity(unittest.TestCase):
             self.assertIn("MCP_TOOLSET_INTEGRITY", checks)
             tool_check = checks["MCP_TOOLSET_INTEGRITY"]
             self.assertEqual(tool_check["level"], "PASS", tool_check)
-            self.assertIn("86", tool_check["summary"])
-            self.assertNotIn("86/73", tool_check["summary"])
+            self.assertIn("90", tool_check["summary"])
+            self.assertNotIn("90/73", tool_check["summary"])
+
+
+class TestMC1LegacyGapCoverage(unittest.TestCase):
+    def test_nested_guard_flushes_new_key_into_journal(self):
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "sw-guard.json"
+            prefs = {10: 100, 20: True}
+
+            sw = mock.MagicMock()
+            sw.GetUserPreferenceIntegerValue.side_effect = lambda k: prefs[k]
+            sw.SetUserPreferenceIntegerValue.side_effect = lambda k, v: prefs.__setitem__(k, v)
+            sw.GetUserPreferenceToggle.side_effect = lambda k: prefs[k]
+            sw.SetUserPreferenceToggle.side_effect = lambda k, v: prefs.__setitem__(k, v)
+
+            with sw_guard.SystemOptionGuard(sw, journal_path=jpath) as outer:
+                outer.set_integer(10, 214)
+                with sw_guard.SystemOptionGuard(sw, journal_path=jpath) as inner:
+                    inner.set_toggle(20, False)
+                    data = json.loads(jpath.read_text(encoding="utf-8"))
+                    self.assertIn("10", data["prefs"])
+                    self.assertIn("20", data["prefs"])
+                    self.assertEqual(data["types"]["20"], "toggle")
+            self.assertEqual(prefs[10], 100)
+            self.assertEqual(prefs[20], True)
+            self.assertFalse(jpath.exists())
+
+    def test_export_step_exception_restores_pref_and_batch_and_generic(self):
+        import sw_export
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "export-guard.json"
+            out_step = Path(td) / "part.step"
+            state = {75: 203}
+
+            sw = mock.MagicMock()
+            sw.GetUserPreferenceIntegerValue.side_effect = lambda k: state[k]
+            sw.SetUserPreferenceIntegerValue.side_effect = lambda k, v: state.__setitem__(k, v)
+            sw.GetUserPreferenceToggle.return_value = False
+
+            model = mock.MagicMock()
+            model.GetSldWorksObject.return_value = sw
+            model.GetTitle.return_value = "Part1"
+            model.GetPathName.return_value = str(Path(td) / "part.SLDPRT")
+            model.SaveAs.side_effect = RuntimeError("saveas_boom")
+            model.Extension.SaveAs.side_effect = RuntimeError("ext_saveas_boom")
+
+            with mock.patch.dict(os.environ, {"DSH_SW_GUARD_PATH": str(jpath), "DSH_ALLOWED_ROOTS": json.dumps([td])}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    sw_export.export_to_step(model, str(out_step))
+                self.assertEqual(state[75], 203)
+
+                model.SaveAs.side_effect = None
+                model.SaveAs.return_value = True
+                model.Extension.SaveAs.side_effect = None
+                model.Extension.SaveAs.return_value = True
+                sw_export._export_generic(model, str(Path(td) / "g.step"))
+                self.assertEqual(state[75], 203)
+                src_part = Path(td) / "part.SLDPRT"
+                src_part.write_bytes(b"mock")
+                sw.OpenDoc6.return_value = model
+                sw.GetOpenDocumentByName.return_value = model
+                sw_export.batch_export_formats(sw, [str(src_part)], str(td), formats=["step"])
+                self.assertEqual(state[75], 203)
+
+    def test_sw_backend_wait_named_pipe_argtypes_restype_and_branches(self):
+        backend = sw_backend.CSharpPipeBackend(pipe_name=r"\\.\pipe\dsh_sw_test_none")
+
+        with mock.patch.object(sw_backend.os, "name", "posix"):
+            self.assertFalse(backend.is_pipe_available())
+
+        if sw_backend.os.name == "nt":
+            fake_wait = mock.MagicMock(return_value=1)
+            fake_k32 = mock.MagicMock()
+            fake_k32.WaitNamedPipeW = fake_wait
+            with mock.patch("ctypes.WinDLL", return_value=fake_k32) as m_windll:
+                self.assertTrue(backend.is_pipe_available())
+                m_windll.assert_called_once_with("kernel32", use_last_error=True)
+                self.assertEqual(len(fake_wait.argtypes), 2)
+                self.assertIsNotNone(fake_wait.restype)
+            fake_wait.return_value = 0
+            with mock.patch("ctypes.WinDLL", return_value=fake_k32):
+                self.assertFalse(backend.is_pipe_available())
+
+    def test_server_run_locked_refreshes_session_health_and_filters_precheck(self):
+        import server
+
+        server._SESSION_HEALTH.reset()
+        self.assertTrue(server._is_connection_precheck_error_payload({"status": "error", "error_type": "SolidWorksConnectionError"}))
+        self.assertFalse(server._is_connection_precheck_error_payload({"status": "ok", "session_health": {}}))
+
+        # 实时刷新（不滞后一拍）：op 返回旧的 op_count=0，_run_locked 记录后原地刷新为 op_count>=1
+        def op_with_health():
+            return {"status": "ok", "session_health": server._SESSION_HEALTH.status()}
+
+        def op_without_health():
+            return {"status": "ok", "value": 42}
+
+        with mock.patch.object(server, "_sync_session_health_instance"):
+            with mock.patch("scripts.sw_connect.get_sta_worker", return_value=None):
+                raw_h = server._run_locked(op_with_health, server.ResponseFormat.JSON, load_automation=True)
+                data_h = json.loads(raw_h)
+                self.assertEqual(data_h["session_health"]["op_count"], 1)
+
+                raw_nh = server._run_locked(op_without_health, server.ResponseFormat.JSON, load_automation=True)
+                data_nh = json.loads(raw_nh)
+                self.assertNotIn("session_health", data_nh)
+
+        # solidworks_recover 调用 _sync_session_health_instance 同步实例切换
+        with mock.patch.object(server, "_sync_session_health_instance") as m_sync:
+            with mock.patch.object(server, "missing_com_dependencies", return_value=["mock_offline"]):
+                rec_raw = server.solidworks_recover(server.SolidWorksRecoverInput(probe_timeout_seconds=1.0))
+                self.assertIn("session_health", json.loads(rec_raw))
+                m_sync.assert_called()
+
+    def test_uninstall_cleans_legacy_guard_journal_in_isolated_temp(self):
+        node_exe = shutil.which("node")
+        self.assertIsNotNone(node_exe)
+        with tempfile.TemporaryDirectory() as td:
+            dsh_home = Path(td) / "dsh_home"
+            dsh_home.mkdir(parents=True)
+            sw_guard_file = dsh_home / ".dsh-sw-guard.json"
+            sw_guard_file.write_text('{"pid": 999999, "prefs": {}}', encoding="utf-8")
+
+            env = os.environ.copy()
+            env["DSH_HOME"] = str(dsh_home)
+            env["DSH_SW_GUARD_PATH"] = str(sw_guard_file)
+            env.pop("DSH_PROFILE_DIR", None)
+            proc = subprocess.run(
+                [node_exe, str(REPO_ROOT / "scripts" / "uninstall.js"), "--yes"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+            self.assertFalse(sw_guard_file.exists())
 
 
 if __name__ == "__main__":

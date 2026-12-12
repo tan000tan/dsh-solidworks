@@ -1,8 +1,14 @@
-"""v0.6.0 阶段 3：符号化 FeatureGraph IR 2.0（EquationMgr 联动）与执行前 DFM 静态预检器。"""
+"""v0.6.0 / v0.7.0 符号化 FeatureGraph IR 2.0（受限 AST 求值、EquationMgr 联动、DFM 预检与工业模板 IR 生成）。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, List
+import ast
+import copy
+import json
+import operator
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 @dataclass
@@ -13,17 +19,252 @@ class DfmFinding:
     message: str
 
 
+_ALLOWED_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+
+_ALLOWED_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+_ALLOWED_FUNCS = {
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "round": round,
+}
+
+_QUOTED_VAR_RE = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
+_MAX_EXPONENT = 16
+
+
+def _preprocess_solidworks_expr(expr: str) -> str:
+    """将 SolidWorks 风格双引号变量引用（如 \"width\" * 0.5）转为标准标识符。"""
+    return _QUOTED_VAR_RE.sub(r"\1", expr.strip())
+
+
+def evaluate_symbolic_expression(
+    expr: Union[int, float, str],
+    env: Optional[Dict[str, float]] = None,
+) -> float:
+    """无 eval() 的受限 AST 算术求值器。仅允许常量、四则/整除/取模/幂、正负号、变量与白名单函数。"""
+    if isinstance(expr, bool):
+        raise ValueError(f"符号表达式不支持布尔值: {expr!r}")
+    if isinstance(expr, (int, float)):
+        return float(expr)
+    if not isinstance(expr, str):
+        raise ValueError(f"不支持的符号表达式类型: {type(expr).__name__}")
+
+    cleaned = _preprocess_solidworks_expr(expr)
+    if not cleaned:
+        raise ValueError("符号表达式不能为空")
+
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"符号表达式语法错误 '{expr}': {exc}") from exc
+
+    scope = env or {}
+
+    def _eval_node(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError(f"不支持的常量类型: {node.value!r}")
+            return float(node.value)
+        if isinstance(node, ast.Name):
+            if node.id not in scope:
+                raise ValueError(f"未定义的符号变量: {node.id}")
+            return float(scope[node.id])
+        if isinstance(node, ast.UnaryOp):
+            op_fn = _ALLOWED_UNARY_OPS.get(type(node.op))
+            if op_fn is None:
+                raise ValueError(f"不支持的一元运算符: {type(node.op).__name__}")
+            return float(op_fn(_eval_node(node.operand)))
+        if isinstance(node, ast.BinOp):
+            op_fn = _ALLOWED_BIN_OPS.get(type(node.op))
+            if op_fn is None:
+                raise ValueError(f"不支持的二元运算符: {type(node.op).__name__}")
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0.0:
+                raise ValueError(f"符号表达式除零错误: '{expr}'")
+            if isinstance(node.op, ast.Pow) and abs(right) > _MAX_EXPONENT:
+                raise ValueError(f"符号表达式指数过大（上限 {_MAX_EXPONENT}）: '{expr}'")
+            return float(op_fn(left, right))
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_FUNCS:
+                raise ValueError(f"不允许调用未授权函数: {ast.dump(node.func)}")
+            if node.keywords:
+                raise ValueError("白名单函数不支持关键字参数")
+            fn = _ALLOWED_FUNCS[node.func.id]
+            args = [_eval_node(a) for a in node.args]
+            return float(fn(*args))
+        raise ValueError(f"不支持的 AST 语法节点: {type(node).__name__}")
+
+    return _eval_node(tree)
+
+
+def _extract_referenced_names(expr: Any) -> List[str]:
+    if not isinstance(expr, str):
+        return []
+    cleaned = _preprocess_solidworks_expr(expr)
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return []
+    names: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id not in _ALLOWED_FUNCS:
+            names.append(node.id)
+    return names
+
+
+def _resolve_equation_env(equations: Optional[Dict[str, Any]]) -> Dict[str, float]:
+    """迭代收敛求解全局变量方程组，检测循环引用并抛出 ValueError。"""
+    if not equations:
+        return {}
+
+    raw = dict(equations)
+    # 先静态检查已知循环引用
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _check_cycle(key: str) -> None:
+        if key in visiting:
+            raise ValueError(f"检测到方程循环引用: {key}")
+        if key in visited:
+            return
+        visiting.add(key)
+        for dep in _extract_referenced_names(raw.get(key)):
+            if dep in raw:
+                _check_cycle(dep)
+        visiting.remove(key)
+        visited.add(key)
+
+    for k in raw:
+        _check_cycle(k)
+
+    env: Dict[str, float] = {}
+    pending = dict(raw)
+    max_passes = len(pending) + 2
+    for _ in range(max_passes):
+        if not pending:
+            break
+        progressed = False
+        last_err: Optional[Exception] = None
+        for k in list(pending.keys()):
+            try:
+                env[k] = evaluate_symbolic_expression(pending[k], env)
+                del pending[k]
+                progressed = True
+            except ValueError as exc:
+                last_err = exc
+                if "未定义的符号变量" not in str(exc):
+                    raise
+        if not progressed:
+            raise ValueError(f"无法收敛求解方程组，剩余未决变量: {sorted(pending.keys())} ({last_err})")
+    return env
+
+
+def resolve_symbolic_parameters(
+    nodes: Union[List[Dict[str, Any]], Dict[str, Dict[str, Any]]],
+    equations: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, float], List[DfmFinding]]:
+    """
+    先求值 equations 得到变量环境，再对节点参数生成求值后的深拷贝副本（不破坏原始节点）。
+    返回: (resolved_nodes_list, resolved_env, findings)
+    """
+    findings: List[DfmFinding] = []
+    env: Dict[str, float] = {}
+    try:
+        env = _resolve_equation_env(equations)
+    except ValueError as exc:
+        findings.append(DfmFinding("__equations__", "error", "SYMBOLIC_EXPR_ERROR", str(exc)))
+
+    if isinstance(nodes, dict):
+        items = []
+        for nid, nval in nodes.items():
+            ncopy = copy.deepcopy(nval) if isinstance(nval, dict) else {"id": nid}
+            ncopy.setdefault("id", nid)
+            items.append(ncopy)
+    else:
+        items = [copy.deepcopy(n) for n in nodes]
+
+    resolved_nodes: List[Dict[str, Any]] = []
+    for node in items:
+        nid = str(node.get("id", "unknown"))
+        params = dict(node.get("parameters") or {})
+        new_params: Dict[str, Any] = {}
+        for k, v in params.items():
+            if isinstance(v, str) and (
+                k.endswith("_mm")
+                or k.endswith("_m")
+                or k.endswith("_deg")
+                or k.endswith("_rad")
+                or k in ("count", "sides", "k_factor")
+                or '"' in v
+            ):
+                # 跳过纯枚举字符串（如 plane 名、shape 名、sketch 名）
+                if k in ("plane", "base_plane", "shape", "sketch_name", "profile_sketch_name", "path_sketch_name", "seed_feature", "axis", "hole_type", "size", "name"):
+                    new_params[k] = v
+                    continue
+                try:
+                    new_params[k] = evaluate_symbolic_expression(v, env)
+                except ValueError as exc:
+                    findings.append(DfmFinding(nid, "error", "SYMBOLIC_EXPR_ERROR", f"参数 {k} 表达式求值失败: {exc}"))
+                    new_params[k] = v
+            else:
+                new_params[k] = v
+        node["parameters"] = new_params
+        resolved_nodes.append(node)
+
+    return resolved_nodes, env, findings
+
+
 def apply_equations_to_model(model: Any, equations: Dict[str, Any]) -> Dict[str, Any]:
-    """将符号化全局变量/公式写入 SolidWorks EquationMgr 并重建。"""
+    """将符号化全局变量/公式写入 SolidWorks EquationMgr（支持同名覆盖更新）并重建。"""
     eq_mgr = model.GetEquationMgr() if callable(getattr(model, "GetEquationMgr", None)) else getattr(model, "GetEquationMgr", None)
     if eq_mgr is None:
         raise RuntimeError("当前文档不支持 EquationMgr")
 
+    existing_index_by_name: Dict[str, int] = {}
+    raw_count = eq_mgr.GetCount() if callable(getattr(eq_mgr, "GetCount", None)) else 0
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
+        for i in range(raw_count):
+            try:
+                eq_str = eq_mgr.Equation(i)
+                if isinstance(eq_str, str) and "=" in eq_str:
+                    lhs = eq_str.split("=", 1)[0].strip()
+                    if lhs.startswith('"') and lhs.endswith('"'):
+                        existing_index_by_name[lhs[1:-1]] = i
+            except Exception:
+                continue
+
     added: List[str] = []
+    updated: List[str] = []
     for name, expr in equations.items():
         line = f'"{name}" = {expr}'
-        eq_mgr.Add2(-1, line, True)
-        added.append(line)
+        if name in existing_index_by_name:
+            idx = existing_index_by_name[name]
+            try:
+                eq_mgr.Delete(idx)
+                eq_mgr.Add2(-1, line, True)
+                updated.append(line)
+            except Exception:
+                eq_mgr.Add2(-1, line, True)
+                added.append(line)
+        else:
+            eq_mgr.Add2(-1, line, True)
+            added.append(line)
 
     try:
         eq_mgr.EvaluateAll()
@@ -34,40 +275,290 @@ def apply_equations_to_model(model: Any, equations: Dict[str, Any]) -> Dict[str,
     except Exception:
         pass
 
-    return {"status": "ok", "equation_count": len(added), "equations": added}
+    all_eqs = added + updated
+    return {
+        "status": "ok",
+        "equation_count": len(all_eqs),
+        "added_count": len(added),
+        "updated_count": len(updated),
+        "added": added,
+        "updated": updated,
+        "equations": all_eqs,
+    }
+
+
+def _get_dim_mm(params: Dict[str, Any], mm_key: str, m_key: str) -> Optional[float]:
+    if mm_key in params and isinstance(params[mm_key], (int, float)) and not isinstance(params[mm_key], bool):
+        return float(params[mm_key])
+    if m_key in params and isinstance(params[m_key], (int, float)) and not isinstance(params[m_key], bool):
+        return float(params[m_key]) * 1000.0
+    return None
 
 
 def preflight_dfm_and_constraints(
     nodes: List[Dict[str, Any]],
     min_wall_mm: float = 1.5,
     min_hole_dia_mm: float = 1.0,
+    equations: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """执行前空间约束与 DFM 静态预检（拦截零/负尺寸、过小孔径、过大倒角/圆角）。"""
-    findings: List[DfmFinding] = []
+    """执行前空间约束与 DFM 静态预检（支持符号表达式求值、*_mm/*_m 双单位兼容）。"""
+    resolved_nodes, resolved_env, findings = resolve_symbolic_parameters(nodes, equations=equations)
 
-    for node in nodes:
+    dim_pairs = (
+        ("depth_mm", "depth_m"),
+        ("thickness_mm", "thickness_m"),
+        ("length_mm", "length_m"),
+        ("diameter_mm", "diameter_m"),
+        ("radius_mm", "radius_m"),
+    )
+
+    for node in resolved_nodes:
         nid = str(node.get("id", "unknown"))
         ntype = str(node.get("type", ""))
         params = dict(node.get("parameters") or {})
 
-        for dim_key in ("depth_mm", "thickness_mm", "length_mm", "diameter_mm", "radius_mm"):
-            if dim_key in params and float(params[dim_key]) <= 0.0:
-                findings.append(DfmFinding(nid, "error", "NON_POSITIVE_DIM", f"{dim_key} 必须大于 0（当前 {params[dim_key]}）"))
+        for mm_key, m_key in dim_pairs:
+            val_mm = _get_dim_mm(params, mm_key, m_key)
+            if val_mm is not None and val_mm <= 0.0:
+                bad_key = mm_key if mm_key in params else m_key
+                findings.append(DfmFinding(nid, "error", "NON_POSITIVE_DIM", f"{bad_key} 必须大于 0（当前 {params[bad_key]}）"))
 
-        if ntype in ("hole_wizard", "extrude_cut") and "hole_dia_mm" in params:
-            dia = float(params["hole_dia_mm"])
-            if dia < min_hole_dia_mm:
-                findings.append(DfmFinding(nid, "error", "DFM_MIN_HOLE_DIA", f"孔径 {dia} mm 小于最小加工孔径 {min_hole_dia_mm} mm"))
+        if ntype in ("hole_wizard", "extrude_cut"):
+            dia = _get_dim_mm(params, "hole_dia_mm", "hole_dia_m")
+            if dia is not None and dia < min_hole_dia_mm:
+                findings.append(DfmFinding(nid, "error", "DFM_MIN_HOLE_DIA", f"孔径 {dia:.3f} mm 小于最小加工孔径 {min_hole_dia_mm} mm"))
 
-        if ntype == "rib" and "thickness_mm" in params:
-            thk = float(params["thickness_mm"])
-            if thk < min_wall_mm:
-                findings.append(DfmFinding(nid, "warning", "DFM_THIN_RIB", f"加强筋厚度 {thk} mm 小于推荐最小壁厚 {min_wall_mm} mm"))
+        if ntype == "rib":
+            thk = _get_dim_mm(params, "thickness_mm", "thickness_m")
+            if thk is not None and thk < min_wall_mm:
+                findings.append(DfmFinding(nid, "warning", "DFM_THIN_RIB", f"加强筋厚度 {thk:.3f} mm 小于推荐最小壁厚 {min_wall_mm} mm"))
 
     errors = [f for f in findings if f.severity == "error"]
     return {
         "status": "fail" if errors else "pass",
         "error_count": len(errors),
         "warning_count": len(findings) - len(errors),
+        "resolved_equations": resolved_env,
         "findings": [f.__dict__ for f in findings],
+    }
+
+
+def _templates_json_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "templates" / "industrial_templates.json"
+
+
+def load_industrial_templates() -> List[Dict[str, Any]]:
+    """读取 templates/industrial_templates.json 返回 5 套工业零件模板列表。"""
+    tpl_path = _templates_json_path()
+    data = json.loads(tpl_path.read_text(encoding="utf-8"))
+    templates = data.get("templates") or []
+    return [dict(t) for t in templates]
+
+
+def build_template_feature_graph(
+    template_id: str,
+    overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """根据模板 ID 与可选参数覆盖生成标准 FeatureGraphIR 字典（附 equations 与 dfm_preflight）。"""
+    templates = {t["id"]: t for t in load_industrial_templates()}
+    if template_id not in templates:
+        raise ValueError(f"未知工业模板 ID: {template_id}，可选: {sorted(templates.keys())}")
+
+    tpl = templates[template_id]
+    p: Dict[str, Any] = dict(tpl.get("parameters") or {})
+    if overrides:
+        p.update(overrides)
+
+    equations: Dict[str, Any] = {}
+    nodes: Dict[str, Dict[str, Any]] = {}
+
+    if template_id == "flange_bearing_housing":
+        equations = {
+            "outer_dia": float(p["outer_dia_mm"]),
+            "bore_dia": float(p["bore_dia_mm"]),
+            "thickness": float(p["thickness_mm"]),
+            "bolt_pcd": float(p["bolt_pcd_mm"]),
+        }
+        nodes = {
+            "sk_flange": {
+                "type": "sketch_2d",
+                "name": "Sketch_Flange",
+                "parameters": {"plane": "Front Plane", "shape": "circle", "radius_m": '("outer_dia" / 2.0) / 1000.0'},
+                "depends_on": [],
+            },
+            "boss_flange": {
+                "type": "extrude_boss",
+                "name": "Boss_Flange",
+                "parameters": {"depth_m": '"thickness" / 1000.0'},
+                "depends_on": ["sk_flange"],
+            },
+            "sk_bore": {
+                "type": "sketch_2d",
+                "name": "Sketch_Bore",
+                "parameters": {"plane": "Front Plane", "shape": "circle", "radius_m": '("bore_dia" / 2.0) / 1000.0'},
+                "depends_on": ["boss_flange"],
+            },
+            "cut_bore": {
+                "type": "extrude_cut",
+                "name": "Cut_Bore",
+                "parameters": {"depth_m": '"thickness" / 1000.0', "hole_dia_mm": '"bore_dia"'},
+                "depends_on": ["sk_bore"],
+            },
+        }
+    elif template_id == "stepped_drive_shaft":
+        equations = {
+            "d1": float(p["d1_mm"]),
+            "l1": float(p["l1_mm"]),
+            "d2": float(p["d2_mm"]),
+            "l2": float(p["l2_mm"]),
+            "chamfer": float(p["chamfer_mm"]),
+        }
+        nodes = {
+            "sk_stage1": {
+                "type": "sketch_2d",
+                "name": "Sketch_Stage1",
+                "parameters": {"plane": "Front Plane", "shape": "circle", "radius_m": '("d1" / 2.0) / 1000.0'},
+                "depends_on": [],
+            },
+            "boss_stage1": {
+                "type": "extrude_boss",
+                "name": "Boss_Stage1",
+                "parameters": {"depth_m": '"l1" / 1000.0'},
+                "depends_on": ["sk_stage1"],
+            },
+            "plane_step": {
+                "type": "reference_plane",
+                "name": "Plane_Step",
+                "parameters": {"base_plane": "Front Plane", "offset_m": '"l1" / 1000.0'},
+                "depends_on": ["boss_stage1"],
+            },
+            "sk_stage2": {
+                "type": "sketch_2d",
+                "name": "Sketch_Stage2",
+                "parameters": {"plane": "Plane_Step", "shape": "circle", "radius_m": '("d2" / 2.0) / 1000.0'},
+                "depends_on": ["plane_step"],
+            },
+            "boss_stage2": {
+                "type": "extrude_boss",
+                "name": "Boss_Stage2",
+                "parameters": {"depth_m": '"l2" / 1000.0'},
+                "depends_on": ["sk_stage2"],
+            },
+            "chamfer_end": {
+                "type": "chamfer",
+                "name": "Chamfer_End",
+                "parameters": {"distance_m": '"chamfer" / 1000.0', "angle_deg": 45.0},
+                "depends_on": ["boss_stage2"],
+            },
+        }
+    elif template_id == "l_mounting_bracket":
+        equations = {
+            "width": float(p["width_mm"]),
+            "height": float(p["height_mm"]),
+            "wall": float(p["wall_mm"]),
+            "rib_thickness": float(p["rib_thickness_mm"]),
+        }
+        nodes = {
+            "sk_base": {
+                "type": "sketch_2d",
+                "name": "Sketch_Base",
+                "parameters": {"plane": "Top Plane", "shape": "rectangle", "width_m": '"width" / 1000.0', "height_m": '"width" / 1000.0'},
+                "depends_on": [],
+            },
+            "boss_base": {
+                "type": "extrude_boss",
+                "name": "Boss_Base",
+                "parameters": {"depth_m": '"wall" / 1000.0'},
+                "depends_on": ["sk_base"],
+            },
+            "sk_rib": {
+                "type": "sketch_2d",
+                "name": "Sketch_Rib",
+                "parameters": {
+                    "plane": "Right Plane",
+                    "shape": "line",
+                    "x1_m": 0.0,
+                    "y1_m": '"wall" / 1000.0',
+                    "x2_m": '"width" / 2000.0',
+                    "y2_m": '"height" / 1000.0',
+                },
+                "depends_on": ["boss_base"],
+            },
+            "rib_support": {
+                "type": "rib",
+                "name": "Rib_Support",
+                "parameters": {"thickness_m": '"rib_thickness" / 1000.0'},
+                "depends_on": ["sk_rib"],
+            },
+        }
+    elif template_id == "sheet_metal_enclosure_tray":
+        equations = {
+            "length": float(p["length_mm"]),
+            "width": float(p["width_mm"]),
+            "thickness": float(p["thickness_mm"]),
+            "bend_radius": float(p["bend_radius_mm"]),
+        }
+        nodes = {
+            "sk_tray": {
+                "type": "sketch_2d",
+                "name": "Sketch_Tray",
+                "parameters": {"plane": "Top Plane", "shape": "rectangle", "width_m": '"length" / 1000.0', "height_m": '"width" / 1000.0'},
+                "depends_on": [],
+            },
+            "base_flange": {
+                "type": "sheet_metal_base_flange",
+                "name": "Base_Flange",
+                "parameters": {"thickness_m": '"thickness" / 1000.0', "bend_radius_m": '"bend_radius" / 1000.0', "k_factor": 0.5},
+                "depends_on": ["sk_tray"],
+            },
+            "edge_flange": {
+                "type": "sheet_metal_edge_flange",
+                "name": "Edge_Flange",
+                "parameters": {"length_m": 0.02, "angle_deg": 90.0, "edge_index": 0},
+                "depends_on": ["base_flange"],
+            },
+        }
+    elif template_id == "manifold_valve_block":
+        equations = {
+            "x_len": float(p["x_mm"]),
+            "y_len": float(p["y_mm"]),
+            "z_len": float(p["z_mm"]),
+            "port_dia": float(p["port_dia_mm"]),
+        }
+        nodes = {
+            "sk_block": {
+                "type": "sketch_2d",
+                "name": "Sketch_Block",
+                "parameters": {"plane": "Top Plane", "shape": "rectangle", "width_m": '"x_len" / 1000.0', "height_m": '"y_len" / 1000.0'},
+                "depends_on": [],
+            },
+            "boss_block": {
+                "type": "extrude_boss",
+                "name": "Boss_Block",
+                "parameters": {"depth_m": '"z_len" / 1000.0'},
+                "depends_on": ["sk_block"],
+            },
+            "sk_port": {
+                "type": "sketch_2d",
+                "name": "Sketch_Port",
+                "parameters": {"plane": "Top Plane", "shape": "circle", "radius_m": '("port_dia" / 2.0) / 1000.0'},
+                "depends_on": ["boss_block"],
+            },
+            "cut_port": {
+                "type": "extrude_cut",
+                "name": "Cut_Port",
+                "parameters": {"depth_m": '"z_len" / 1000.0', "hole_dia_mm": '"port_dia"'},
+                "depends_on": ["sk_port"],
+            },
+        }
+
+    node_list = [{"id": nid, **nval} for nid, nval in nodes.items()]
+    dfm = preflight_dfm_and_constraints(node_list, equations=equations)
+    return {
+        "graph_id": f"tpl_{template_id}",
+        "target_part_name": template_id,
+        "equations": equations,
+        "nodes": nodes,
+        "metadata": {"template_id": template_id, "template_name": tpl.get("name", template_id)},
+        "dfm_preflight": dfm,
     }
