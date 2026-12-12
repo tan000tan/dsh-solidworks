@@ -291,10 +291,39 @@ def sheet_metal_edge_flange(
             target_edge.Select2(False, 1)
 
     angle_rad = math.radians(float(angle_deg))
-    feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
-        _callout_variant(), _callout_variant(), 0, angle_rad, 0.002, 0,
-        float(length_m), 0, 0.5, 0.0001, 0.0001, 0, _callout_variant(),
-    )
+    feat = None
+    # SolidWorks 2026 原生 COM 中 InsertSheetMetalEdgeFlange2 要求传入选中的 IEdge 数组（14 参数）
+    selected_edge_obj = None
+    try:
+        sm = getattr(model, "SelectionManager", None)
+        if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)):
+            if int(sm.GetSelectedObjectCount2(-1)) > 0:
+                selected_edge_obj = sm.GetSelectedObject6(1, -1)
+    except Exception:
+        selected_edge_obj = None
+
+    if selected_edge_obj is not None:
+        try:
+            import pythoncom
+            import win32com.client
+            edge_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [selected_edge_obj])
+            sk_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [])
+            # 14-arg SolidWorks API signature:
+            # InsertSheetMetalEdgeFlange2(FlangeEdges, SketchFeats, BooleanOptions, FlangeAngle, FlangeRadius,
+            #   BendPosition, FlangeLength, ReliefType, FlangeOffsetDist, ReliefRatio, ReliefWidth, ReliefDepth,
+            #   FlangeSharpType, CustomBendAllowance)
+            feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
+                edge_arr, sk_arr, 1 | 2, angle_rad, 0.002, 1,
+                float(length_m), 1, 0.0, 0.5, 0.001, 0.001, 0, _callout_variant(),
+            )
+        except Exception:
+            feat = None
+
+    if feat is None:
+        feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
+            _callout_variant(), _callout_variant(), 0, angle_rad, 0.002, 0,
+            float(length_m), 0, 0.5, 0.0001, 0.0001, 0, _callout_variant(),
+        )
     try:
         model.EditRebuild3()
     except Exception:

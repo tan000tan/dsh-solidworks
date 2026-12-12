@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.7.0` |
+| 当前施工分支 | `feat/v0.7.0`（待合并 `main` 封版发布 `v0.7.0`） |
 | 基线分支 / Commit | `main` @ `fd3eab6` |
-| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.6.0`（发布冻结，MC-1 不升版本号） |
-| 线上 DSH 市场已发布版本 | `v0.5.0`（`awesome-dsh-plugin` PR `#20379`） |
-| 当前微循环 | **MC-2（P0 阻断修复收口）**：B-Rep 语义选体 + 符号化 IR/DFM + 视觉自愈闭环 + 工业模板库真接线 + MC-1 P1/P2 清零 + 4 项 P0 阻断修复（待 MC-3 实机大考） |
-| 门禁状态 | `[本地全量门禁通过/待MC-3实机]`（`npm.cmd test`=0；`run_test_all.mjs` 20/20 套件、`206/206` 顶层断言、`55/55` Python 套件 0 跳过 0 失败；`doc-check.mjs` 24 PASS / 0 FAIL / 0 SKIP；`fault-injection.mjs` 25/25 PASS） |
+| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.7.0`（MC-3 封版） |
+| 线上 DSH 市场已发布版本 | `v0.5.0` -> 本次提交 `v0.7.0` 更新 PR |
+| 当前微循环 | **MC-3（实机旗舰全链路验证 + Live Proof 沉淀 + v0.7.0 封版发布）**：已完成 SolidWorks 2026 SP4.1 (`34.4.1`) 全链路验证、4 项实机 COM 兼容修复、`docs/live-proof/` D3 硬资产沉淀与 `0.7.0` 封版 |
+| 门禁状态 | `[MC-3 全量离线门禁 + SolidWorks 2026 SP4.1 实机通过]` |
 
 ## 2. MC-1 关键改动指针
 

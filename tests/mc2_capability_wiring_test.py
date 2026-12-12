@@ -103,6 +103,23 @@ class TestM1BRepSemanticsAndTools(unittest.TestCase):
         self.assertEqual(graph["ambiguous_adjacency_count"], 1)
         self.assertEqual(graph["adjacency"], [])
 
+    def test_face_persist_key_supports_memoryview(self):
+        f_a = _make_face(is_plane=True, area_m2=0.0025, normal=(0.0, 0.0, 1.0), face_id=0)
+        f_b = _make_face(is_plane=True, area_m2=0.0025, normal=(0.0, 0.0, 1.0), face_id=0)
+
+        class FakeExt:
+            def GetPersistReference3(self, _face):
+                return memoryview(b"\x01\x02\x03\x04")
+
+        class FakeModel:
+            Extension = FakeExt()
+
+        model = FakeModel()
+        key_a = sw_brep._face_persist_key(model, f_a)
+        key_b = sw_brep._face_persist_key(model, f_b)
+        self.assertEqual(key_a, ("persist_ref", b"\x01\x02\x03\x04"))
+        self.assertEqual(key_a, key_b)
+
     def test_select_edge_by_semantics_and_sheet_metal_flange(self):
         f_top = _make_face(is_plane=True, normal=(0.0, 0.0, 1.0), face_id=1)
         f_side = _make_face(is_plane=True, normal=(1.0, 0.0, 0.0), face_id=2)
@@ -628,6 +645,72 @@ class TestM3SelfHealTemplatesAndSandbox(unittest.TestCase):
         self.assertEqual(out_ext["rounds"], 2)
         self.assertEqual(deleted_features, ["Fillet1", "Boss1", "Sketch1"])
         ext_model.ForceRebuild3.assert_called_once_with(False)
+
+
+class TestMC3LiveHardwareCompatFixes(unittest.TestCase):
+    def test_apply_equations_handles_callable_cdispatch_property(self):
+        class FakeCDispatchEqMgr:
+            def __init__(self):
+                self._items = ['"width" = 100.0']
+
+            def __call__(self):
+                raise RuntimeError("(-2147352573, '找不到成员。', None, None)")
+
+            def GetCount(self):
+                return len(self._items)
+
+            def Equation(self, idx):
+                return self._items[idx]
+
+            def Delete(self, idx):
+                self._items.pop(idx)
+
+            def Add2(self, _idx, line, _solve):
+                self._items.append(line)
+
+            def EvaluateAll(self):
+                return 0
+
+        class FakeModel:
+            def __init__(self):
+                self.GetEquationMgr = FakeCDispatchEqMgr()
+
+            def EditRebuild3(self):
+                return True
+
+        m = FakeModel()
+        res = sw_symbolic_dfm.apply_equations_to_model(m, {"width": 140.0, "rib": 5.0})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["updated_count"], 1)
+        self.assertEqual(res["added_count"], 1)
+
+    def test_path_security_allows_symbolic_dim_expr_but_blocks_paths(self):
+        import path_security
+
+        self.assertFalse(path_security._is_path_like("width_m", '"width" / 1000.0'))
+        self.assertFalse(path_security._is_path_like("radius_m", '("outer_dia" / 2.0) / 1000.0'))
+        self.assertTrue(path_security._is_path_like("width_m", "../escape.sldprt"))
+        self.assertTrue(path_security._is_path_like("width_m", "foo/bar.txt"))
+        self.assertTrue(path_security._is_path_like("output_path", "C:/outside/evil.sldprt"))
+
+    def test_describe_edge_falls_back_to_vertex_distance_when_getlength_missing(self):
+        import sw_edge_select
+
+        curve = mock.MagicMock()
+        curve.IsLine.return_value = True
+        curve.IsCircle.return_value = False
+        v1 = mock.MagicMock()
+        v1.GetPoint.return_value = [0.0, 0.0, 0.0]
+        v2 = mock.MagicMock()
+        v2.GetPoint.return_value = [0.1, 0.0, 0.0]
+        edge = mock.MagicMock(spec=["GetCurve", "GetCurveParams2", "GetStartVertex", "GetEndVertex"])
+        edge.GetCurve.return_value = curve
+        edge.GetCurveParams2.return_value = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        edge.GetStartVertex.return_value = v1
+        edge.GetEndVertex.return_value = v2
+
+        desc = sw_edge_select.describe_edge(edge, index=0)
+        self.assertAlmostEqual(desc["length_mm"], 100.0, places=4)
 
 
 if __name__ == "__main__":

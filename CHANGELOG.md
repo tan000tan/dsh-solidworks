@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-12
+
+Upgrades the registry to **87 MCP tools + 3 host meta-tools** (90 declared tools: 25 read, 35 write, 27 high) and completes the MC-1/MC-2/MC-3 real-hardware validation and release milestone on **SolidWorks 2026 SP4.1 (`34.4.1`)**.
+
+### Added
+- **B-Rep Semantics & STEP Recognition (MC-2/MC-3)**: Added `solidworks_select_by_semantics` (WRITE) and `solidworks_recognize_step_features` (READ); hardened `sw_brep.py` with 3-tier face adjacency matching (`id` -> `GetFaceId`/`GetPersistReference3` with `memoryview` support -> `GetBox` geometry fingerprint + `ambiguous_adjacency_count`). Verified on SolidWorks 2026 SP4.1 (`faces=4, edges=4, adjacency=8, ambiguous=0`, `GetPersistReference3` returned `memoryview` of 517 bytes, STEP export `17,071 B` re-imported and recognized `planar=2, cylindrical=4, circular_edges=4`).
+- **Symbolic IR 2.0, EquationMgr & Industrial Templates (MC-2/MC-3)**: Added `solidworks_apply_equations` (WRITE) and `solidworks_list_industrial_templates` (READ), restricted AST evaluator (zero `eval()`, depth/node/length DoS bounds), dual-unit `*_m`/`*_mm` DFM preflight, and 5 parameterized industrial templates. Verified on SolidWorks 2026 SP4.1 (`l_mounting_bracket` `21250.0 mm³`, `flange_bearing_housing` `64795.3485 mm³`, `stepped_drive_shaft` `14065.9575 mm³`, `manifold_valve_block` `158631.5222 mm³`, `EquationMgr` descending-delete overwrite yielding 4 equations with zero index shift).
+- **Visual & Self-Healing Closed Loop (MC-2/MC-3)**: Wired `preflight_dfm`, `apply_equations`, `self_heal`, and `run_visual_review` into `solidworks_execute_feature_graph` with strict `DSH_ALLOWED_ROOTS` sandbox enforcement and rollback cleanup; verified end-to-end (`status=ok`) on SolidWorks 2026 SP4.1.
+- **Safety Net & Guard Wiring (MC-1)**: Resolved `SessionHealthMonitor` re-entrancy deadlock (`RLock`), wired `SystemOptionGuard` atomic crash-recovery journal into STEP AP214 export and `connect_solidworks()`, and added `DSH_SW_BACKEND` routing (`com` | `auto` | `pipe`).
+- **Live Proof Hard Assets (`docs/live-proof/`)**: Added D3 MC-3 flagship suite (`case3_l_bracket_iso.png`, `case3_flange.step`, `case3_trace.json`) and updated `manifest.json` / `run_live_proof.py`.
+
+### Fixed
+- `sw_symbolic_dfm.py`: Fixed `apply_equations_to_model` pywin32 COM `CDispatch` property call (`GetEquationMgr` / `GetCount`) via `_com_get` and descending index deletion on overwrite.
+- `path_security.py`: Allowed strict numeric symbolic expressions (e.g., `"width" / 1000.0`) on dimension keys without triggering false-positive path sandbox blocks while preserving fail-closed path checks.
+- `sw_edge_select.py`: Added vertex Euclidean distance fallback for `length_mm` when `IEdge.GetLength` is unavailable in SolidWorks 2026 COM.
+- `cad_graph_executor.py`: Added automatic semantic edge selection fallback before `CHAMFER` when selection is empty.
+- `README.md`: Updated default read-only tool count from 22 to 25.
+
+### Known Limitations (Real Hardware)
+- `sheet_metal_edge_flange` (`InsertSheetMetalEdgeFlange2`): Semantic edge selection succeeds (`status=ok`, `selected_count=1`), while `InsertSheetMetalEdgeFlange2` returns `None` under SolidWorks 2026 SP4.1 late-binding COM (recorded honestly as a known SW 2026 COM limitation).
+
 ## [0.6.0] - 2026-12-01
 
 Upgrades the registry to **83 MCP tools + 3 host meta-tools** (86 declared tools: 23 read, 33 write, 27 high).

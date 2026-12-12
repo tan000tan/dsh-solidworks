@@ -1,4 +1,4 @@
-[![Release](https://img.shields.io/badge/version-0.6.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
+[![Release](https://img.shields.io/badge/version-0.7.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-green.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg)](INSTALL.md)
 [![SolidWorks: 2026 tested](https://img.shields.io/badge/SolidWorks-2026%20tested-brightgreen.svg)](docs/verification.md)
@@ -108,7 +108,7 @@ Two caveats about that table. Until the v0.6.0 release asset and catalogue PR ar
 - Long-running rebuilds and drawings can exceed the per-call timeout (default 300 s) and must be retried.
 - SolidWorks modal dialogs block COM calls; the plugin fast-fails instead of hanging, but the user must still dismiss the dialog.
 - Educational, student and network-licence editions are not systematically tested.
-- The default `read-only` tool set is not uniformly healthy: of the 22 read-only tools published by default, 9 are clean `verified`, 3 are `verified (partial)`, 3 `failed` and 4 could not be exercised (blocked) in the real-hardware pass.
+- The default `read-only` tool set is not uniformly healthy: of the 25 read-only tools published by default, 9 are clean `verified`, 3 are `verified (partial)`, 3 `failed` and 4 could not be exercised (blocked) in the real-hardware pass.
 - A successful response is not a correctness guarantee for unverified paths; `D-09` (`schema_version`), `D-13` (`pack_and_go`), and `solidworks_revolve` remain deferred to v0.6.0.
 
 ## Documentation

@@ -317,10 +317,30 @@ def safe_ensure_parent_dir(
     )
 
 
+_SYMBOLIC_DIM_KEY_RE = re.compile(r"(?:_m|_mm|_deg|_rad)$", re.IGNORECASE)
+_SYMBOLIC_ARITH_RE = re.compile(r'^[0-9A-Za-z_"\s\.\(\)\+\-\*/]+$')
+
+
+def _is_symbolic_dim_expr(key: str, trimmed: str) -> bool:
+    """放行形如 '"width" / 1000.0' 的纯数值符号算术表达式，防止 '/' 除号被误判为路径。"""
+    if not key or not _SYMBOLIC_DIM_KEY_RE.search(key):
+        return False
+    if any(tok in trimmed for tok in ("\\", "..", ":", "~", "%", "$", "//")):
+        return False
+    if trimmed.startswith("/") or trimmed.endswith("/"):
+        return False
+    if not _SYMBOLIC_ARITH_RE.match(trimmed):
+        return False
+    # 必须包含引号变量引用或空格围绕的除号（排除类似 foo/bar.txt 的相对路径）
+    return ('"' in trimmed or " / " in trimmed) and not _PATH_EXT_RE.search(trimmed)
+
+
 def _is_path_like(key: str, val: str) -> bool:
     trimmed = val.strip()
     if not trimmed:
         return bool(key and _EXPLICIT_PATH_KEY_RE.match(key))
+    if _is_symbolic_dim_expr(key, trimmed):
+        return False
     if _BARE_NAME_KEY_RE.match(key):
         return (
             any(tok in trimmed for tok in ("/", "\\", "..", ":"))

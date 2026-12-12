@@ -282,14 +282,31 @@ def resolve_symbolic_parameters(
     return resolved_nodes, env, findings
 
 
+def _com_get(obj: Any, attr: str, *args: Any, default: Any = None) -> Any:
+    """兼容 pywin32 CDispatch 属性/方法调用（避免把无参 COM 属性返回的 CDispatch 误当 callable 再次调用）。"""
+    try:
+        from .sw_connect import get_com_member
+    except ImportError:
+        try:
+            from sw_connect import get_com_member
+        except ImportError:
+            get_com_member = None
+    if get_com_member is not None:
+        return get_com_member(obj, attr, *args, default=default)
+    val = getattr(obj, attr, default)
+    if callable(val):
+        return val(*args)
+    return val
+
+
 def apply_equations_to_model(model: Any, equations: Dict[str, Any]) -> Dict[str, Any]:
     """将符号化全局变量/公式写入 SolidWorks EquationMgr（支持同名覆盖更新）并重建。"""
-    eq_mgr = model.GetEquationMgr() if callable(getattr(model, "GetEquationMgr", None)) else getattr(model, "GetEquationMgr", None)
+    eq_mgr = _com_get(model, "GetEquationMgr", default=None)
     if eq_mgr is None:
         raise RuntimeError("当前文档不支持 EquationMgr")
 
     existing_index_by_name: Dict[str, int] = {}
-    raw_count = eq_mgr.GetCount() if callable(getattr(eq_mgr, "GetCount", None)) else 0
+    raw_count = _com_get(eq_mgr, "GetCount", default=0)
     if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
         for i in range(raw_count):
             try:

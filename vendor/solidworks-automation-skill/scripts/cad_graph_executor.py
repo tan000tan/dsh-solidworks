@@ -897,7 +897,40 @@ class CADGraphExecutor:
         elif ftype == FeatureType.CHAMFER:
             distance_m = float(args["distance_m"])
             angle_deg = float(args.get("angle_deg", 45.0))
+            edge_sem = args.get("edge_semantics")
+            try:
+                sm = getattr(model, "SelectionManager", None)
+                sel_cnt = int(sm.GetSelectedObjectCount2(-1)) if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)) else 0
+            except Exception:
+                sel_cnt = 0
+            if edge_sem or sel_cnt <= 0:
+                try:
+                    try:
+                        from .sw_brep import select_edge_by_semantics
+                    except ImportError:
+                        from sw_brep import select_edge_by_semantics
+                    if isinstance(edge_sem, dict) and edge_sem:
+                        select_edge_by_semantics(model, **edge_sem)
+                    else:
+                        # 优先选圆边（如阶梯轴端面圆边），无圆边则退回选任意一条边
+                        res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
+                        if int(res_sel.get("selected_count", 0)) < 1:
+                            select_edge_by_semantics(model, max_edges=1, clear_first=True)
+                except Exception:
+                    pass
             feat = chamfer(model, distance_m, angle_deg=angle_deg)
+            if (feat is False or feat is None) and not edge_sem:
+                try:
+                    try:
+                        from .sw_brep import select_edge_by_semantics
+                    except ImportError:
+                        from sw_brep import select_edge_by_semantics
+                    res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
+                    if int(res_sel.get("selected_count", 0)) < 1:
+                        select_edge_by_semantics(model, max_edges=1, clear_first=True)
+                    feat = chamfer(model, distance_m, angle_deg=angle_deg)
+                except Exception:
+                    pass
             if feat is False or feat is None:
                 raise RuntimeError(f"SolidWorks 倒角特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
             if feat and node.name:

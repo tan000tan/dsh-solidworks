@@ -29,7 +29,7 @@ def _face_persist_key(model: Any, face: Any) -> Optional[Tuple[str, Any]]:
     ext = _safe_call(model, "Extension", default=None)
     if ext is not None:
         raw_ref = _safe_call(ext, "GetPersistReference3", face, default=None)
-        if isinstance(raw_ref, (bytes, bytearray)) and len(raw_ref) > 0:
+        if isinstance(raw_ref, (bytes, bytearray, memoryview)) and len(raw_ref) > 0:
             return ("persist_ref", bytes(raw_ref))
         if isinstance(raw_ref, (list, tuple)) and len(raw_ref) > 0 and all(isinstance(x, int) and not isinstance(x, bool) for x in raw_ref):
             return ("persist_ref", tuple(raw_ref))

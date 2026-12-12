@@ -3,7 +3,7 @@
   "manifestVersion": "0.15",
   "id": "dsh-solidworks.solidworks",
   "name": "dsh-solidworks",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "license": "AGPL-3.0-only",
   "facets": {
     "host": {
