@@ -1395,9 +1395,15 @@ class CADGraphExecutor:
                 angle_rad = math.radians(float(args["angle_deg"]))
             else:
                 raise ValueError(f"DRAFT 节点 [{node.id}] 缺少 angle_rad 或 angle_deg 参数")
-            draft_type = int(args.get("draft_type", 0))
-            step_draft_type = int(args.get("step_draft_type", 0))
             flip_dir = bool(args.get("flip_dir", False))
+            edge_draft = bool(args.get("edge_draft", False))
+            prop_type = int(args.get("prop_type", 0))
+            is_step_draft = bool(args.get("is_step_draft", False))
+            is_body_draft = bool(args.get("is_body_draft", False))
+            if "draft_type" in args and args["draft_type"] is not None and "edge_draft" not in args:
+                edge_draft = int(args["draft_type"]) != 0
+            if "step_draft_type" in args and args["step_draft_type"] is not None and "is_step_draft" not in args:
+                is_step_draft = int(args["step_draft_type"]) != 0
 
             neutral_sem = args.get("neutral_face_semantics")
             draft_sem = args.get("draft_face_semantics")
@@ -1429,9 +1435,11 @@ class CADGraphExecutor:
             feat = draft(
                 model,
                 angle_rad,
-                draft_type=draft_type,
-                step_draft_type=step_draft_type,
                 flip_dir=flip_dir,
+                edge_draft=edge_draft,
+                prop_type=prop_type,
+                is_step_draft=is_step_draft,
+                is_body_draft=is_body_draft,
             )
             if feat is False or feat is None:
                 raise RuntimeError(f"SolidWorks 拔模特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")

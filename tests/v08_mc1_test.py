@@ -125,7 +125,7 @@ def _make_mock_model(faces=None, selected_count=0):
     model.SketchManager.CreateFillet.return_value = _FakeSegment("FilletArc")
     model.FeatureManager.FeatureRevolve2.return_value = _FakeFeature("CutRevolve1")
     model.FeatureManager.InsertMirrorFeature2.return_value = _FakeFeature("Mirror1")
-    model.FeatureManager.InsertFeatureDraft.return_value = _FakeFeature("Draft1")
+    model.FeatureManager.InsertMultiFaceDraft.return_value = _FakeFeature("Draft1")
     model.FeatureManager.InsertCombineFeature.return_value = _FakeFeature("Combine1")
     model.InsertFeatureShell.return_value = _FakeFeature("Shell1")
 
@@ -314,11 +314,41 @@ class TestM1CompositeSketchAndAdvancedFeatures(unittest.TestCase):
         self.assertEqual(executor._dispatch_feature(model, ir.nodes["dr"], entity_map), "Draft1")
         self.assertIn((False, 1), top_face.select4_calls)
         self.assertIn((True, 2), side_face.select4_calls)
-        model.FeatureManager.InsertFeatureDraft.assert_called_once()
+        model.FeatureManager.InsertMultiFaceDraft.assert_called_once_with(
+            math.radians(3.0), False, False, 0, False, False
+        )
 
         entity_map["dr"] = "Draft1"
         self.assertEqual(executor._dispatch_feature(model, ir.nodes["cmb"], entity_map), "Combine1")
         model.FeatureManager.InsertCombineFeature.assert_called_once_with(15902, None, None)
+
+    def test_draft_insert_multi_face_draft_signature_and_compat(self):
+        import types
+        model = _make_mock_model()
+        sw_part.draft(
+            model,
+            0.05,
+            flip_dir=True,
+            edge_draft=True,
+            prop_type=4,
+            is_step_draft=True,
+            is_body_draft=True,
+        )
+        model.FeatureManager.InsertMultiFaceDraft.assert_called_once_with(
+            0.05, True, True, 4, True, True
+        )
+
+        # 旧参名 draft_type / step_draft_type 向后兼容映射
+        model2 = _make_mock_model()
+        sw_part.draft(model2, 0.1, draft_type=1, step_draft_type=2)
+        model2.FeatureManager.InsertMultiFaceDraft.assert_called_once_with(
+            0.1, False, True, 0, True, False
+        )
+
+        # 未暴露 InsertMultiFaceDraft 时必须显式报错
+        broken_model = types.SimpleNamespace(FeatureManager=types.SimpleNamespace())
+        with self.assertRaises(AttributeError):
+            sw_part.draft(broken_model, 0.05)
 
 
 class TestM2WindowContextAndUipi(unittest.TestCase):

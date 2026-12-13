@@ -13,6 +13,8 @@ import {
   HIGH,
   RISK_TABLE,
   isPathLike,
+  isSymbolicDimExpr,
+  normalizePathArgs,
   isPathInside,
   realpathWithAncestorWalk,
 } from '../lib/policy.js';
@@ -438,37 +440,95 @@ test('R2-SEC-02 / R2-SEC-03: session-scoped grants isolate across sessions and e
 test('v0.8.0-MC1: JS symbolic dimension sandbox parity and solidworks_get_window_context tier', () => {
   assert.equal(RISK_TABLE.solidworks_get_window_context, READ);
 
-  // 直接校验 isPathLike 符号表达式豁免与反例拦截
-  assert.equal(isPathLike('width_m', '"width" / 1000.0'), false);
-  assert.equal(isPathLike('radius_mm', '(a + 2) * 0.5'), false);
-  assert.equal(isPathLike('width_m', '../etc/passwd'), true);
-  assert.equal(isPathLike('width_m', 'a/b/c'), true);
-  assert.equal(isPathLike('width_m', '"a"/b/c.py'), true);
-  assert.equal(isPathLike('path_m', '"width" / 1000.0'), true);
-
-  // 无 allowedRoots 时：合法符号表达式仍放行且不被 normalizePathArgs 篡改；所有路径绕过反例 fail-closed 拦截
-  const policy = new Policy({ mode: 'standard', allowedRoots: [] });
-  const goodArgs = {
-    graph: {
-      nodes: {
-        sk1: { parameters: { width_m: '"width" / 1000.0', radius_mm: '(a + 2) * 0.5' } },
-      },
-    },
-  };
-  const okRes = policy.evaluate('solidworks_compile_feature_graph', goodArgs);
-  assert.equal(okRes.allowed, true);
-  assert.equal(okRes.rewrittenArgs.graph.nodes.sk1.parameters.width_m, '"width" / 1000.0');
-  assert.equal(okRes.rewrittenArgs.graph.nodes.sk1.parameters.radius_mm, '(a + 2) * 0.5');
-
-  const badCases = [
-    { width_m: '../etc/passwd' },
-    { width_m: 'a/b/c' },
-    { width_m: '"a"/b/c.py' },
-    { path_m: '"width" / 1000.0' },
+  // 直接校验合法符号算术表达式放行
+  const validExprs = [
+    ['width_m', '"width" / 1000.0'],
+    ['width_m', '"width" / 1e3'],
+    ['radius_mm', '.5 / "n"'],
+    ['radius_mm', '-(a + 2) * 0.5'],
+    ['angle_deg', 'min(a, 10) / 2'],
+    ['angle_rad', 'max(abs(-1.5), round(2.3)) ** 2'],
   ];
-  for (const params of badCases) {
-    const res = policy.evaluate('solidworks_compile_feature_graph', { graph: { nodes: { sk: { parameters: params } } } });
-    assert.equal(res.allowed, false, `expected block for ${JSON.stringify(params)}`);
+  for (const [k, expr] of validExprs) {
+    assert.equal(isSymbolicDimExpr(k, expr), true, `expected valid symbolic expr for ${k}: ${expr}`);
+    assert.equal(isPathLike(k, expr), false, `expected non-path for ${k}: ${expr}`);
+  }
+
+  // 直接校验必拦反例（含任意扩展名、隐藏目录、空格拼接、裸逗号、纯路径链、关键字与显式路径键）
+  const blockedExprs = [
+    ['width_m', 'a/.ssh/1'],
+    ['width_m', 'foo/.env/1'],
+    ['width_m', 'a/1.out'],
+    ['width_m', 'dir/1.so'],
+    ['width_m', 'dir name/1'],
+    ['width_m', 'a/1,b/2'],
+    ['width_m', 'a/b/c'],
+    ['width_m', '"a"/b/c.py'],
+    ['width_m', '../1'],
+    ['width_m', '/etc/passwd + 1'],
+    ['width_m', 'C:/1'],
+    ['width_m', 'True / 1'],
+    ['width_m', 'False / 1'],
+    ['width_m', 'None / 1'],
+    ['width_m', 'eval(1) / 2'],
+    ['width_m', 'a.b / 1'],
+    ['path_m', '"width" / 1000.0'],
+    ['output_path', '"width" / 1000.0'],
+    ['width_m', `${'('.repeat(26)}a/1${')'.repeat(26)}`],
+    ['width_m', Array.from({ length: 70 }, () => 'a/1').join(' + ')],
+  ];
+  assert.equal(isSymbolicDimExpr('width_m', 'eval(1)'), false);
+  assert.equal(isSymbolicDimExpr('width_m', `${'('.repeat(26)}1${')'.repeat(26)}`), false);
+  assert.equal(isSymbolicDimExpr('width_m', Array.from({ length: 70 }, () => '1').join(' + ')), false);
+  for (const [k, expr] of blockedExprs) {
+    assert.equal(isSymbolicDimExpr(k, expr), false, `expected reject symbolic expr for ${k}: ${expr}`);
+    assert.equal(isPathLike(k, expr), true, `expected path-like block for ${k}: ${expr}`);
+  }
+
+  // 无 allowedRoots 时：合法符号表达式放行且不被篡改；全部反例 fail-closed 拦截
+  const policyNoRoots = new Policy({ mode: 'standard', allowedRoots: [] });
+  const goodParams = {
+    width_m: '"width" / 1000.0',
+    step_m: '"width" / 1e3',
+    offset_mm: '.5 / "n"',
+    radius_mm: '-(a + 2) * 0.5',
+    angle_deg: 'min(a, 10) / 2',
+  };
+  const goodArgs = { graph: { nodes: { sk1: { parameters: goodParams } } } };
+  const okRes = policyNoRoots.evaluate('solidworks_compile_feature_graph', goodArgs);
+  assert.equal(okRes.allowed, true);
+  assert.deepEqual(okRes.rewrittenArgs.graph.nodes.sk1.parameters, goodParams);
+
+  for (const [k, expr] of blockedExprs) {
+    const res = policyNoRoots.evaluate('solidworks_compile_feature_graph', {
+      graph: { nodes: { sk: { parameters: { [k]: expr } } } },
+    });
+    assert.equal(res.allowed, false, `expected block for ${k}=${expr}`);
     assert.equal(res.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+  }
+
+  // 非空 allowedRoots 下：合法公式不得被 normalizePathArgs 改写为磁盘路径；越界/遍历反例照常拦截，相对绕过反例不被豁免
+  const sandbox = os.tmpdir();
+  const policyScoped = new Policy({ mode: 'standard', allowedRoots: [sandbox] });
+  const scopedOk = policyScoped.evaluate('solidworks_compile_feature_graph', goodArgs, { sessionCwd: sandbox });
+  assert.equal(scopedOk.allowed, true);
+  assert.deepEqual(scopedOk.rewrittenArgs.graph.nodes.sk1.parameters, goodParams);
+
+  const normalizedGood = normalizePathArgs(goodParams, sandbox);
+  assert.deepEqual(normalizedGood, goodParams);
+
+  for (const badOutside of ['../1', '/etc/passwd + 1', 'C:/1']) {
+    const res = policyScoped.evaluate(
+      'solidworks_compile_feature_graph',
+      { graph: { nodes: { sk: { parameters: { width_m: badOutside } } } } },
+      { sessionCwd: sandbox },
+    );
+    assert.equal(res.allowed, false, `expected outside block under allowedRoots for ${badOutside}`);
+    assert.equal(res.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+  }
+
+  for (const badRelative of ['a/.ssh/1', 'foo/.env/1', 'a/1.out', 'dir/1.so', 'dir name/1', 'a/1,b/2', 'a/b/c', '"a"/b/c.py', 'True / 1']) {
+    const normalized = normalizePathArgs({ width_m: badRelative }, sandbox);
+    assert.notEqual(normalized.width_m, badRelative, `expected normalizePathArgs not to exempt ${badRelative}`);
   }
 });

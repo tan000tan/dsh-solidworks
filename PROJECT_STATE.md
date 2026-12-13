@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC1 隔离施工窗口，待步骤 5 Diff 复盘） |
+| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC1 隔离施工窗口，2 项 P0 定点修复已收口） |
 | 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.7.0`（发布冻结，保持 `0.7.0`） |
 | 线上 DSH 市场已发布版本 | `v0.5.0` -> `v0.7.0` |
 | 当前微循环 | **v0.8.0-MC1（多图元复合草图 + 5 类高级特征 + DSH 0.3.0-rc.1 & CUA 窗口上下文 + 双层符号沙箱与 P1/P2 清零）** |
-| 门禁状态 | `[v0.8.0-MC1 全量离线门禁待收口]` |
+| 门禁状态 | `[v0.8.0-MC1 2 项 P0 定点修复收口 & 4 道离线门禁全绿（20/20 JS + 56/56 Python + doc-check 24 PASS/0 FAIL/0 SKIP + fault-injection 25/25 PASS）]` |
 
 ## 2. MC-1 关键改动指针
 
@@ -63,3 +63,14 @@
    - `sw_manufacturing.py`、`cad_graph_executor.py`、`sw_edge_select.py`：修复 `sheet_metal_edge_flange` 参数一致与失败显式报错、`CHAMFER` 移除盲选逻辑并要求显式选边或 `edge_semantics`、圆弧长度兜底仅限闭合整圆。
    - `native/SwFastPathAddin/SwFastPathAddin.csproj` & `tests/package.test.js`：移除本机硬编码路径改用 `$(SOLIDWORKS_API_DIR)`，并将 `native/` 纳入全仓本机路径泄露扫描。
 4. **M4（全仓工具契约同步）**：87 → 88 MCP 工具（26 read / 35 write / 27 high），90 → 91 声明工具，全仓代码/测试/文档同源对齐。
+5. **v0.8.0-MC1 P0 阻断定点修复（2/2 清零）**：
+   - `P0-1`：`sw_part.py:draft` 与 `cad_graph_executor.py` 移除不存在的 `InsertFeatureDraft` / `InsertDraft2`，改为调用 SolidWorks 官方 `IFeatureManager::InsertMultiFaceDraft(Angle, FlipDir, EdgeDraft, PropType, IsStepDraft, IsBodyDraft)` 精确 6 参数签名，保持 `draft_type` / `step_draft_type` 向后兼容映射，并修正 `tests/v08_mc1_test.py` 假绿 Mock。
+   - `P0-2`：`lib/policy.js:isSymbolicDimExpr` 移除易被绕过的正则判定，替换为零外部依赖词法器（128 token 上限，拒绝 `True`/`False`/`None` 与任意非法字符/点分扩展名）+ 递归下降算术解析器（最大深度 24，严格消费到 EOF，逗号仅限 `abs`/`min`/`max`/`round` 参数列表，要求至少含 1 个数值或白名单调用），与 Python `path_security.py:_is_symbolic_dim_expr` 同源；并在 `tests/policy.test.js` 补齐含非空 `allowedRoots` + `normalizePathArgs` 的完整对抗矩阵。
+6. **保留至 v0.8.0-MC2 收口的 P1/P2 瑕疵清单**：
+   - `P1`：`FeatureRevolveCut` 7 参回退（`sw_part.py` 旋转切除旧版本/晚期绑定兼容分支）。
+   - `P1`：`sketch_fillets` `_empty_callout()` 兜底兼容（空标注对象防御）。
+   - `P1`：`InsertCombineFeature` 空 VARIANT 传参（COM 晚期绑定空数组/VARIANT 兼容校准）。
+   - `P2`：`sw_process.py` 存量 `WinDLL` 引用清理统一（与 `_get_isolated_win_dlls` 对齐）。
+   - `P2`：`feature_graph_ir.py` `TOOL_MAPPING` 冗余/映射一致性收口。
+   - `P2`：`lib/index.js` `CORE_EAGER_TOOLS` 冗余工具名清理。
+   - `P2`：`scripts/generate_mcp_config.js` 空数组配置字段兜底优化。

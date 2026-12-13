@@ -1221,51 +1221,57 @@ _COMBINE_OP_MAP = {
 }
 
 
-def draft(model, angle_rad, draft_type=0, step_draft_type=0, flip_dir=False):
+def draft(
+    model,
+    angle_rad,
+    flip_dir=False,
+    edge_draft=False,
+    prop_type=0,
+    is_step_draft=False,
+    is_body_draft=False,
+    draft_type=None,
+    step_draft_type=None,
+):
     """
     拔模特征（依赖调用前已选中的中性面 Mark=1 与拔模面 Mark=2）。
+    调用 SolidWorks 官方接口 IFeatureManager::InsertMultiFaceDraft(
+        Angle, FlipDir, EdgeDraft, PropType, IsStepDraft, IsBodyDraft
+    )。
 
     参数:
         angle_rad: 拔模角度（弧度，必须为有限正数）
-        draft_type: 拔模类型（0=中性面拔模）
-        step_draft_type: 阶梯拔模类型（0=无）
         flip_dir: 是否反转拔模方向
+        edge_draft: 是否为边线/分型线拔模（False=中性面拔模）
+        prop_type: 拔模延伸类型（0=无）
+        is_step_draft: 是否为阶梯拔模
+        is_body_draft: 是否为实体拔模
+        draft_type: 兼容旧参名（0=中性面拔模，非 0 映射为 edge_draft=True）
+        step_draft_type: 兼容旧参名（0=无，非 0 映射为 is_step_draft=True）
     """
     angle_val = float(angle_rad)
     if not math.isfinite(angle_val) or angle_val <= 0.0:
         raise ValueError(f"拔模角度必须为有限正数（弧度），当前为: {angle_rad!r}")
 
+    resolved_edge_draft = bool(edge_draft)
+    if draft_type is not None and not resolved_edge_draft:
+        resolved_edge_draft = int(draft_type) != 0
+
+    resolved_is_step_draft = bool(is_step_draft)
+    if step_draft_type is not None and not resolved_is_step_draft:
+        resolved_is_step_draft = int(step_draft_type) != 0
+
     fm = getattr(model, "FeatureManager", None)
-    feat = None
-    if fm is not None and callable(getattr(fm, "InsertFeatureDraft", None)):
-        feat = fm.InsertFeatureDraft(
-            angle_val,
-            bool(flip_dir),
-            int(draft_type),
-            int(step_draft_type),
-            False,
-            False,
-        )
-    elif fm is not None and callable(getattr(fm, "InsertDraft2", None)):
-        feat = fm.InsertDraft2(
-            angle_val,
-            bool(flip_dir),
-            int(draft_type),
-            int(step_draft_type),
-            False,
-            False,
-        )
-    elif callable(getattr(model, "InsertFeatureDraft", None)):
-        feat = model.InsertFeatureDraft(
-            angle_val,
-            bool(flip_dir),
-            int(draft_type),
-            int(step_draft_type),
-            False,
-            False,
-        )
-    else:
-        raise AttributeError("SolidWorks 模型及 FeatureManager 均未暴露 InsertFeatureDraft / InsertDraft2 接口")
+    if fm is None or not callable(getattr(fm, "InsertMultiFaceDraft", None)):
+        raise AttributeError("SolidWorks FeatureManager 未暴露 InsertMultiFaceDraft 接口")
+
+    feat = fm.InsertMultiFaceDraft(
+        float(angle_val),
+        bool(flip_dir),
+        bool(resolved_edge_draft),
+        int(prop_type),
+        bool(resolved_is_step_draft),
+        bool(is_body_draft),
+    )
 
     try:
         model.EditRebuild3()
