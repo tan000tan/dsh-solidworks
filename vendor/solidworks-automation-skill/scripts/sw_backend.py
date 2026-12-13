@@ -123,6 +123,14 @@ def _get_pipe_kernel32():
     return kernel32
 
 
+def _is_invalid_handle(handle: Any, invalid_handle_val: Optional[int] = None) -> bool:
+    """判断 Win32 句柄是否无效（拦截 None / 0 / -1 / invalid_handle_val / 0xFFFFFFFFFFFFFFFF）。"""
+    if handle is None:
+        return True
+    val = getattr(handle, "value", handle)
+    return not val or val in (-1, 0xFFFFFFFFFFFFFFFF, invalid_handle_val)
+
+
 class SolidWorksBackend(ABC):
     """SolidWorks 后端协议。
 
@@ -250,7 +258,7 @@ class CSharpPipeBackend(SolidWorksBackend):
                 _FILE_FLAG_OVERLAPPED,
                 None,
             )
-            if not h_pipe or h_pipe == invalid_handle:
+            if _is_invalid_handle(h_pipe, invalid_handle):
                 err = ctypes.get_last_error()
                 self.last_error = f"pipe_open_failed: CreateFileW failed (win32_error={err})"
                 logger.warning(self.last_error)
@@ -263,18 +271,19 @@ class CSharpPipeBackend(SolidWorksBackend):
         def _wait_overlapped(ov: _OVERLAPPED, op_label: str) -> Optional[int]:
             rem_ms = max(1, int((deadline - time.monotonic()) * 1000.0))
             wait_rc = kernel32.WaitForSingleObject(ov.hEvent, rem_ms)
-            if wait_rc == _WAIT_TIMEOUT:
-                kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
-                self.last_error = f"pipe_timeout: {op_label} exceeded {self.timeout_ms}ms"
-                logger.warning(self.last_error)
-                return None
+            transferred = wintypes.DWORD(0)
             if wait_rc != _WAIT_OBJECT_0:
                 err = ctypes.get_last_error()
                 kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
-                self.last_error = f"pipe_wait_failed: {op_label} rc={wait_rc}, win32_error={err}"
+                # 无论 CancelIoEx 返回 True 还是 False（例如 I/O 在取消前刚完成返回 ERROR_NOT_FOUND），
+                # 都必须同步阻塞等待内核归还 IRP，防止调用方释放 ov/buffer/h_ev 触发 Use-After-Free
+                kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True)
+                if wait_rc == _WAIT_TIMEOUT:
+                    self.last_error = f"pipe_timeout: {op_label} exceeded {self.timeout_ms}ms"
+                else:
+                    self.last_error = f"pipe_wait_failed: {op_label} rc={wait_rc}, win32_error={err}"
                 logger.warning(self.last_error)
                 return None
-            transferred = wintypes.DWORD(0)
             if not kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), False):
                 err = ctypes.get_last_error()
                 self.last_error = f"pipe_overlapped_error: {op_label} GetOverlappedResult failed (win32_error={err})"
@@ -291,7 +300,7 @@ class CSharpPipeBackend(SolidWorksBackend):
                     logger.warning(self.last_error)
                     return None
                 h_ev = kernel32.CreateEventW(None, True, False, None)
-                if not h_ev:
+                if _is_invalid_handle(h_ev, invalid_handle):
                     err = ctypes.get_last_error()
                     self.last_error = f"pipe_event_failed: CreateEventW write failed (win32_error={err})"
                     logger.warning(self.last_error)
@@ -331,7 +340,7 @@ class CSharpPipeBackend(SolidWorksBackend):
                     logger.warning(self.last_error)
                     return None
                 h_ev = kernel32.CreateEventW(None, True, False, None)
-                if not h_ev:
+                if _is_invalid_handle(h_ev, invalid_handle):
                     err = ctypes.get_last_error()
                     self.last_error = f"pipe_event_failed: CreateEventW read failed (win32_error={err})"
                     logger.warning(self.last_error)

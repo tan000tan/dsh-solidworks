@@ -16,7 +16,11 @@ import math
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import uuid
+from ctypes import wintypes
 from pathlib import Path
 from unittest import mock
 
@@ -539,7 +543,7 @@ class TestM3Win32OverlappedPipeBackend(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertIsNone(backend.last_error)
 
-        # 2. WAIT_TIMEOUT (258) 触发 CancelIoEx + CloseHandle 清理，并平滑回退
+        # 2. WAIT_TIMEOUT (258) 触发 CancelIoEx + GetOverlappedResult(..., True) + CloseHandle 清理，并平滑回退
         fake_k32_to = mock.MagicMock()
         fake_k32_to.WaitNamedPipeW.return_value = 1
         fake_k32_to.CreateFileW.return_value = 301
@@ -551,10 +555,30 @@ class TestM3Win32OverlappedPipeBackend(unittest.TestCase):
             edges_fb, _ = backend.query_edges(mock.MagicMock())
         self.assertEqual(edges_fb, [{"id": "fallback"}])
         fake_k32_to.CancelIoEx.assert_called_once()
+        fake_k32_to.GetOverlappedResult.assert_called_once()
+        self.assertIs(fake_k32_to.GetOverlappedResult.call_args.args[3], True)
+        to_call_names = [c[0] for c in fake_k32_to.method_calls]
+        self.assertLess(to_call_names.index("CancelIoEx"), to_call_names.index("GetOverlappedResult"))
+        self.assertLess(to_call_names.index("GetOverlappedResult"), to_call_names.index("CloseHandle"))
         closed_handles = [c.args[0] for c in fake_k32_to.CloseHandle.call_args_list]
         self.assertIn(401, closed_handles)
         self.assertIn(301, closed_handles)
         self.assertIn("timeout", (backend.last_error or "").lower())
+
+        # 2b. CreateFileW 返回 -1 等无效句柄时直接拦截，不触发后续 I/O 与 CloseHandle
+        for bad_handle in (-1, 0, None, 0xFFFFFFFFFFFFFFFF):
+            fake_k32_bad = mock.MagicMock()
+            fake_k32_bad.WaitNamedPipeW.return_value = 1
+            fake_k32_bad.CreateFileW.return_value = bad_handle
+            with mock.patch("ctypes.WinDLL", return_value=fake_k32_bad), \
+                 mock.patch("ctypes.get_last_error", return_value=5):
+                res_bad = backend._call_pipe("ping")
+            self.assertIsNone(res_bad)
+            self.assertIn("pipe_open_failed", backend.last_error or "")
+            fake_k32_bad.CreateEventW.assert_not_called()
+            fake_k32_bad.WriteFile.assert_not_called()
+            fake_k32_bad.ReadFile.assert_not_called()
+            fake_k32_bad.CloseHandle.assert_not_called()
 
         # 3. 服务端返回 status:"error" 保留原始 message 到 last_error
         fake_k32_err = mock.MagicMock()
@@ -579,6 +603,100 @@ class TestM3Win32OverlappedPipeBackend(unittest.TestCase):
             res_err = backend._call_pipe("query_edges", {})
         self.assertIsNone(res_err)
         self.assertIn("COM_DISCONNECTED_FASTPATH", backend.last_error or "")
+
+    def test_overlapped_struct_size_and_invalid_handle_helper(self):
+        if os.name == "nt" and ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(sw_backend._OVERLAPPED), 32)
+        inv = ctypes.c_void_p(-1).value
+        for bad in (None, 0, -1, inv, 0xFFFFFFFFFFFFFFFF, ctypes.c_void_p(0), ctypes.c_void_p(-1)):
+            self.assertTrue(sw_backend._is_invalid_handle(bad, inv), f"应拦截无效句柄: {bad!r}")
+        self.assertFalse(sw_backend._is_invalid_handle(1234, inv))
+
+    def test_real_win32_named_pipe_overlapped_timeout_integration(self):
+        self.assertEqual(os.name, "nt")
+        pipe_name = rf"\\.\pipe\dsh_sw_p0_timeout_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateNamedPipeW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        k32.CreateNamedPipeW.restype = wintypes.HANDLE
+        k32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.POINTER(sw_backend._OVERLAPPED)]
+        k32.ConnectNamedPipe.restype = wintypes.BOOL
+        k32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+        k32.DisconnectNamedPipe.restype = wintypes.BOOL
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        inv = ctypes.c_void_p(-1).value
+        h_srv = k32.CreateNamedPipeW(
+            pipe_name,
+            0x00000003 | 0x40000000,  # PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+            0x00000000,               # PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
+            1,
+            4096,
+            4096,
+            0,
+            None,
+        )
+        self.assertFalse(sw_backend._is_invalid_handle(h_srv, inv))
+
+        ready_evt = threading.Event()
+        server_state: dict = {"error": None, "closed_event": False, "closed_pipe": False}
+
+        def _server_worker():
+            h_ev_conn = k32.CreateEventW(None, True, False, None)
+            try:
+                if sw_backend._is_invalid_handle(h_ev_conn, inv):
+                    server_state["error"] = f"CreateEventW failed: {ctypes.get_last_error()}"
+                    ready_evt.set()
+                    return
+                ov_conn = sw_backend._OVERLAPPED()
+                ov_conn.hEvent = h_ev_conn
+                connected = bool(k32.ConnectNamedPipe(h_srv, ctypes.byref(ov_conn)))
+                conn_err = ctypes.get_last_error()
+                ready_evt.set()
+                if not connected and conn_err == 997:
+                    k32.WaitForSingleObject(h_ev_conn, 2000)
+                # 接入客户端后故意 sleep 400ms 不回写，验证前端 80ms 超时取消与 IRP 同步回收
+                time.sleep(0.4)
+            except Exception as exc:  # pragma: no cover - 仅失败诊断
+                server_state["error"] = repr(exc)
+                ready_evt.set()
+            finally:
+                k32.DisconnectNamedPipe(h_srv)
+                if not sw_backend._is_invalid_handle(h_ev_conn, inv):
+                    server_state["closed_event"] = bool(k32.CloseHandle(h_ev_conn))
+                server_state["closed_pipe"] = bool(k32.CloseHandle(h_srv))
+
+        server_thread = threading.Thread(target=_server_worker, daemon=True)
+        server_thread.start()
+        try:
+            self.assertTrue(ready_evt.wait(timeout=2.0), "命名管道服务端未就绪")
+            backend = sw_backend.CSharpPipeBackend(pipe_name=pipe_name, timeout_ms=80)
+            t0 = time.monotonic()
+            res = backend._call_pipe("ping")
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(res)
+            self.assertLess(elapsed, 1.0)
+            self.assertIn("timeout", (backend.last_error or "").lower())
+        finally:
+            server_thread.join(timeout=2.0)
+
+        self.assertFalse(server_thread.is_alive())
+        self.assertIsNone(server_state["error"])
+        self.assertTrue(server_state["closed_event"])
+        self.assertTrue(server_state["closed_pipe"])
 
 
 class TestM4MC1P1P2Polish(unittest.TestCase):

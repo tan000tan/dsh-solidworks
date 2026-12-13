@@ -48,6 +48,7 @@
    - `P1`：SolidWorks 2026 SP4.1 实机端到端验证 5 套工业模板（含 L 型支架 `InsertRib` 方向与实体合并验证）、视觉自愈多轮真机闭环及 `sw_brep.py` 实机 `GetPersistReference3`/邻接面稳定性校准。
    - `P1`：`native/SwFastPathAddin/` 早绑定 Named Pipe 代理与 `DSH_SW_BACKEND=auto/pipe` 实机联调回归。
    - `P2`：视觉自愈默认调参策略对符号化方程参数的联动微调优化，以及 MC-3 正式版本号升级与发布封版。
+   - `P1/P2`（MC-2 复盘留待 MC-3 顺手收口）：`defer_save` 单轮校验写盘边界、`AssemblyGraphExecutor` 先变换后固定顺序、`save_path` 已存在覆写保护、补 `set_component_fixed` 与装配体符号公式双层放行单测。
 
 ## 4. v0.8.0-MC1 关键改动指针
 
@@ -89,3 +90,6 @@
    - `CSharpPipeBackend` 替换阻塞式 `open()`/`readline()` 为纯 `ctypes` Overlapped I/O，超时触发 `CancelIoEx` + `CloseHandle` 零线程泄漏，分块读上限 16MB，暴露 `timeout_ms` 与 `last_error`。
 4. **M4（MC-1 7 项 P1/P2 清零 + 全仓 `89 / 92` 同步）**：
    - 完成上述 7 项 P1/P2 及 `doctor.js` 空数组修复，全仓代码/测试/中英文文档对齐为 `89` MCP 工具（`26 read / 35 write / 28 high`）+ `3` 元工具 = `92` 声明工具。
+5. **MC-2 Diff 复盘 P0 定点修复（2/2 清零）**：
+   - `P0-1`：`sw_backend.py:_wait_overlapped` 在 `WAIT_TIMEOUT` 及非 `WAIT_OBJECT_0` 分支调用 `CancelIoEx` 后，无论其返回 `True`/`False` 均同步阻塞调用 `GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True)` 等待内核归还 IRP，根除释放 `ov`/缓冲区/`h_ev` 触发的 Use-After-Free（UAF）。
+   - `P0-2`：`sw_backend.py` 新增 `_is_invalid_handle(handle, invalid_handle_val)` 统一拦截 `None`/`0`/`-1`/`ctypes.c_void_p(-1).value`/`0xFFFFFFFFFFFFFFFF`，替换 `CreateFileW` 与 `CreateEventW` 句柄校验；并在 `tests/v08_mc2_test.py` 补齐 `sizeof(_OVERLAPPED) == 32`、IRP 同步回收顺序断言、`-1` 句柄拦截断言与真实 Win32 `CreateNamedPipeW` 超时集成单测。
