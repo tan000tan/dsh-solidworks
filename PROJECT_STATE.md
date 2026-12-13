@@ -6,12 +6,29 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC3 封版交付） |
-| 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) -> `v0.8.0` |
+| 当前施工分支 | `main`（`feat/v0.8.0` 已合并，v0.8.0 封版） |
+| 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) -> `f33299b` (`v0.8.0` 合并提交) |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.8.0` |
-| 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0` PR 待提交 |
-| 当前微循环 | **v0.8.0-MC3（MC-2 P1/P2 清零 + 纯内存上下文限流 + SW 2026 SP4.1 D4 实机大考 + 双语门面升级 + v0.8.0 封版）** |
-| 门禁状态 | `[v0.8.0-MC3 4 道离线门禁全绿（20/20 JS 214 断言 + 57/57 Python 433 用例 + doc-check PASS + fault-injection 25/25 PASS）]` |
+| 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） |
+| 当前微循环 | **v0.8.0 实机终审收口（DSH 0.3.0-rc.1 覆盖升级验收 5/5 通过）** |
+| 门禁状态 | `[v0.8.0-MC3 4 道离线门禁全绿（20/20 JS 214 断言 + 57/57 Python 433 用例 + doc-check PASS + fault-injection 25/25 PASS）+ v0.8.0 覆盖升级实机验收 [实测通过] 5/5]` |
+
+## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
+
+> 结论：`v0.8.0` = **[实测通过]**。从 `v0.7.0` 直接覆盖升级（未卸载旧版），老配置无损迁移。
+
+| # | 验收项 | 原始结果摘要 |
+| :--- | :--- | :--- |
+| 1 | 覆盖升级与启动诊断 | 本地归档 `dsh-solidworks-0.8.0.tgz`（SHA-256 `6829eeb339f84eaede010f703b8c47a9d43f49bbe86df991b2a2ec733f3a298a`，2 147 040 B）直接覆盖安装：`0.8.0 applied`；安装态 `package.json.version=0.8.0`，声明 `92` 工具（`89` CAD + `3` 元工具）；`solidworks_status` → `mode=read-only`、`registeredTools=29`、`connection={running:true,tools:89}`、`python=3.13.16/comDeps=true`；`solidworks_health_check` → `ok`（Python/COM/SolidWorks 检测正常） |
+| 2 | 默认只读门禁 + `deferNonCoreTools` | `read-only`：只读工具 `solidworks_get_window_context` 直接放行（真实返回结构化窗口上下文）；写/高危工具不在注册表（`registeredTools=29`，仅 READ 层 26 + 3 元工具），调用被策略网关/宿主审批层拒绝且零写盘；`deferNonCoreTools: true` 下实测常驻 `12` 个 `CORE_EAGER_TOOLS`（9 CAD + 3 元工具）、按需展开 `80` 个非核心工具，注册零报错（测完已恢复 `read-only` + `deferNonCoreTools: false`） |
+| 3 | API + 官方 `cua_run_code` 混合协同 | `solidworks_get_window_context` 全字段齐备且无锁非阻塞：`pid=23448`、`hwnd=659612`、`responding=true`、`is_elevated=false`、`uipi_blocked=false`、`cua_ready=true`、`exe_path` 正常；官方 CUA 以 `hwnd=659612` 直接定位并截图 SolidWorks 窗口成功，与 API 句柄零冲突 |
+| 4 | 复杂零件闭环（复合草图 + 高级特征 + SPADA） | `solidworks_execute_feature_graph`：`success=true`、`status=COMPLETED`、`spec_verification.passed=true`；4 特征全 `SUCCEEDED`（`Sketch_Base_Rounded`（`profile_points` + 4×`sketch_fillets` R5）→ `Boss_Housing` → `Draft_Outer`(`prop_type=1`,3°) → `Shell_Housing`(3 mm 去顶面)）；体积 `36089.760454 mm³`、包围盒 `83.144467×63.144467×30.0 mm`、实体 1、DFM `pass`、视觉评审判定 `ok`（score 82，仅草图约束 warn）、4 张预览非空白；落盘 `case4_complex_part.SLDPRT` |
+| 5 | 多零件装配体 IR 闭环（0 干涉） | `solidworks_execute_assembly_graph`：`success=true`、`status=COMPLETED`；2 个内联零件（带孔 `bushing_flange` 固定 + `stepped_pin` 浮动）、`concentric`/`coincident` 配合均 `created=true`、`interference.interference_count=0`、`spec_verification.passed=true`；体积 `35626.60317 mm³`、包围盒 `50×50×30 mm`；落盘 `case5_assembly.SLDASM` |
+
+**本轮实机发现（已记录，不影响验收判定）**：
+
+1. `AssemblyGraphExecutor` 内联零件落盘到含中文的路径（`D:\Agent工作区\...`）时，SolidWorks 2026 SP4.1 `AddComponent5/AddComponent4` 均返回 `None`，表现为“插入组件失败: add_component 返回 None”；改用 ASCII 受控临时目录后一次通过 → 中文路径为 SW COM 侧限制，建议后续在文档中显式提示。
+2. 宿主会话权限预设 `danger-full-access` 绑定 `approval: never`，会使 HIGH 工具直接 `APPROVAL_REJECTED`；预设 `workspace-write` 绑定 `approval: ask`，HIGH 工具经人工批准后正常执行（与 `lib/policy.js` 的 `ctx.approval` 设计一致，无自我审批通道）。
 
 ## 2. MC-1 关键改动指针
 
