@@ -168,6 +168,7 @@ def select_face_by_semantics(
     surface_type: Optional[str] = None,
     min_area_mm2: Optional[float] = None,
     clear_first: bool = True,
+    mark: int = 0,
 ) -> Optional[Dict[str, Any]]:
     """按几何语义（法向、曲面类型、最小面积）选中最佳匹配面，零索引盲猜。"""
     bodies = list(_safe_call(model, "GetBodies2", 0, False, default=[]) or [])
@@ -213,10 +214,20 @@ def select_face_by_semantics(
         return None
     if clear_first:
         model.ClearSelection2(True)
+    mark_val = int(mark or 0)
     try:
-        best_face.Select4(not clear_first, _callout_variant())
+        if mark_val != 0:
+            sm = getattr(model, "SelectionManager", None)
+            if sm is not None and callable(getattr(sm, "CreateSelectData", None)):
+                sd = sm.CreateSelectData()
+                sd.Mark = mark_val
+                best_face.Select4(not clear_first, sd)
+            else:
+                best_face.Select2(not clear_first, mark_val)
+        else:
+            best_face.Select4(not clear_first, _callout_variant())
     except Exception:
-        best_face.Select2(not clear_first, 0)
+        best_face.Select2(not clear_first, mark_val)
     return best_meta
 
 

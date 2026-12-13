@@ -227,12 +227,66 @@ def _resolve_equation_env(equations: Optional[Dict[str, Any]]) -> Dict[str, floa
     return env
 
 
+_SYMBOLIC_SKIP_KEYS = frozenset({
+    "plane", "base_plane", "shape", "type", "sketch_name", "profile_sketch_name",
+    "path_sketch_name", "seed_feature", "axis", "hole_type", "size", "name",
+    "operation", "mirror_plane_name", "mirror_plane", "feature_name",
+    "axis_name", "axis_sketch_name", "normal_dir", "surface_type",
+})
+
+_SYMBOLIC_NUMERIC_KEYS = frozenset({
+    "count", "sides", "k_factor", "profile_points", "points",
+})
+
+
+def _should_eval_symbolic_str(key_hint: str, val: str) -> bool:
+    if key_hint in _SYMBOLIC_SKIP_KEYS:
+        return False
+    if (
+        key_hint.endswith("_mm")
+        or key_hint.endswith("_m")
+        or key_hint.endswith("_deg")
+        or key_hint.endswith("_rad")
+        or key_hint in _SYMBOLIC_NUMERIC_KEYS
+        or '"' in val
+    ):
+        return True
+    return False
+
+
+def _resolve_symbolic_value(
+    val: Any,
+    key_hint: str,
+    nid: str,
+    env: Dict[str, float],
+    findings: List[DfmFinding],
+) -> Any:
+    if isinstance(val, dict):
+        return {
+            k: _resolve_symbolic_value(v, str(k), nid, env, findings)
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [
+            _resolve_symbolic_value(item, key_hint, nid, env, findings)
+            for item in val
+        ]
+    if isinstance(val, str) and _should_eval_symbolic_str(key_hint, val):
+        try:
+            return evaluate_symbolic_expression(val, env)
+        except ValueError as exc:
+            findings.append(DfmFinding(nid, "error", "SYMBOLIC_EXPR_ERROR", f"参数 {key_hint} 表达式求值失败: {exc}"))
+            return val
+    return val
+
+
 def resolve_symbolic_parameters(
     nodes: Union[List[Dict[str, Any]], Dict[str, Dict[str, Any]]],
     equations: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, float], List[DfmFinding]]:
     """
     先求值 equations 得到变量环境，再对节点参数生成求值后的深拷贝副本（不破坏原始节点）。
+    支持递归求值嵌套 dict 与 list（如复合草图 entities、profile_points、sketch_fillets）。
     返回: (resolved_nodes_list, resolved_env, findings)
     """
     findings: List[DfmFinding] = []
@@ -255,28 +309,7 @@ def resolve_symbolic_parameters(
     for node in items:
         nid = str(node.get("id", "unknown"))
         params = dict(node.get("parameters") or {})
-        new_params: Dict[str, Any] = {}
-        for k, v in params.items():
-            if isinstance(v, str) and (
-                k.endswith("_mm")
-                or k.endswith("_m")
-                or k.endswith("_deg")
-                or k.endswith("_rad")
-                or k in ("count", "sides", "k_factor")
-                or '"' in v
-            ):
-                # 跳过纯枚举字符串（如 plane 名、shape 名、sketch 名）
-                if k in ("plane", "base_plane", "shape", "sketch_name", "profile_sketch_name", "path_sketch_name", "seed_feature", "axis", "hole_type", "size", "name"):
-                    new_params[k] = v
-                    continue
-                try:
-                    new_params[k] = evaluate_symbolic_expression(v, env)
-                except ValueError as exc:
-                    findings.append(DfmFinding(nid, "error", "SYMBOLIC_EXPR_ERROR", f"参数 {k} 表达式求值失败: {exc}"))
-                    new_params[k] = v
-            else:
-                new_params[k] = v
-        node["parameters"] = new_params
+        node["parameters"] = _resolve_symbolic_value(params, "", nid, env, findings)
         resolved_nodes.append(node)
 
     return resolved_nodes, env, findings
@@ -295,6 +328,14 @@ def _com_get(obj: Any, attr: str, *args: Any, default: Any = None) -> Any:
         return get_com_member(obj, attr, *args, default=default)
     val = getattr(obj, attr, default)
     if callable(val):
+        if not args:
+            tname = type(val).__name__
+            tmod = getattr(type(val), "__module__", "") or ""
+            if tname == "CDispatch" or (
+                tmod.startswith("win32com")
+                and tname not in ("function", "method", "builtin_function_or_method")
+            ):
+                return val
         return val(*args)
     return val
 
@@ -388,6 +429,14 @@ def preflight_dfm_and_constraints(
         ("radius_mm", "radius_m"),
     )
 
+    nested_dim_pairs = (
+        ("radius_mm", "radius_m"),
+        ("diameter_mm", "diameter_m"),
+        ("width_mm", "width_m"),
+        ("height_mm", "height_m"),
+        ("length_mm", "length_m"),
+    )
+
     for node in resolved_nodes:
         nid = str(node.get("id", "unknown"))
         ntype = str(node.get("type", ""))
@@ -398,6 +447,25 @@ def preflight_dfm_and_constraints(
             if val_mm is not None and val_mm <= 0.0:
                 bad_key = mm_key if mm_key in params else m_key
                 findings.append(DfmFinding(nid, "error", "NON_POSITIVE_DIM", f"{bad_key} 必须大于 0（当前 {params[bad_key]}）"))
+
+        for container_key in ("entities", "sketch_fillets"):
+            sub_items = params.get(container_key)
+            if isinstance(sub_items, list):
+                for idx, sub in enumerate(sub_items):
+                    if not isinstance(sub, dict):
+                        continue
+                    for mm_key, m_key in nested_dim_pairs:
+                        val_mm = _get_dim_mm(sub, mm_key, m_key)
+                        if val_mm is not None and val_mm <= 0.0:
+                            bad_key = mm_key if mm_key in sub else m_key
+                            findings.append(
+                                DfmFinding(
+                                    nid,
+                                    "error",
+                                    "NON_POSITIVE_DIM",
+                                    f"{container_key}[{idx}].{bad_key} 必须大于 0（当前 {sub[bad_key]}）",
+                                )
+                            )
 
         if ntype in ("hole_wizard", "extrude_cut"):
             dia = _get_dim_mm(params, "hole_dia_mm", "hole_dia_m")
@@ -523,7 +591,11 @@ def build_template_feature_graph(
             "chamfer_end": {
                 "type": "chamfer",
                 "name": "Chamfer_End",
-                "parameters": {"distance_m": '"chamfer" / 1000.0', "angle_deg": 45.0},
+                "parameters": {
+                    "distance_m": '"chamfer" / 1000.0',
+                    "angle_deg": 45.0,
+                    "edge_semantics": {"circular": True, "max_edges": 1},
+                },
                 "depends_on": ["boss_stage2"],
             },
         }

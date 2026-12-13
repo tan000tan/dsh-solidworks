@@ -18,6 +18,7 @@ vendor/solidworks-automation-skill/scripts/cad_graph_executor.py
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -66,8 +67,13 @@ try:
         extrude_cut,
         extrude_midplane,
         revolve_boss,
+        revolve_cut,
         fillet,
         chamfer,
+        shell,
+        mirror_feature,
+        draft,
+        combine,
         linear_pattern,
         circular_pattern,
         hole_wizard,
@@ -119,8 +125,13 @@ except ImportError:
         extrude_cut,
         extrude_midplane,
         revolve_boss,
+        revolve_cut,
         fillet,
         chamfer,
+        shell,
+        mirror_feature,
+        draft,
+        combine,
         linear_pattern,
         circular_pattern,
         hole_wizard,
@@ -736,66 +747,158 @@ class CADGraphExecutor:
                     float(cl.get("y2_m", 0.0)),
                     0.0,
                 )
+
+            def _mark_construction(seg_or_list: Any) -> None:
+                if seg_or_list is None:
+                    return
+                segs = seg_or_list if isinstance(seg_or_list, (list, tuple)) else [seg_or_list]
+                for seg in segs:
+                    if seg is not None:
+                        try:
+                            seg.ConstructionGeometry = True
+                        except Exception:
+                            pass
+
+            def _draw_entity(etype: str, eargs: Dict[str, Any]) -> Any:
+                nonlocal rect_lines, circle_obj
+                if etype == "rectangle":
+                    w = float(eargs["width_m"])
+                    h = float(eargs["height_m"])
+                    cx_v = float(eargs.get("cx_m", 0.0))
+                    cy_v = float(eargs.get("cy_m", 0.0))
+                    return sketch_rectangle(model, cx_v, cy_v, w, h)
+                elif etype == "corner_rectangle":
+                    x1_v = float(eargs["x1_m"])
+                    y1_v = float(eargs["y1_m"])
+                    x2_v = float(eargs["x2_m"])
+                    y2_v = float(eargs["y2_m"])
+                    res = sketch_corner_rectangle(model, x1_v, y1_v, x2_v, y2_v)
+                    rect_lines = res
+                    return res
+                elif etype == "circle":
+                    r_v = float(eargs["radius_m"])
+                    cx_v = float(eargs.get("cx_m", 0.0))
+                    cy_v = float(eargs.get("cy_m", 0.0))
+                    res = sketch_circle(model, cx_v, cy_v, r_v)
+                    circle_obj = res
+                    return res
+                elif etype == "line":
+                    return sketch_line(
+                        model,
+                        float(eargs["x1_m"]),
+                        float(eargs["y1_m"]),
+                        float(eargs["x2_m"]),
+                        float(eargs["y2_m"]),
+                    )
+                elif etype == "centerline":
+                    return model.SketchManager.CreateCenterLine(
+                        float(eargs.get("x1_m", 0.0)),
+                        float(eargs.get("y1_m", 0.0)),
+                        0.0,
+                        float(eargs.get("x2_m", 0.0)),
+                        float(eargs.get("y2_m", 0.0)),
+                        0.0,
+                    )
+                elif etype == "arc":
+                    return sketch_arc(
+                        model,
+                        float(eargs["cx_m"]),
+                        float(eargs["cy_m"]),
+                        float(eargs["x1_m"]),
+                        float(eargs["y1_m"]),
+                        float(eargs["x2_m"]),
+                        float(eargs["y2_m"]),
+                        int(eargs.get("direction", 1)),
+                    )
+                elif etype == "polygon":
+                    return sketch_polygon(
+                        model,
+                        float(eargs.get("cx_m", 0.0)),
+                        float(eargs.get("cy_m", 0.0)),
+                        float(eargs["radius_m"]),
+                        int(eargs.get("sides", 6)),
+                    )
+                elif etype == "slot":
+                    return sketch_slot(
+                        model,
+                        float(eargs["x1_m"]),
+                        float(eargs["y1_m"]),
+                        float(eargs["x2_m"]),
+                        float(eargs["y2_m"]),
+                        float(eargs["radius_m"]),
+                    )
+                elif etype == "spline":
+                    return sketch_spline(model, eargs.get("points", []))
+                else:
+                    raise ValueError(f"未知的草图几何图元类型: {etype}")
+
+            has_entities = isinstance(args.get("entities"), list) and len(args["entities"]) > 0
+            has_profile_points = isinstance(args.get("profile_points"), list) and len(args["profile_points"]) > 0
             shape = args.get("shape", "rectangle")
-            if shape == "rectangle":
-                w = float(args["width_m"])
-                h = float(args["height_m"])
-                cx = float(args.get("cx_m", 0.0))
-                cy = float(args.get("cy_m", 0.0))
-                sketch_rectangle(model, cx, cy, w, h)
-            elif shape == "corner_rectangle":
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                rect_lines = sketch_corner_rectangle(model, x1, y1, x2, y2)
-            elif shape == "circle":
-                r = float(args["radius_m"])
-                cx = float(args.get("cx_m", 0.0))
-                cy = float(args.get("cy_m", 0.0))
-                circle_obj = sketch_circle(model, cx, cy, r)
-            elif shape == "line":
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                sketch_line(model, x1, y1, x2, y2)
-            elif shape == "arc":
-                cx = float(args["cx_m"])
-                cy = float(args["cy_m"])
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                direction = int(args.get("direction", 1))
-                sketch_arc(model, cx, cy, x1, y1, x2, y2, direction)
-            elif shape == "polygon":
-                cx = float(args.get("cx_m", 0.0))
-                cy = float(args.get("cy_m", 0.0))
-                r = float(args["radius_m"])
-                sides = int(args.get("sides", 6))
-                sketch_polygon(model, cx, cy, r, sides)
-            elif shape == "slot":
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                r = float(args["radius_m"])
-                sketch_slot(model, x1, y1, x2, y2, r)
-            elif shape == "spline":
-                points = args.get("points", [])
-                sketch_spline(model, points)
+
+            if has_entities or has_profile_points:
+                if has_entities:
+                    for ent in args["entities"]:
+                        if not isinstance(ent, dict):
+                            raise ValueError(f"SKETCH_2D entities 项必须为 dict，当前: {ent!r}")
+                        etype = str(ent.get("type") or ent.get("shape") or "").strip().lower()
+                        if not etype:
+                            raise ValueError(f"SKETCH_2D entities 项缺少 type/shape 字段: {ent!r}")
+                        created = _draw_entity(etype, ent)
+                        if bool(ent.get("construction", False)):
+                            _mark_construction(created)
+
+                if has_profile_points:
+                    pts = args["profile_points"]
+                    if len(pts) < 2:
+                        raise ValueError("SKETCH_2D profile_points 至少需要 2 个点")
+                    norm_pts = [(float(pt[0]), float(pt[1])) for pt in pts]
+                    for idx in range(len(norm_pts) - 1):
+                        p1, p2 = norm_pts[idx], norm_pts[idx + 1]
+                        sketch_line(model, p1[0], p1[1], p2[0], p2[1])
+                    closed = bool(args.get("closed", True))
+                    if closed and len(norm_pts) >= 3:
+                        p_last, p_first = norm_pts[-1], norm_pts[0]
+                        if math.hypot(p_last[0] - p_first[0], p_last[1] - p_first[1]) > 1e-12:
+                            sketch_line(model, p_last[0], p_last[1], p_first[0], p_first[1])
             else:
-                raise ValueError(f"未知的草图几何图元类型: {shape}")
+                _draw_entity(shape, args)
+
+            # 可选草图圆角（在草图退出前施加）
+            sketch_fillets = args.get("sketch_fillets")
+            if isinstance(sketch_fillets, list) and sketch_fillets:
+                for sf in sketch_fillets:
+                    if not isinstance(sf, dict):
+                        continue
+                    r_val = sf.get("radius_m")
+                    if r_val is None and sf.get("radius_mm") is not None:
+                        r_val = float(sf["radius_mm"]) / 1000.0
+                    if r_val is None:
+                        raise ValueError(f"sketch_fillets 项缺少 radius_m/radius_mm: {sf!r}")
+                    r_m = float(r_val)
+                    if r_m <= 0.0:
+                        raise ValueError(f"sketch_fillets 半径必须大于 0: {r_m}")
+                    if "x_m" in sf and "y_m" in sf:
+                        try:
+                            model.Extension.SelectByID2(
+                                "", "SKETCHPOINT", float(sf["x_m"]), float(sf["y_m"]), 0.0, False, 0, None, 0
+                            )
+                        except Exception:
+                            pass
+                    model.SketchManager.CreateFillet(r_m, 1)
 
             # 若请求自动标注尺寸，在草图退出前施加真实 DisplayDimension
-            if bool(args.get("add_dimensions", False)):
+            if bool(args.get("add_dimensions", False)) and not (has_entities or has_profile_points):
                 try:
                     try:
                         from .sw_part import _empty_callout
                     except Exception:
                         from sw_part import _empty_callout
                     if shape == "corner_rectangle" and rect_lines:
+                        x1 = float(args["x1_m"])
+                        y1 = float(args["y1_m"])
+                        x2 = float(args["x2_m"])
+                        y2 = float(args["y2_m"])
                         model.ClearSelection2(True)
                         rect_lines[0].Select4(False, _empty_callout())
                         model.AddDimension2((x1 + x2) / 2.0, y1 - 0.015, 0)
@@ -803,6 +906,9 @@ class CADGraphExecutor:
                         rect_lines[1].Select4(False, _empty_callout())
                         model.AddDimension2(x2 + 0.015, (y1 + y2) / 2.0, 0)
                     elif shape == "circle" and circle_obj:
+                        r = float(args["radius_m"])
+                        cx = float(args.get("cx_m", 0.0))
+                        cy = float(args.get("cy_m", 0.0))
                         model.ClearSelection2(True)
                         circle_obj.Select4(False, _empty_callout())
                         model.AddDimension2(cx + r * 1.5, cy + r * 1.5, 0)
@@ -875,6 +981,24 @@ class CADGraphExecutor:
             return feat_name or node.name or "Revolve1"
 
         # -------------------------------------------------------------
+        # 4b. 旋转切除 (REVOLVE_CUT)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.REVOLVE_CUT:
+            sk_name = resolve_parent_sketch()
+            angle_rad = float(args.get("angle_rad", 6.283185307179586))
+            axis_name = args.get("axis_sketch_name") or args.get("axis_name")
+            feat = revolve_cut(model, sk_name, angle_rad, axis_sketch_name=axis_name)
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 旋转切除求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            feat_name = getattr(feat, "Name", None) if hasattr(feat, "Name") else None
+            return feat_name or node.name or "Cut-Revolve1"
+
+        # -------------------------------------------------------------
         # 5. 圆角 (FILLET)
         # -------------------------------------------------------------
         elif ftype == FeatureType.FILLET:
@@ -898,39 +1022,28 @@ class CADGraphExecutor:
             distance_m = float(args["distance_m"])
             angle_deg = float(args.get("angle_deg", 45.0))
             edge_sem = args.get("edge_semantics")
-            try:
-                sm = getattr(model, "SelectionManager", None)
-                sel_cnt = int(sm.GetSelectedObjectCount2(-1)) if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)) else 0
-            except Exception:
-                sel_cnt = 0
-            if edge_sem or sel_cnt <= 0:
+            if isinstance(edge_sem, dict) and edge_sem:
                 try:
-                    try:
-                        from .sw_brep import select_edge_by_semantics
-                    except ImportError:
-                        from sw_brep import select_edge_by_semantics
-                    if isinstance(edge_sem, dict) and edge_sem:
-                        select_edge_by_semantics(model, **edge_sem)
-                    else:
-                        # 优先选圆边（如阶梯轴端面圆边），无圆边则退回选任意一条边
-                        res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
-                        if int(res_sel.get("selected_count", 0)) < 1:
-                            select_edge_by_semantics(model, max_edges=1, clear_first=True)
+                    from .sw_brep import select_edge_by_semantics
+                except ImportError:
+                    from sw_brep import select_edge_by_semantics
+                sel_kwargs = dict(edge_sem)
+                sel_kwargs.setdefault("clear_first", True)
+                res_sel = select_edge_by_semantics(model, **sel_kwargs)
+                if int(res_sel.get("selected_count", 0)) < 1:
+                    raise RuntimeError(
+                        f"CHAMFER 节点 [{node.id}:{node.name}] 未找到匹配 edge_semantics={edge_sem!r} 的边"
+                    )
+            else:
+                try:
+                    sm = getattr(model, "SelectionManager", None)
+                    sel_cnt = int(sm.GetSelectedObjectCount2(-1)) if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)) else 0
                 except Exception:
-                    pass
+                    sel_cnt = 0
+                if sel_cnt <= 0:
+                    raise ValueError(f"CHAMFER 节点缺少 edge_semantics 且当前无已选边: [{node.id}:{node.name}]")
+
             feat = chamfer(model, distance_m, angle_deg=angle_deg)
-            if (feat is False or feat is None) and not edge_sem:
-                try:
-                    try:
-                        from .sw_brep import select_edge_by_semantics
-                    except ImportError:
-                        from sw_brep import select_edge_by_semantics
-                    res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
-                    if int(res_sel.get("selected_count", 0)) < 1:
-                        select_edge_by_semantics(model, max_edges=1, clear_first=True)
-                    feat = chamfer(model, distance_m, angle_deg=angle_deg)
-                except Exception:
-                    pass
             if feat is False or feat is None:
                 raise RuntimeError(f"SolidWorks 倒角特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
             if feat and node.name:
@@ -1209,6 +1322,141 @@ class CADGraphExecutor:
                 except Exception:
                     pass
             return getattr(feat, "Name", None) or node.name or "EdgeFlange1"
+
+        # -------------------------------------------------------------
+        # 16. 抽壳 (SHELL)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.SHELL:
+            thickness_m = _dim_m(args, "thickness_m", "thickness_mm", default=0.002)
+            outward = bool(args.get("outward", False))
+            face_sem = args.get("face_semantics")
+            if face_sem:
+                try:
+                    from .sw_brep import select_face_by_semantics
+                except ImportError:
+                    from sw_brep import select_face_by_semantics
+                sem_list = [face_sem] if isinstance(face_sem, dict) else list(face_sem)
+                for idx, sem in enumerate(sem_list):
+                    if not isinstance(sem, dict):
+                        raise ValueError(f"SHELL face_semantics 项必须为 dict: {sem!r}")
+                    sel_kwargs = dict(sem)
+                    sel_kwargs["clear_first"] = idx == 0
+                    sel_kwargs.setdefault("mark", 1)
+                    meta = select_face_by_semantics(model, **sel_kwargs)
+                    if meta is None:
+                        raise RuntimeError(f"SHELL 节点 [{node.id}:{node.name}] 未找到匹配 face_semantics={sem!r} 的面")
+                feat = shell(model, float(thickness_m), faces_to_remove=None, outward=outward)
+            else:
+                faces_to_remove = args.get("faces_to_remove")
+                feat = shell(model, float(thickness_m), faces_to_remove=faces_to_remove, outward=outward)
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 抽壳特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name and not isinstance(feat, dict):
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            if isinstance(feat, dict):
+                return str(feat.get("Name") or node.name or "Shell1")
+            return getattr(feat, "Name", None) or node.name or "Shell1"
+
+        # -------------------------------------------------------------
+        # 17. 镜像特征 (MIRROR)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.MIRROR:
+            feature_name = args.get("feature_name")
+            if not feature_name:
+                for dep_id in reversed(node.depends_on):
+                    if dep_id in node_entity_map:
+                        feature_name = node_entity_map[dep_id]
+                        break
+            if not feature_name:
+                raise ValueError(f"MIRROR 节点 [{node.id}] 缺少 feature_name 母特征引用")
+            mirror_plane_name = args.get("mirror_plane_name") or args.get("mirror_plane")
+            if not mirror_plane_name:
+                raise ValueError(f"MIRROR 节点 [{node.id}] 缺少 mirror_plane_name 镜像基准面")
+            feat = mirror_feature(model, str(feature_name), str(mirror_plane_name))
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 镜像特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Mirror1"
+
+        # -------------------------------------------------------------
+        # 18. 拔模特征 (DRAFT)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.DRAFT:
+            if "angle_rad" in args and args["angle_rad"] is not None:
+                angle_rad = float(args["angle_rad"])
+            elif "angle_deg" in args and args["angle_deg"] is not None:
+                angle_rad = math.radians(float(args["angle_deg"]))
+            else:
+                raise ValueError(f"DRAFT 节点 [{node.id}] 缺少 angle_rad 或 angle_deg 参数")
+            draft_type = int(args.get("draft_type", 0))
+            step_draft_type = int(args.get("step_draft_type", 0))
+            flip_dir = bool(args.get("flip_dir", False))
+
+            neutral_sem = args.get("neutral_face_semantics")
+            draft_sem = args.get("draft_face_semantics")
+            if neutral_sem or draft_sem:
+                try:
+                    from .sw_brep import select_face_by_semantics
+                except ImportError:
+                    from sw_brep import select_face_by_semantics
+                selected_any = False
+                if neutral_sem:
+                    sel_kwargs = dict(neutral_sem)
+                    sel_kwargs["clear_first"] = True
+                    sel_kwargs["mark"] = 1
+                    meta = select_face_by_semantics(model, **sel_kwargs)
+                    if meta is None:
+                        raise RuntimeError(f"DRAFT 节点 [{node.id}:{node.name}] 未找到匹配 neutral_face_semantics 的中性面")
+                    selected_any = True
+                if draft_sem:
+                    d_list = [draft_sem] if isinstance(draft_sem, dict) else list(draft_sem)
+                    for idx, sem in enumerate(d_list):
+                        sel_kwargs = dict(sem)
+                        sel_kwargs["clear_first"] = (not selected_any) and (idx == 0)
+                        sel_kwargs["mark"] = 2
+                        meta = select_face_by_semantics(model, **sel_kwargs)
+                        if meta is None:
+                            raise RuntimeError(f"DRAFT 节点 [{node.id}:{node.name}] 未找到匹配 draft_face_semantics={sem!r} 的拔模面")
+                        selected_any = True
+
+            feat = draft(
+                model,
+                angle_rad,
+                draft_type=draft_type,
+                step_draft_type=step_draft_type,
+                flip_dir=flip_dir,
+            )
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 拔模特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Draft1"
+
+        # -------------------------------------------------------------
+        # 19. 实体组合 (COMBINE)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.COMBINE:
+            body_names = args.get("body_names")
+            operation = str(args.get("operation", "add"))
+            feat = combine(model, body_names=body_names, operation=operation)
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 实体组合特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Combine1"
 
         # -------------------------------------------------------------
         # 其他或扩展特征类型

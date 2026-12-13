@@ -9344,6 +9344,24 @@ def solidworks_list_industrial_templates_tool(params: _ListIndustrialTemplatesIn
     return _run_locked(op, params.response_format, load_automation=False, use_lock=False)
 
 
+@mcp.tool(
+    name="solidworks_get_window_context",
+    title="Get SolidWorks Window & CUA Context (Lock-Free, Zero-COM)",
+    annotations={"readOnlyHint": True, "destructiveHint": False},
+)
+def solidworks_get_window_context_tool(target_pid: Optional[int] = None, response_format: str = "json") -> str:
+    """Inspect SolidWorks Win32 window geometry, visible #32770 modal dialogs, and UIPI elevation state without COM or locks."""
+    try:
+        from scripts.sw_process import get_solidworks_window_context
+    except ImportError:
+        from sw_process import get_solidworks_window_context
+
+    def op():
+        return get_solidworks_window_context(target_pid=target_pid)
+
+    return _run_locked(op, response_format, load_automation=False, use_lock=False)
+
+
 if __name__ == "__main__":
 
     main()

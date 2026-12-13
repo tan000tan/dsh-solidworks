@@ -361,6 +361,66 @@ if (approvedExporter) {
   }
 }
 
+// (v0.8.0-MC1) deferNonCoreTools: false by default, attaches top-level deferLoading: true
+// when enabled, and gracefully strips deferLoading on legacy hosts that reject it.
+{
+  const defaultCtx = makeCtx()
+  await apply(defaultCtx, {
+    mode: 'read-only',
+    allow: ['stub_plain'],
+    customTiers: { stub_plain: 'read' },
+    pythonPath,
+    serverScript: join(here, 'stub-server.py'),
+    serverCwd: here,
+    toolTimeoutMs: 20000,
+    startTimeoutMs: 30000,
+  })
+  const defaultTool = defaultCtx.registered.get('stub_plain')
+  check(defaultTool !== undefined && !Object.prototype.hasOwnProperty.call(defaultTool, 'deferLoading'),
+    'v0.8.0-MC1: deferNonCoreTools=false omits deferLoading by default')
+
+  const deferCtx = makeCtx()
+  await apply(deferCtx, {
+    mode: 'read-only',
+    allow: ['stub_plain'],
+    customTiers: { stub_plain: 'read' },
+    deferNonCoreTools: true,
+    pythonPath,
+    serverScript: join(here, 'stub-server.py'),
+    serverCwd: here,
+    toolTimeoutMs: 20000,
+    startTimeoutMs: 30000,
+  })
+  const deferredTool = deferCtx.registered.get('stub_plain')
+  check(deferredTool?.deferLoading === true,
+    'v0.8.0-MC1: deferNonCoreTools=true attaches top-level deferLoading=true to non-core tools')
+
+  const legacyCtx = makeCtx()
+  let rejectedOnce = false
+  const origRegister = legacyCtx.tools.register
+  legacyCtx.tools.register = (def) => {
+    if (Object.prototype.hasOwnProperty.call(def, 'deferLoading')) {
+      rejectedOnce = true
+      throw new Error('Unknown ToolDefinition property: deferLoading')
+    }
+    return origRegister(def)
+  }
+  await apply(legacyCtx, {
+    mode: 'read-only',
+    allow: ['stub_plain'],
+    customTiers: { stub_plain: 'read' },
+    deferNonCoreTools: true,
+    pythonPath,
+    serverScript: join(here, 'stub-server.py'),
+    serverCwd: here,
+    toolTimeoutMs: 20000,
+    startTimeoutMs: 30000,
+  })
+  const fallbackTool = legacyCtx.registered.get('stub_plain')
+  check(rejectedOnce && fallbackTool !== undefined && !Object.prototype.hasOwnProperty.call(fallbackTool, 'deferLoading'),
+    'v0.8.0-MC1: legacy host rejection of deferLoading retries cleanly without fatal registration error')
+}
+
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILURE(S)`)
 // Exit 2 = this machine has no usable Python; exit 1 = a real regression.
 process.exit(failures.length === 0 ? 0 : environmentBlocked ? 2 : 1)

@@ -12,6 +12,7 @@ import {
   WRITE,
   HIGH,
   RISK_TABLE,
+  isPathLike,
   isPathInside,
   realpathWithAncestorWalk,
 } from '../lib/policy.js';
@@ -432,4 +433,42 @@ test('R2-SEC-02 / R2-SEC-03: session-scoped grants isolate across sessions and e
   });
   assert.equal(nestedSpec.allowed, false);
   assert.equal(nestedSpec.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+});
+
+test('v0.8.0-MC1: JS symbolic dimension sandbox parity and solidworks_get_window_context tier', () => {
+  assert.equal(RISK_TABLE.solidworks_get_window_context, READ);
+
+  // 直接校验 isPathLike 符号表达式豁免与反例拦截
+  assert.equal(isPathLike('width_m', '"width" / 1000.0'), false);
+  assert.equal(isPathLike('radius_mm', '(a + 2) * 0.5'), false);
+  assert.equal(isPathLike('width_m', '../etc/passwd'), true);
+  assert.equal(isPathLike('width_m', 'a/b/c'), true);
+  assert.equal(isPathLike('width_m', '"a"/b/c.py'), true);
+  assert.equal(isPathLike('path_m', '"width" / 1000.0'), true);
+
+  // 无 allowedRoots 时：合法符号表达式仍放行且不被 normalizePathArgs 篡改；所有路径绕过反例 fail-closed 拦截
+  const policy = new Policy({ mode: 'standard', allowedRoots: [] });
+  const goodArgs = {
+    graph: {
+      nodes: {
+        sk1: { parameters: { width_m: '"width" / 1000.0', radius_mm: '(a + 2) * 0.5' } },
+      },
+    },
+  };
+  const okRes = policy.evaluate('solidworks_compile_feature_graph', goodArgs);
+  assert.equal(okRes.allowed, true);
+  assert.equal(okRes.rewrittenArgs.graph.nodes.sk1.parameters.width_m, '"width" / 1000.0');
+  assert.equal(okRes.rewrittenArgs.graph.nodes.sk1.parameters.radius_mm, '(a + 2) * 0.5');
+
+  const badCases = [
+    { width_m: '../etc/passwd' },
+    { width_m: 'a/b/c' },
+    { width_m: '"a"/b/c.py' },
+    { path_m: '"width" / 1000.0' },
+  ];
+  for (const params of badCases) {
+    const res = policy.evaluate('solidworks_compile_feature_graph', { graph: { nodes: { sk: { parameters: params } } } });
+    assert.equal(res.allowed, false, `expected block for ${JSON.stringify(params)}`);
+    assert.equal(res.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+  }
 });

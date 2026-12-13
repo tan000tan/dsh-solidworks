@@ -4,7 +4,7 @@ What has actually been run for **v0.5.0** (targeted re-verification + runtime se
 Every claim here maps to a command you can re-run; v0.5.0 targeted fixes are explicitly separated from the
 v0.3.2 full-matrix baseline below. If a line says *not verified*, treat the corresponding capability as unknown.
 
-The plugin registers **87 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). The tool count is asserted by `tests/package.test.js` against
+The plugin registers **88 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). The tool count is asserted by `tests/package.test.js` against
 `lib/policy.js`'s `RISK_TABLE`, so this page cannot drift from the code.
 
 - Verification date: 2026-11-26 (v0.5.0 targeted L4 + offline suites; v0.3.2 full L4 baseline recorded 2026-11-18)
@@ -61,7 +61,7 @@ Offline suites, no SolidWorks session required. Runner: `npm run test:all`
 | `tests/audit_outcome.test.js` | 8 | audit records for accepted / refused / failed calls |
 | `tests/dsh_adapter_scripts.test.js` | 6 | profile patch merging (user keys preserved), bundle-mode guard, unregister scoping |
 
-Runner accounting: **Total **204 assertions** across 20 top-level suites** — 9 `*.test.js`
+Runner accounting: **Total **211 assertions** across 20 top-level suites** — 9 `*.test.js`
 suites above, 10 `*.mjs` suites (`approval_security_adversarial_test.mjs`,
 `cordis_activation_test.mjs`, `cordis_service_registration_test.mjs`,
 `d02_d12_d13_config_and_discovery_test.mjs`, `r1_r5_security_matrix_test.mjs`,

@@ -1,12 +1,15 @@
 """阶段 B 核心制造特征原生 COM 封装：拉伸切除、加强筋、异型孔向导、扫掠、放样、基础钣金与展开下料。"""
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
 from sw_connect import register_owned_document, validate_path_against_allowed_roots
 from sw_part import _callout_variant, _ensure_sketch_selected
+
+logger = logging.getLogger(__name__)
 
 
 def _exit_sketch_if_active(model: Any) -> None:
@@ -291,7 +294,17 @@ def sheet_metal_edge_flange(
             target_edge.Select2(False, 1)
 
     angle_rad = math.radians(float(angle_deg))
+    # 统一 14 参主路径与 13 参回退路径的默认折弯/释压参数
+    flange_radius = 0.002
+    bend_position = 1
+    relief_type = 1
+    relief_ratio = 0.5
+    relief_width = 0.001
+    relief_depth = 0.001
+    sharp_type = 0
+
     feat = None
+    should_fallback_13 = False
     # SolidWorks 2026 原生 COM 中 InsertSheetMetalEdgeFlange2 要求传入选中的 IEdge 数组（14 参数）
     selected_edge_obj = None
     try:
@@ -308,21 +321,45 @@ def sheet_metal_edge_flange(
             import win32com.client
             edge_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [selected_edge_obj])
             sk_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [])
-            # 14-arg SolidWorks API signature:
-            # InsertSheetMetalEdgeFlange2(FlangeEdges, SketchFeats, BooleanOptions, FlangeAngle, FlangeRadius,
-            #   BendPosition, FlangeLength, ReliefType, FlangeOffsetDist, ReliefRatio, ReliefWidth, ReliefDepth,
-            #   FlangeSharpType, CustomBendAllowance)
-            feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
-                edge_arr, sk_arr, 1 | 2, angle_rad, 0.002, 1,
-                float(length_m), 1, 0.0, 0.5, 0.001, 0.001, 0, _callout_variant(),
-            )
-        except Exception:
-            feat = None
+        except Exception as var_err:
+            logger.warning("构建 14 参数 VARIANT 失败，回退 13 参数调用: %s", var_err)
+            should_fallback_13 = True
+        else:
+            try:
+                # 14-arg SolidWorks API signature:
+                # InsertSheetMetalEdgeFlange2(FlangeEdges, SketchFeats, BooleanOptions, FlangeAngle, FlangeRadius,
+                #   BendPosition, FlangeLength, ReliefType, FlangeOffsetDist, ReliefRatio, ReliefWidth, ReliefDepth,
+                #   FlangeSharpType, CustomBendAllowance)
+                feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
+                    edge_arr, sk_arr, 1 | 2, angle_rad, flange_radius, bend_position,
+                    float(length_m), relief_type, 0.0, relief_ratio, relief_width, relief_depth,
+                    sharp_type, _callout_variant(),
+                )
+            except TypeError as exc:
+                logger.warning("InsertSheetMetalEdgeFlange2 14 参数签名不匹配，回退 13 参数: %s", exc)
+                should_fallback_13 = True
+            except Exception as exc:
+                msg = str(exc).lower()
+                err_code = getattr(exc, "hresult", None)
+                if err_code == -2147352562 or "badparamcount" in msg or "parameter" in msg or "argument" in msg:
+                    logger.warning("InsertSheetMetalEdgeFlange2 14 参数 COM 参数数不匹配，回退 13 参数: %s", exc)
+                    should_fallback_13 = True
+                else:
+                    logger.warning("InsertSheetMetalEdgeFlange2 14 参数调用失败: %s", exc)
+                    raise
+    else:
+        should_fallback_13 = True
 
-    if feat is None:
+    if should_fallback_13:
         feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
-            _callout_variant(), _callout_variant(), 0, angle_rad, 0.002, 0,
-            float(length_m), 0, 0.5, 0.0001, 0.0001, 0, _callout_variant(),
+            _callout_variant(), _callout_variant(), 1 | 2, angle_rad, flange_radius, bend_position,
+            float(length_m), relief_type, relief_ratio, relief_width, relief_depth,
+            sharp_type, _callout_variant(),
+        )
+
+    if feat is None or feat is False:
+        raise RuntimeError(
+            f"SolidWorks 钣金边线法兰创建失败（InsertSheetMetalEdgeFlange2 返回 {feat!r}）"
         )
     try:
         model.EditRebuild3()

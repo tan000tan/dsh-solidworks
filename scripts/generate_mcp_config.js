@@ -44,7 +44,47 @@ function getVenvPythonPath() {
   return null;
 }
 
+function parseFormat(argv) {
+  let fmt = 'json';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--format' && argv[i + 1]) {
+      fmt = argv[i + 1].trim().toLowerCase();
+      i += 1;
+    } else if (arg.startsWith('--format=')) {
+      fmt = arg.slice('--format='.length).trim().toLowerCase();
+    }
+  }
+  if (fmt !== 'json' && fmt !== 'codex') {
+    throw new Error(`Unsupported --format value "${fmt}". Expected "json" or "codex".`);
+  }
+  return fmt;
+}
+
+function buildCodexToml(pythonCmd, serverPy, sandboxDir) {
+  const esc = (v) => JSON.stringify(String(v));
+  const envAllowed = JSON.stringify([sandboxDir]);
+  return [
+    '[mcp_servers.solidworks-cad]',
+    `command = ${esc(pythonCmd)}`,
+    `args = [${esc(serverPy)}]`,
+    '',
+    '[mcp_servers.solidworks-cad.env]',
+    'PYTHONUNBUFFERED = "1"',
+    'PYTHONIOENCODING = "utf-8"',
+    `DSH_ALLOWED_ROOTS = ${esc(envAllowed)}`,
+  ].join('\n');
+}
+
 function main() {
+  let format;
+  try {
+    format = parseFormat(process.argv.slice(2));
+  } catch (err) {
+    console.error(err.message);
+    return 1;
+  }
+
   const venvPython = getVenvPythonPath();
   const serverPy = path.join(ROOT_DIR, 'vendor', 'solidworks-automation-skill', 'mcp-server', 'server.py');
   const sandboxDir = process.env.DSH_ALLOWED_ROOTS
@@ -68,7 +108,9 @@ function main() {
     },
   };
 
-  const jsonStr = JSON.stringify(mcpConfig, null, 2);
+  const renderedStr = format === 'codex'
+    ? buildCodexToml(pythonCmd, serverPy, sandboxDir)
+    : JSON.stringify(mcpConfig, null, 2);
 
   console.log('\n======================================================');
   console.log('   dsh-solidworks-plugin 标准 MCP 配置生成器   ');
@@ -84,27 +126,32 @@ function main() {
   const writeDirect = process.argv.includes('--write-direct-config');
   const outIdx = process.argv.indexOf('--out');
   const explicitOut = outIdx >= 0 && process.argv[outIdx + 1] ? path.resolve(process.argv[outIdx + 1]) : null;
-  const targetPath = explicitOut || path.join(ROOT_DIR, 'dsh-mcp-config.json');
+  const defaultFilename = format === 'codex' ? 'dsh-mcp-config.toml' : 'dsh-mcp-config.json';
+  const targetPath = explicitOut || path.join(ROOT_DIR, defaultFilename);
 
   if (writeDirect || explicitOut) {
     try {
-      writeFileSync(targetPath, jsonStr + '\n', 'utf8');
+      writeFileSync(targetPath, renderedStr + '\n', 'utf8');
       console.log('\x1b[33m%s\x1b[0m', `⚠ 已按显式请求写入直连配置文件: ${targetPath}`);
       console.log('\x1b[33m%s\x1b[0m', '  安全提醒: 直连 Python MCP 通道将绕过 DSH 插件的 JS 策略审批与审计链路，仅限受信任本地客户端使用。');
     } catch (err) {
       console.log('\x1b[33m%s\x1b[0m', `⚠ 无法写入 ${targetPath}: ${err.message}`);
-      console.log('\x1b[33m%s\x1b[0m', '  （目录只读时属正常现象；请直接复制下面的 JSON 手动粘贴。）');
+      console.log('\x1b[33m%s\x1b[0m', '  （目录只读时属正常现象；请直接复制下面的配置手动粘贴。）');
     }
   } else {
-    console.log('\x1b[32m%s\x1b[0m', '✔ 安全默认: 未在插件根目录生成 dsh-mcp-config.json（避免形成绕过 JS 策略与审批的直连旁路）。');
+    console.log('\x1b[32m%s\x1b[0m', `✔ 安全默认: 未在插件根目录生成 ${defaultFilename}（避免形成绕过 JS 策略与审批的直连旁路）。`);
     console.log('  如需为独立外部 MCP 客户端生成配置，请显式传入: npm run mcp-config -- --write-direct-config');
   }
 
-  console.log('请复制以下 JSON 配置代码段并粘贴到您的 MCP 客户端配置中');
-  console.log('(如 DeepSeek Harness、Claude Desktop 或 Cursor MCP 设置)：\n');
+  if (format === 'codex') {
+    console.log('请复制以下 Codex TOML 配置代码段并粘贴到 ~/.codex/config.toml 中：\n');
+  } else {
+    console.log('请复制以下 JSON 配置代码段并粘贴到您的 MCP 客户端配置中');
+    console.log('(如 DeepSeek Harness、Claude Desktop 或 Cursor MCP 设置)：\n');
+  }
 
   console.log('\x1b[36m---------------------- [MCP 配置代码段] ----------------------\x1b[0m');
-  console.log(jsonStr);
+  console.log(renderedStr);
   console.log('\x1b[36m--------------------------------------------------------------\x1b[0m\n');
 
   console.log('【安全与目录提示】');

@@ -270,3 +270,31 @@ test('isInstalledAsDshBundle skips writing duplicate cordis.patch.yml entries in
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('generate_mcp_config.js supports --format codex TOML output without writing by default', () => {
+  const res = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'generate_mcp_config.js'), '--format', 'codex'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /\[mcp_servers\.solidworks-cad\]/);
+  assert.match(res.stdout, /\[mcp_servers\.solidworks-cad\.env\]/);
+  assert.match(res.stdout, /command = /);
+  assert.match(res.stdout, /args = \[/);
+  assert.equal(fs.existsSync(path.join(ROOT, 'dsh-mcp-config.toml')), false, 'must not write toml by default');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-codex-toml-'));
+  const outToml = path.join(tmp, 'codex.toml');
+  try {
+    const wRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'generate_mcp_config.js'), '--format=codex', '--out', outToml], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(wRes.status, 0, wRes.stderr || wRes.stdout);
+    const written = fs.readFileSync(outToml, 'utf8');
+    assert.match(written, /^\[mcp_servers\.solidworks-cad\]/m);
+    assert.match(written, /DSH_ALLOWED_ROOTS = /);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

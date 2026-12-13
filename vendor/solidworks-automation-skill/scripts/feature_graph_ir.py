@@ -34,6 +34,10 @@ class FeatureType(str, Enum):
     SHEET_METAL_EDGE_FLANGE = "sheet_metal_edge_flange"
     LINEAR_PATTERN = "linear_pattern"
     CIRCULAR_PATTERN = "circular_pattern"
+    SHELL = "shell"
+    MIRROR = "mirror"
+    DRAFT = "draft"
+    COMBINE = "combine"
 
 
 class NodeStatus(str, Enum):
@@ -156,6 +160,8 @@ class FeatureGraphIR(BaseModel):
             FeatureType.SKETCH_2D: "solidworks_create_sketch",
             FeatureType.EXTRUDE_BOSS: "solidworks_create_extrude",
             FeatureType.EXTRUDE_CUT: "solidworks_extrude_cut",
+            FeatureType.REVOLVE_BOSS: "solidworks_revolve_boss",
+            FeatureType.REVOLVE_CUT: "solidworks_revolve_cut",
             FeatureType.FILLET: "solidworks_create_fillet",
             FeatureType.CHAMFER: "solidworks_create_chamfer",
             FeatureType.HOLE_WIZARD: "solidworks_hole_wizard",
@@ -164,6 +170,10 @@ class FeatureGraphIR(BaseModel):
             FeatureType.LOFT: "solidworks_loft",
             FeatureType.SHEET_METAL_BASE_FLANGE: "solidworks_sheet_metal_base_flange",
             FeatureType.SHEET_METAL_EDGE_FLANGE: "solidworks_sheet_metal_edge_flange",
+            FeatureType.SHELL: "solidworks_shell",
+            FeatureType.MIRROR: "solidworks_mirror",
+            FeatureType.DRAFT: "solidworks_draft",
+            FeatureType.COMBINE: "solidworks_combine",
         }
 
         for step_idx, node in enumerate(ordered_nodes, start=1):

@@ -1,7 +1,9 @@
-"""@brief 只读枚举 SolidWorks PID 与可识别版本；支持多实例元数据与窗口标题检测。"""
+"""@brief 只读枚举 SolidWorks PID 与可识别版本；支持多实例元数据、窗口标题、模态弹窗与 UIPI 提权状态检测（纯 Win32 无 COM）。"""
 import ctypes
 from ctypes import wintypes
 import os
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def get_instance_window_title(pid: int) -> str:
@@ -151,3 +153,307 @@ def solidworks_processes():
             return None
         api.CloseHandle(snapshot)
     return {inst["pid"]: inst["year"] for inst in instances}
+
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_ELEVATION_CLASS = 20
+_ERR_ACCESS_DENIED = 5
+_ERR_INVALID_PARAMETER = 87
+
+
+class _TOKEN_ELEVATION(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", wintypes.LONG),
+        ("top", wintypes.LONG),
+        ("right", wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+
+def _get_isolated_win_dlls():
+    """返回独立的 kernel32 与 advapi32 WinDLL 实例（use_last_error=True 并显式声明 argtypes/restype）。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    return kernel32, advapi32
+
+
+def _query_token_elevation(advapi32, kernel32, h_proc) -> Tuple[str, Optional[bool]]:
+    """查询已打开进程句柄的 TokenIsElevated，负责安全关闭 token 句柄。"""
+    h_token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(h_proc, _TOKEN_QUERY, ctypes.byref(h_token)):
+        err = ctypes.get_last_error()
+        if err == _ERR_ACCESS_DENIED:
+            return ("token_access_denied_elevated", True)
+        return (f"token_open_error_{err}", None)
+    try:
+        elev = _TOKEN_ELEVATION()
+        ret_len = wintypes.DWORD(0)
+        ok = advapi32.GetTokenInformation(
+            h_token,
+            _TOKEN_ELEVATION_CLASS,
+            ctypes.byref(elev),
+            ctypes.sizeof(elev),
+            ctypes.byref(ret_len),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            return (f"token_info_error_{err}", None)
+        is_elev = bool(elev.TokenIsElevated != 0)
+        return ("elevated" if is_elev else "standard", is_elev)
+    finally:
+        if h_token and h_token.value:
+            kernel32.CloseHandle(h_token)
+
+
+def _query_process_elevation(pid: int) -> Tuple[str, Optional[bool]]:
+    """查询目标 PID 是否处于提权（管理员）状态。返回 (elevation_state, is_elevated)。"""
+    if os.name != "nt":
+        return ("non_windows", None)
+    try:
+        kernel32, advapi32 = _get_isolated_win_dlls()
+    except Exception:
+        return ("dll_unavailable", None)
+
+    h_proc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h_proc:
+        err = ctypes.get_last_error()
+        if err == _ERR_INVALID_PARAMETER:
+            return ("process_exited", None)
+        if err == _ERR_ACCESS_DENIED:
+            return ("access_denied_likely_elevated", True)
+        return (f"open_process_error_{err}", None)
+    try:
+        return _query_token_elevation(advapi32, kernel32, h_proc)
+    finally:
+        kernel32.CloseHandle(h_proc)
+
+
+def _is_current_process_elevated() -> Optional[bool]:
+    """查询当前 Python 进程是否处于提权（管理员）状态。"""
+    if os.name != "nt":
+        return None
+    try:
+        kernel32, advapi32 = _get_isolated_win_dlls()
+        h_self = kernel32.GetCurrentProcess()
+        _state, is_elev = _query_token_elevation(advapi32, kernel32, h_self)
+        return is_elev
+    except Exception:
+        return None
+
+
+_ACTIVE_DOC_BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
+
+
+def _parse_active_doc_title(window_title: str) -> str:
+    """纯文本解析 SolidWorks 主窗口标题中的活跃文档名（零 COM）。"""
+    title = (window_title or "").strip()
+    if not title:
+        return ""
+    m = _ACTIVE_DOC_BRACKET_RE.search(title)
+    if m:
+        return m.group(1).strip()
+    if " - " in title:
+        parts = [p.strip() for p in title.split(" - ") if p.strip()]
+        if len(parts) >= 2:
+            return parts[-1]
+    return ""
+
+
+def _enumerate_pid_windows(pid: int) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """纯 Win32 枚举指定 PID 的主窗口与全部可见 #32770 弹窗（完整捕获中文弹窗）。"""
+    if os.name != "nt":
+        return None, []
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+
+    main_win: Optional[Dict[str, Any]] = None
+    fallback_win: Optional[Dict[str, Any]] = None
+    modal_dialogs: List[Dict[str, Any]] = []
+
+    def _read_rect(hwnd) -> Optional[Dict[str, int]]:
+        rect = _RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return {
+                "left": int(rect.left),
+                "top": int(rect.top),
+                "right": int(rect.right),
+                "bottom": int(rect.bottom),
+                "width": int(rect.right - rect.left),
+                "height": int(rect.bottom - rect.top),
+            }
+        return None
+
+    def enum_proc(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        wpid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        if int(wpid.value) != int(pid):
+            return True
+
+        cls_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        class_name = cls_buf.value
+
+        tlen = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if tlen > 0:
+            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+            user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+            title = tbuf.value
+
+        rect = _read_rect(hwnd)
+        info = {
+            "hwnd": int(hwnd),
+            "title": title,
+            "class_name": class_name,
+            "rect": rect,
+        }
+
+        if class_name == "#32770":
+            modal_dialogs.append(info)
+            return True
+
+        nonlocal main_win, fallback_win
+        if "solidworks" in title.lower() or ("solidworks" in class_name.lower() and "sldworks" in class_name.lower()):
+            if main_win is None:
+                main_win = info
+        elif title and fallback_win is None:
+            fallback_win = info
+        return True
+
+    cb = WNDENUMPROC(enum_proc)
+    user32.EnumWindows(cb, 0)
+    return (main_win or fallback_win), modal_dialogs
+
+
+def get_solidworks_window_context(target_pid: Optional[int] = None) -> Dict[str, Any]:
+    """
+    纯 Win32 无 COM 探测 SolidWorks 窗口上下文、可见 #32770 模态弹窗与 UIPI 提权风险。
+    供官方 CUA (cua_run_code) 救场前快速确认窗口坐标、弹窗阻塞与权限边界。
+    """
+    is_self_elevated = _is_current_process_elevated()
+    instances = list_solidworks_instances()
+    chosen = None
+    if target_pid is not None:
+        for inst in instances:
+            if int(inst.get("pid", -1)) == int(target_pid):
+                chosen = inst
+                break
+    elif instances:
+        chosen = instances[0]
+
+    if chosen is None:
+        return {
+            "status": "not_running",
+            "running": False,
+            "pid": int(target_pid) if target_pid is not None else None,
+            "exe_path": "",
+            "year": None,
+            "hwnd": None,
+            "window_title": "",
+            "window_rect": None,
+            "active_doc_title": "",
+            "responding": False,
+            "modal_dialogs": [],
+            "has_modal_dialog": False,
+            "is_elevated": None,
+            "is_self_elevated": is_self_elevated,
+            "elevation_state": "not_running",
+            "uipi_blocked": False,
+            "cua_ready": False,
+            "cua_warnings": ["未检测到正在运行的 SolidWorks (SLDWORKS.exe) 实例"],
+        }
+
+    pid = int(chosen["pid"])
+    exe_path = str(chosen.get("exe_path") or "")
+    year = chosen.get("year")
+    responding = bool(chosen.get("responding", True))
+
+    main_win, modal_dialogs = _enumerate_pid_windows(pid)
+    hwnd = main_win["hwnd"] if main_win else None
+    window_title = (main_win["title"] if main_win else "") or str(chosen.get("window_title") or "")
+    window_rect = main_win["rect"] if main_win else None
+    active_doc_title = _parse_active_doc_title(window_title)
+
+    elevation_state, is_elevated = _query_process_elevation(pid)
+    uipi_blocked = bool(is_elevated is True and is_self_elevated is False)
+    has_modal_dialog = len(modal_dialogs) > 0
+
+    warnings: List[str] = []
+    if uipi_blocked:
+        warnings.append(
+            "UIPI 风险：SolidWorks 以管理员权限运行而当前 Agent 进程为普通权限，CUA 键鼠输入将被 Windows UIPI 拦截。"
+        )
+    if has_modal_dialog:
+        titles = [d.get("title") or "<无标题弹窗>" for d in modal_dialogs]
+        warnings.append(f"检测到 {len(modal_dialogs)} 个可见模态弹窗 (#32770): {', '.join(titles)}")
+    if not responding:
+        warnings.append("SolidWorks 主窗口当前无响应 (IsHungAppWindow=True)，COM 调用可能阻塞。")
+    if hwnd is None:
+        warnings.append("未找到可见的 SolidWorks 顶层主窗口句柄。")
+
+    cua_ready = bool(hwnd is not None and not uipi_blocked)
+    return {
+        "status": "ok",
+        "running": True,
+        "pid": pid,
+        "exe_path": exe_path,
+        "year": year,
+        "hwnd": hwnd,
+        "window_title": window_title,
+        "window_rect": window_rect,
+        "active_doc_title": active_doc_title,
+        "responding": responding,
+        "modal_dialogs": modal_dialogs,
+        "has_modal_dialog": has_modal_dialog,
+        "is_elevated": is_elevated,
+        "is_self_elevated": is_self_elevated,
+        "elevation_state": elevation_state,
+        "uipi_blocked": uipi_blocked,
+        "cua_ready": cua_ready,
+        "cua_warnings": warnings,
+    }

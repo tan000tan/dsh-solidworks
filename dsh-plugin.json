@@ -41,7 +41,7 @@
       {
         "icon": "./docs/assets/icon.png",
         "title": "dsh-solidworks",
-        "description": "Drive a local SolidWorks desktop through MCP: 87 CAD tools for parts, assemblies, drawings, DFM checks, and FEA, gated by a read-only-by-default risk policy (only 25 read-only tools are published until you raise the mode).",
+        "description": "Drive a local SolidWorks desktop through MCP: 88 CAD tools for parts, assemblies, drawings, DFM checks, and FEA, gated by a read-only-by-default risk policy (only 26 read-only tools are published until you raise the mode).",
         "locales": [
           "docs/locale/en.json",
           "docs/locale/zh.json"
@@ -82,6 +82,7 @@
           "cadstudio_create_ocp_surface",
           "solidworks_connect",
           "solidworks_health_check",
+          "solidworks_get_window_context",
           "solidworks_recover",
           "solidworks_new_document",
           "solidworks_create_basic_part",
@@ -140,7 +141,7 @@
           "solidworks_plan_multi_schemes",
           "solidworks_optimize_feature_tree",
           "solidworks_inspect_cad_quality",
-        "solidworks_extract_brep_graph",
+          "solidworks_extract_brep_graph",
           "solidworks_extrude_cut",
           "solidworks_rib",
           "solidworks_hole_wizard",
@@ -171,7 +172,7 @@
         "targets": [
           "win32-x64"
         ],
-        "presentation": "25 read-only tools published under the default read-only policy; up to 87 tools in full mode, with high-risk calls behind interactive host approval",
+        "presentation": "26 read-only tools published under the default read-only policy; up to 88 tools in full mode, with high-risk calls behind interactive host approval",
         "runtime": "Python 3 interpreter with the mcp package, plus a local SolidWorks desktop session",
         "tools": [],
         "permissions": "Read-only by default; standard enables document edits; full enables save/export/close behind interactive human approval via DSH host UI (ctx.approval); solidworks_confirm self-approval is disabled; an optional audit log (auditLog) records accepted, refused, and failed calls"

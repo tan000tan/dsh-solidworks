@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.7.0`（待合并 `main` 封版发布 `v0.7.0`） |
-| 基线分支 / Commit | `main` @ `fd3eab6` |
-| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.7.0`（MC-3 封版） |
-| 线上 DSH 市场已发布版本 | `v0.5.0` -> 本次提交 `v0.7.0` 更新 PR |
-| 当前微循环 | **MC-3（实机旗舰全链路验证 + Live Proof 沉淀 + v0.7.0 封版发布）**：已完成 SolidWorks 2026 SP4.1 (`34.4.1`) 全链路验证、4 项实机 COM 兼容修复、`docs/live-proof/` D3 硬资产沉淀与 `0.7.0` 封版 |
-| 门禁状态 | `[MC-3 全量离线门禁 + SolidWorks 2026 SP4.1 实机通过]` |
+| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC1 隔离施工窗口，待步骤 5 Diff 复盘） |
+| 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) |
+| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.7.0`（发布冻结，保持 `0.7.0`） |
+| 线上 DSH 市场已发布版本 | `v0.5.0` -> `v0.7.0` |
+| 当前微循环 | **v0.8.0-MC1（多图元复合草图 + 5 类高级特征 + DSH 0.3.0-rc.1 & CUA 窗口上下文 + 双层符号沙箱与 P1/P2 清零）** |
+| 门禁状态 | `[v0.8.0-MC1 全量离线门禁待收口]` |
 
 ## 2. MC-1 关键改动指针
 
@@ -48,3 +48,18 @@
    - `P1`：SolidWorks 2026 SP4.1 实机端到端验证 5 套工业模板（含 L 型支架 `InsertRib` 方向与实体合并验证）、视觉自愈多轮真机闭环及 `sw_brep.py` 实机 `GetPersistReference3`/邻接面稳定性校准。
    - `P1`：`native/SwFastPathAddin/` 早绑定 Named Pipe 代理与 `DSH_SW_BACKEND=auto/pipe` 实机联调回归。
    - `P2`：视觉自愈默认调参策略对符号化方程参数的联动微调优化，以及 MC-3 正式版本号升级与发布封版。
+
+## 4. v0.8.0-MC1 关键改动指针
+
+1. **M1（复合草图 + 5 类高级特征 + 递归符号求值）**：
+   - `sw_symbolic_dfm.py`：升级 `resolve_symbolic_parameters` 递归求值嵌套 `dict`/`list`（`entities`/`profile_points`/`sketch_fillets`）；升级 `preflight_dfm_and_constraints` 检查嵌套非正尺寸；`stepped_drive_shaft` 模板 `chamfer_end` 补齐显式 `edge_semantics`；加固 `_com_get` 兜底分支。
+   - `sw_part.py` & `feature_graph_ir.py` & `cad_graph_executor.py`：补齐 `revolve_cut`、`draft`、`combine` 底层函数与 `REVOLVE_CUT`/`SHELL`/`MIRROR`/`DRAFT`/`COMBINE` 5 类特征派发；升级 `SKETCH_2D` 支持 `entities`、`profile_points`（默认首尾闭合）与 `sketch_fillets`；`sw_brep.py:select_face_by_semantics` 支持可选 `mark`。
+2. **M2（DSH 0.3.0-rc.1 适配 + 无锁零 COM 窗口上下文 + Codex TOML）**：
+   - `sw_process.py` & `server.py`：新增纯 Win32 无 COM `get_solidworks_window_context` 与无锁只读 MCP 工具 `solidworks_get_window_context`（支持中文 `#32770` 弹窗捕获与 UIPI 提权探测）。
+   - `lib/index.js`：新增 `deferNonCoreTools` 配置项（默认 `false`）、`CORE_EAGER_TOOLS` 白名单与旧宿主剥离 `deferLoading` 自动重试降级。
+   - `scripts/generate_mcp_config.js`：新增 `--format json|codex` 支持标准 Codex TOML 输出。
+3. **M3（双层符号安全沙箱 + P1/P2 清零 + `native/` 路径防泄露）**：
+   - `path_security.py` & `lib/policy.js`：显式路径键优先于符号表达式豁免；Python 侧升级为严格 AST 白名单校验，JS 侧补齐同源 `isSymbolicDimExpr` 校验。
+   - `sw_manufacturing.py`、`cad_graph_executor.py`、`sw_edge_select.py`：修复 `sheet_metal_edge_flange` 参数一致与失败显式报错、`CHAMFER` 移除盲选逻辑并要求显式选边或 `edge_semantics`、圆弧长度兜底仅限闭合整圆。
+   - `native/SwFastPathAddin/SwFastPathAddin.csproj` & `tests/package.test.js`：移除本机硬编码路径改用 `$(SOLIDWORKS_API_DIR)`，并将 `native/` 纳入全仓本机路径泄露扫描。
+4. **M4（全仓工具契约同步）**：87 → 88 MCP 工具（26 read / 35 write / 27 high），90 → 91 声明工具，全仓代码/测试/文档同源对齐。
