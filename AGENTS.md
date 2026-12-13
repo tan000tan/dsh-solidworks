@@ -18,7 +18,7 @@
 
 - **Vendor 文件计数冻结（205 约束）**：`vendor/solidworks-automation-skill/` 内文件总数必须严格保持与 `NOTICE` 第 15 行声明一致（当前为 `205`），严禁在未同步授权前新增或删除文件；禁止遗留 `__pycache__`、`.pyc` 或 `.dsh-sw-guard.json` 等临时产物。
 - **零本机路径泄露**：严禁在任何代码、文档、测试或配置文件中写入开发机绝对路径，统一使用 `<WORKSPACE>`、`<SW_INSTALL_DIR>` 等占位符；该规则由 `tests/package.test.js` 机械强校验。
-- **默认只读与高危确认**：`cordis.patch.yml` 默认策略模式必须保持 `read-only`；`write` / `high` 风险工具严格受 `lib/policy.js` 的 `RISK_TABLE` 与 `ctx.approval` 单次参数绑定授权控制，禁止任何形式的自我审批或绕过策略网关。
+- **默认只读与高危确认**：`cordis.patch.yml` 默认策略模式必须保持 `read-only`；`write` / `high` 风险工具严格受 `lib/policy.js` 的 `RISK_TABLE` 与 `ctx.approval` 单次参数绑定授权控制，禁止任何形式的自我审批或绕过策略网关。在 `full` 模式下，仅允许通过显式 opt-in 开关 `autoApproveHighInAllowedRoots`（默认 `false`）配合强制非空 `allowedRoots` 启用受控无人值守免批，且永久排除安装与无路径破坏性工具（`AUTO_APPROVE_NEVER_TOOLS`）并写入独立 `policy-auto-approve` 审计事件。
 - **宿主本地自检保活**：严禁擅自修改 `lib/index.js` 中 `solidworks_status` 的纯 JS 本地可用性，确保在 Python 运行时缺失或损坏时仍可返回结构化诊断结果。
 - **纯标准库隔离**：`vendor/solidworks-automation-skill/scripts/sw_guard.py` 必须保持 100% 纯 Python 标准库实现，严禁导入 `pywin32` / `win32com` / `pythoncom`。
 - **路径沙箱 Fail-Closed**：所有文件读写路径必须经 `DSH_ALLOWED_ROOTS` 与物理 `realpath`（含 ancestor walk + Junction 防护）校验。

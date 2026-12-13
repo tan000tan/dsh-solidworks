@@ -1027,6 +1027,8 @@ def evaluate_review_report(report):
             valid = False
         if not valid:
             add_issue("degenerate_envelope", "fail", "零件包络退化或不是有限尺寸。", "确认真实实体存在。", 35)
+    elif summary.get("type") == 1 and envelope is None:
+        add_issue("empty_model_envelope", "fail", "零件缺少有效几何包络（空模型或无实体）。", "确认真实实体已成功生成并重建。", 35)
     interference = report.get("interference")
     if interference:
         if interference.get("status") == "blocked":

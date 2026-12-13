@@ -412,6 +412,36 @@ def _cleanup_residual_features(target_model: Any, feature_names: List[str]) -> i
     return cleaned
 
 
+def _resolve_sw_app(executor: Any) -> Any:
+    """解析 SolidWorks 应用句柄：优先 _sw_app，其次 _last_sw_app，最后尝试附着已运行实例（绝不启动新进程）。"""
+    sw_app = getattr(executor, "_sw_app", None)
+    if sw_app is not None:
+        return sw_app
+    sw_app = getattr(executor, "_last_sw_app", None)
+    if sw_app is not None:
+        return sw_app
+    try:
+        import win32com.client
+        return win32com.client.GetActiveObject("SldWorks.Application")
+    except Exception:
+        return None
+
+
+def _resolve_doc_title_for_close(target_model: Any, created_doc_info: Dict[str, Any]) -> str:
+    """优先读取实时 GetTitle()（严格校验非空 str 防 MagicMock 污染），为空时回退 created_doc_info.title。"""
+    if target_model is not None and callable(getattr(target_model, "GetTitle", None)):
+        try:
+            raw_title = target_model.GetTitle()
+            if isinstance(raw_title, str) and raw_title.strip():
+                return raw_title.strip()
+        except Exception:
+            pass
+    fallback = (created_doc_info or {}).get("title")
+    if isinstance(fallback, str) and fallback.strip():
+        return fallback.strip()
+    return ""
+
+
 def execute_graph_with_self_healing(
     executor: Any,
     graph_dict: Dict[str, Any],
@@ -556,17 +586,13 @@ def execute_graph_with_self_healing(
             is_newly_created = bool(created_doc_info.get("is_newly_created"))
             doc_closed = False
             if model_doc is None and is_newly_created:
-                sw_app = getattr(executor, "_sw_app", None)
-                doc_title = str(created_doc_info.get("title") or "")
-                if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
-                    try:
-                        doc_title = str(target_model.GetTitle() or "")
-                    except Exception:
-                        doc_title = ""
+                sw_app = _resolve_sw_app(executor)
+                doc_title = _resolve_doc_title_for_close(target_model, created_doc_info)
                 if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
                     try:
                         sw_app.CloseDoc(doc_title)
                         doc_closed = True
+                        last_exec_dict["rollback_occurred"] = True
                     except Exception:
                         doc_closed = False
 
@@ -591,7 +617,12 @@ def execute_graph_with_self_healing(
                 from sw_review import run_review
             basename = str(graph_dict.get("target_part_name") or graph_dict.get("graph_id") or "review")
             report, report_path = run_review(target_model, review_output_dir, basename=basename)
-            ok = str((report or {}).get("status", "ok")).lower() not in {"error", "fail", "failed"}
+            evaluation = (report or {}).get("evaluation")
+            if isinstance(evaluation, dict) and "status" in evaluation:
+                rev_status = str(evaluation.get("status") or "fail").lower()
+            else:
+                rev_status = str((report or {}).get("status", "fail")).lower()
+            ok = rev_status not in {"error", "fail", "failed"}
             return {"ok": ok, "report_path": str(report_path), "report": report}
 
         effective_review_fn = _run_sw_review
@@ -625,13 +656,8 @@ def execute_graph_with_self_healing(
             created_doc_info = last_exec_dict.get("created_document") or {}
             if bool(created_doc_info.get("is_newly_created")) and not bool(last_exec_dict.get("rollback_occurred")):
                 target_model = last_active_model if last_active_model is not None else _resolve_active_model()
-                sw_app = getattr(executor, "_sw_app", None)
-                doc_title = str(created_doc_info.get("title") or "")
-                if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
-                    try:
-                        doc_title = str(target_model.GetTitle() or "")
-                    except Exception:
-                        doc_title = ""
+                sw_app = _resolve_sw_app(executor)
+                doc_title = _resolve_doc_title_for_close(target_model, created_doc_info)
                 if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
                     try:
                         sw_app.CloseDoc(doc_title)

@@ -292,6 +292,7 @@ class CADGraphExecutor:
         """
         self._sta_worker = sta_worker
         self._sw_app = sw_app
+        self._last_sw_app: Optional[Any] = None
         self._enable_task_context = enable_task_context
         self._auto_rollback = auto_rollback_on_failure
         self.last_model_doc: Optional[Any] = None
@@ -449,6 +450,7 @@ class CADGraphExecutor:
                     sw, active_doc = connect_solidworks(wait_seconds=15, visible=False)
                     if sw is None:
                         raise RuntimeError("无法连接到本地 SolidWorks COM 实例")
+                    self._last_sw_app = sw
                 model = new_document(sw, "part")
                 if model is None:
                     raise RuntimeError("无法创建 SolidWorks 零件文档")
@@ -466,10 +468,13 @@ class CADGraphExecutor:
                     "is_newly_created": created_doc,
                 }
                 if task_ctx is not None:
+                    register_path = effective_path
+                    if created_doc and doc_path == "" and output_part_path and os.path.exists(output_part_path):
+                        register_path = ""
                     task_ctx.register_document(
                         model=model,
                         title=doc_title,
-                        path=effective_path,
+                        path=register_path,
                         is_newly_created=created_doc,
                     )
                 if apply_equations and ir_graph.equations:
@@ -1578,17 +1583,37 @@ class AssemblyGraphExecutor:
         effective_overwrite = bool(
             ir_asm.overwrite_existing if overwrite_existing is None else overwrite_existing
         )
+        try:
+            from .path_security import require_allowed_path, validate_path_against_allowed_roots
+        except ImportError:
+            from path_security import require_allowed_path, validate_path_against_allowed_roots
+
         if output_assembly_path is not None:
-            try:
-                from .path_security import require_allowed_path, validate_path_against_allowed_roots
-            except ImportError:
-                from path_security import require_allowed_path, validate_path_against_allowed_roots
             out_str = str(output_assembly_path).strip()
             if not out_str or not validate_path_against_allowed_roots(out_str):
                 raise PermissionError(
                     f"Access denied: output_assembly_path '{output_assembly_path}' is outside allowed roots"
                 )
             output_assembly_path = require_allowed_path(out_str, label="output_assembly_path")
+            if os.path.exists(output_assembly_path) and not effective_overwrite:
+                raise FileExistsError(
+                    f"目标装配体文件已存在且 overwrite_existing=False: {output_assembly_path}"
+                )
+
+        # 前置校验所有路径是否为纯 ASCII（SolidWorks COM AddComponent5/4 不支持非 ASCII 路径）
+        paths_to_check: List[str] = []
+        if output_assembly_path:
+            paths_to_check.append(output_assembly_path)
+        for comp in ir_asm.components:
+            if comp.part_path is not None and str(comp.part_path).strip():
+                paths_to_check.append(require_allowed_path(str(comp.part_path), label="part_path"))
+            else:
+                paths_to_check.append(self._resolve_inline_part_path(comp, output_assembly_path))
+        for p in paths_to_check:
+            if not str(p).isascii():
+                raise ValueError(
+                    f"NON_ASCII_PATH_UNSUPPORTED: SolidWorks AddComponent5/4 不支持含非 ASCII（如中文）字符的路径 '{p}'，请改用纯 ASCII 目录（例如 C:\\Temp\\sw_work）。"
+                )
 
         worker = self._get_worker()
         if worker is not None and hasattr(worker, "execute"):
@@ -1731,13 +1756,17 @@ class AssemblyGraphExecutor:
                 comp_map[comp.id] = comp_obj
                 if float(comp.angle_x_deg) != 0.0:
                     sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=False)
-                    sw_assembly.apply_component_transform_x(
+                    ok_xform = sw_assembly.apply_component_transform_x(
                         comp_obj,
                         x_m,
                         y_m,
                         z_m,
                         angle_rad=math.radians(float(comp.angle_x_deg)),
                     )
+                    if not ok_xform:
+                        raise RuntimeError(
+                            f"组件 '{comp.id}' 位姿变换 apply_component_transform_x 返回 False"
+                        )
                     if bool(comp.fixed):
                         sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=True)
                 else:

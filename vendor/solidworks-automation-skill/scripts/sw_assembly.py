@@ -200,6 +200,8 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
         print(f"已添加组件: {component_path}")
     else:
         detail = "；".join(errors) if errors else "AddComponent5/AddComponent4 均返回 None"
+        if not str(component_path).isascii():
+            detail = f"{detail}；NON_ASCII_PATH_UNSUPPORTED: SolidWorks COM AddComponent5/4 不支持非 ASCII 路径，请改用纯 ASCII 目录"
         print(f"添加组件失败: {component_path} ({detail})")
     return component
 

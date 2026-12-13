@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `main`（`feat/v0.8.0` 已合并，v0.8.0 封版） |
-| 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) -> `f33299b` (`v0.8.0` 合并提交) |
-| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.8.0` |
+| 当前施工分支 | `feat/v0.8.1`（从 `main` @ `41055a5` 切出，隔离施工窗口） |
+| 基线分支 / Commit | `main` @ `41055a5` (`v0.8.0` 实机终审收口) |
+| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.8.0`（发布冻结，待步骤 5 复盘） |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） |
-| 当前微循环 | **v0.8.0 实机终审收口（DSH 0.3.0-rc.1 覆盖升级验收 5/5 通过）** |
-| 门禁状态 | `[v0.8.0-MC3 4 道离线门禁全绿（20/20 JS 214 断言 + 57/57 Python 433 用例 + doc-check PASS + fault-injection 25/25 PASS）+ v0.8.0 覆盖升级实机验收 [实测通过] 5/5]` |
+| 当前微循环 | **v0.8.1 无人值守适配与高危热修（M1~M4 隔离施工窗口）** |
+| 门禁状态 | `[v0.8.1 4 道离线门禁全绿（20/20 JS 215 断言 + 58/58 Python 445 用例 + doc-check PASS + fault-injection 25/25 PASS）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -110,3 +110,15 @@
 5. **MC-2 Diff 复盘 P0 定点修复（2/2 清零）**：
    - `P0-1`：`sw_backend.py:_wait_overlapped` 在 `WAIT_TIMEOUT` 及非 `WAIT_OBJECT_0` 分支调用 `CancelIoEx` 后，无论其返回 `True`/`False` 均同步阻塞调用 `GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True)` 等待内核归还 IRP，根除释放 `ov`/缓冲区/`h_ev` 触发的 Use-After-Free（UAF）。
    - `P0-2`：`sw_backend.py` 新增 `_is_invalid_handle(handle, invalid_handle_val)` 统一拦截 `None`/`0`/`-1`/`ctypes.c_void_p(-1).value`/`0xFFFFFFFFFFFFFFFF`，替换 `CreateFileW` 与 `CreateEventW` 句柄校验；并在 `tests/v08_mc2_test.py` 补齐 `sizeof(_OVERLAPPED) == 32`、IRP 同步回收顺序断言、`-1` 句柄拦截断言与真实 Win32 `CreateNamedPipeW` 超时集成单测。
+
+## 6. v0.8.1 无人值守适配与高危热修关键改动指针（`feat/v0.8.1`）
+
+1. **M1（受控沙箱免批模式 `autoApproveHighInAllowedRoots`）**：
+   - `lib/policy.js` & `lib/index.js` & `AGENTS.md`：新增默认 `false` 的 `autoApproveHighInAllowedRoots` 布尔配置、冻结集合 `AUTO_APPROVE_NEVER_TOOLS` / `AUTO_APPROVE_PATHLESS_ALLOWED_TOOLS`、6 项硬约束免批判定，并在 `makeExecutor()` 中写入独立 `event: 'auto_approved_in_allowed_roots'` / `channel: 'policy-auto-approve'` 审计事件，不改动 `approvalMode = 'balanced'`。
+2. **M2（关窗 `sw_app` 兜底、防二次 `CloseDoc` 与 `SaveAs3` 改名后实时标题）**：
+   - `cad_graph_executor.py` 连接成功后记录 `self._last_sw_app = sw`；`sw_self_heal.py` 新增 `_resolve_sw_app` / `_resolve_doc_title_for_close`，回滚关窗后标记 `rollback_occurred=True` 防二次关窗，并在 `finally` 优先读取实时 `GetTitle()`（严格校验非空 `str`）；`server.py` 同步补齐 `_rollback_failed_round` 标记与 `finally` 实时标题逻辑。
+3. **M3（非 ASCII 路径 Fail-Fast、`overwrite_existing` 契约修复与防回滚误删已有文件）**：
+   - `AssemblyGraphExecutor.execute` 在建模前完成 `output_assembly_path` 覆写拦截与全路径纯 ASCII 预检（`NON_ASCII_PATH_UNSUPPORTED`），`sw_assembly.add_component` 失败诊断同步附加非 ASCII 提示；`server.py:AssemblyGraphExecuteInput.overwrite_existing` 改为 `Optional[bool] = None` 以尊重 IR 声明；`CADGraphExecutor` 在 `created_doc=True` 且 `output_part_path` 已存在时向 `task_ctx.register_document` 传入 `path=""` 彻底防止失败回滚误删磁盘原文件；`apply_component_transform_x` 返回 `False` 时显式抛 `RuntimeError`。
+4. **M4（`sw_review.py` 三重假绿修复与 `case1_bracket_flat.dxf` 二进制等长脱敏）**：
+   - `sw_review.py` 补齐零件 `envelope is None` 触发 `empty_model_envelope` 失败；`sw_self_heal.py` 与 `server.py` 改为读取 `report["evaluation"]["status"]` 不再假绿；`docs/live-proof/case1_bracket_flat.dxf` 完成 6 字节纯 ASCII 等长脱敏（保持 `20827` 字节），同步更新 `manifest.json` SHA-256 并在 `run_live_proof.py` 新增 `_sanitize_dxf_file`。
+5. **回归测试**：`tests/policy.test.js` 新增 M1 六项约束矩阵，新增 `tests/v081_hotfix_test.py`（12 项用例）覆盖 M2/M3/M4。

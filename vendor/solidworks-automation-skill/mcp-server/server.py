@@ -1797,7 +1797,7 @@ class AssemblyGraphExecuteInput(BaseInput):
     output_assembly_path: Optional[str] = Field(default=None, description="Optional target file path to save the assembly (.SLDASM).")
     collect_metrics: bool = Field(default=True, description="Whether to collect assembly mass properties and bounding box.")
     close_on_finish: bool = Field(default=False, description="Whether to close the generated assembly document upon completion.")
-    overwrite_existing: bool = Field(default=False, description="Allow overwriting existing files at explicit component save_path.")
+    overwrite_existing: Optional[bool] = Field(default=None, description="Allow overwriting existing files at explicit component save_path or output_assembly_path (None defers to IR assembly.overwrite_existing).")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -4803,6 +4803,8 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                             doc_title = str(active_doc.GetTitle() or "")
                         if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
                             sw_app.CloseDoc(doc_title)
+                            if isinstance(exec_dict, dict):
+                                exec_dict["rollback_occurred"] = True
                             return
                     except Exception:
                         pass
@@ -4881,7 +4883,18 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                             _sw, target_model = _active_model_required()
                         basename = str(out.get("target_part_name") or out.get("graph_id") or "review")
                         report, report_path = run_review(target_model, review_dir, basename=basename)
-                        out["visual_review"] = {"status": "ok", "report_path": str(report_path), "report": report}
+                        evaluation = (report or {}).get("evaluation")
+                        if isinstance(evaluation, dict) and "status" in evaluation:
+                            eval_status = str(evaluation.get("status") or "").lower()
+                            if eval_status in {"fail", "failed", "error"}:
+                                visual_status = "failed"
+                            elif evaluation.get("manual_review_required"):
+                                visual_status = "review_required"
+                            else:
+                                visual_status = "ok"
+                        else:
+                            visual_status = str((report or {}).get("status", "ok"))
+                        out["visual_review"] = {"status": visual_status, "report_path": str(report_path), "report": report}
                     except Exception as rev_err:
                         out["visual_review"] = {"status": "error", "error": str(rev_err)}
             return out
@@ -4889,12 +4902,18 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
             if params.close_on_finish and keep_open_for_post and isinstance(out, dict):
                 created_doc_info = out.get("created_document") or {}
                 if bool(created_doc_info.get("is_newly_created")) and not bool(out.get("rollback_occurred")):
-                    doc_title = str(created_doc_info.get("title") or "")
                     target_model = getattr(executor, "last_model_doc", None)
-                    sw_app = getattr(executor, "_sw_app", None)
+                    sw_app = getattr(executor, "_sw_app", None) or getattr(executor, "_last_sw_app", None)
+                    doc_title = ""
                     try:
-                        if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
-                            doc_title = str(target_model.GetTitle() or "")
+                        if target_model is not None and callable(getattr(target_model, "GetTitle", None)):
+                            raw_title = target_model.GetTitle()
+                            if isinstance(raw_title, str) and raw_title.strip():
+                                doc_title = raw_title.strip()
+                        if not doc_title:
+                            fallback_title = created_doc_info.get("title")
+                            if isinstance(fallback_title, str) and fallback_title.strip():
+                                doc_title = fallback_title.strip()
                         if sw_app is None:
                             try:
                                 sw_app, _ = _active_model_required()
