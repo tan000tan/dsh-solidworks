@@ -9,9 +9,10 @@
    - `git branch --show-current`
    - `git status --short`
    - `git log -n 5 --oneline`
-2. 确认当前分支、基线版本与未提交改动边界；禁止在 `main` 上直接施工，所有开发均在受控特性分支（如 `feat/v0.7.0`）进行。
+2. 确认当前分支、基线版本与未提交改动边界；禁止在 `main` 上直接施工，所有开发均在受控特性分支（如 `feat/v0.8.0`）进行。
 3. 运行起手基线测试 `npm.cmd test`，确认初始环境健康。
 4. 通读目标模块源码及对应单元测试后，遵循**先写/补测试，再写实现**的顺序推进。
+5. 实机验证必须使用临时隔离目录（`tempfile.TemporaryDirectory`）与隔离账本（`DSH_OWNED_LEDGER_PATH` / `DSH_SW_GUARD_PATH`），并全部脱敏后方可写入 `docs/live-proof/`，收尾必须保证 `SLDWORKS_PROCS=0`。
 
 ## 2. 技术与安全红线
 

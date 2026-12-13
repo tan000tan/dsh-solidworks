@@ -17,10 +17,14 @@ vendor/solidworks-automation-skill/scripts/cad_graph_executor.py
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 # 引入本skill内模块，支持独立运行与包内导入
@@ -33,6 +37,8 @@ try:
         CyclicDependencyError,
         UndefinedDependencyError,
         compile_feature_graph_from_dict,
+        AssemblyGraphIR,
+        compile_assembly_graph_from_dict,
     )
     from .sw_connect import (
         connect_solidworks,
@@ -52,6 +58,7 @@ try:
         RollbackResult,
     )
     from .sw_part import (
+        _callout_variant,
         start_sketch,
         end_sketch,
         sketch_line,
@@ -66,8 +73,13 @@ try:
         extrude_cut,
         extrude_midplane,
         revolve_boss,
+        revolve_cut,
         fillet,
         chamfer,
+        shell,
+        mirror_feature,
+        draft,
+        combine,
         linear_pattern,
         circular_pattern,
         hole_wizard,
@@ -86,6 +98,8 @@ except ImportError:
         CyclicDependencyError,
         UndefinedDependencyError,
         compile_feature_graph_from_dict,
+        AssemblyGraphIR,
+        compile_assembly_graph_from_dict,
     )
     from sw_connect import (
         connect_solidworks,
@@ -105,6 +119,7 @@ except ImportError:
         RollbackResult,
     )
     from sw_part import (
+        _callout_variant,
         start_sketch,
         end_sketch,
         sketch_line,
@@ -119,8 +134,13 @@ except ImportError:
         extrude_cut,
         extrude_midplane,
         revolve_boss,
+        revolve_cut,
         fillet,
         chamfer,
+        shell,
+        mirror_feature,
+        draft,
+        combine,
         linear_pattern,
         circular_pattern,
         hole_wizard,
@@ -274,6 +294,7 @@ class CADGraphExecutor:
         self._sw_app = sw_app
         self._enable_task_context = enable_task_context
         self._auto_rollback = auto_rollback_on_failure
+        self.last_model_doc: Optional[Any] = None
 
     def _get_worker(self):
         if self._sta_worker is not None:
@@ -432,6 +453,8 @@ class CADGraphExecutor:
                 if model is None:
                     raise RuntimeError("无法创建 SolidWorks 零件文档")
                 created_doc = True
+
+            self.last_model_doc = model
 
             if model is not None:
                 doc_title = str(get_com_member(model, "GetTitle") or "Part1")
@@ -627,6 +650,12 @@ class CADGraphExecutor:
                         result.bounding_box = collect_bounding_box(model)
                     except Exception as b_err:
                         logger.debug(f"提取包围盒异常: {b_err}")
+                    try:
+                        raw_bodies = get_com_member(model, "GetBodies2", 0, True, default=None)
+                        if isinstance(raw_bodies, (list, tuple)):
+                            result.diagnostics["solid_body_count"] = len(raw_bodies)
+                    except Exception as body_err:
+                        logger.debug(f"提取实体数量异常: {body_err}")
 
             return result
 
@@ -647,6 +676,7 @@ class CADGraphExecutor:
                         doc_title = get_com_member(model, "GetTitle")
                         if doc_title:
                             get_com_member(sw, "CloseDoc", doc_title)
+                    self.last_model_doc = None
                 except Exception as close_err:
                     # 清理异常只记录诊断，绝不覆盖建模原始错误
                     result.diagnostics["close_doc_error"] = str(close_err)
@@ -736,66 +766,163 @@ class CADGraphExecutor:
                     float(cl.get("y2_m", 0.0)),
                     0.0,
                 )
+
+            def _mark_construction(seg_or_list: Any) -> None:
+                if seg_or_list is None:
+                    return
+                segs = seg_or_list if isinstance(seg_or_list, (list, tuple)) else [seg_or_list]
+                for seg in segs:
+                    if seg is not None:
+                        try:
+                            seg.ConstructionGeometry = True
+                        except Exception:
+                            pass
+
+            def _draw_entity(etype: str, eargs: Dict[str, Any]) -> Any:
+                nonlocal rect_lines, circle_obj
+                if etype == "rectangle":
+                    w = float(eargs["width_m"])
+                    h = float(eargs["height_m"])
+                    cx_v = float(eargs.get("cx_m", 0.0))
+                    cy_v = float(eargs.get("cy_m", 0.0))
+                    return sketch_rectangle(model, cx_v, cy_v, w, h)
+                elif etype == "corner_rectangle":
+                    x1_v = float(eargs["x1_m"])
+                    y1_v = float(eargs["y1_m"])
+                    x2_v = float(eargs["x2_m"])
+                    y2_v = float(eargs["y2_m"])
+                    res = sketch_corner_rectangle(model, x1_v, y1_v, x2_v, y2_v)
+                    rect_lines = res
+                    return res
+                elif etype == "circle":
+                    r_v = float(eargs["radius_m"])
+                    cx_v = float(eargs.get("cx_m", 0.0))
+                    cy_v = float(eargs.get("cy_m", 0.0))
+                    res = sketch_circle(model, cx_v, cy_v, r_v)
+                    circle_obj = res
+                    return res
+                elif etype == "line":
+                    return sketch_line(
+                        model,
+                        float(eargs["x1_m"]),
+                        float(eargs["y1_m"]),
+                        float(eargs["x2_m"]),
+                        float(eargs["y2_m"]),
+                    )
+                elif etype == "centerline":
+                    return model.SketchManager.CreateCenterLine(
+                        float(eargs.get("x1_m", 0.0)),
+                        float(eargs.get("y1_m", 0.0)),
+                        0.0,
+                        float(eargs.get("x2_m", 0.0)),
+                        float(eargs.get("y2_m", 0.0)),
+                        0.0,
+                    )
+                elif etype == "arc":
+                    return sketch_arc(
+                        model,
+                        float(eargs["cx_m"]),
+                        float(eargs["cy_m"]),
+                        float(eargs["x1_m"]),
+                        float(eargs["y1_m"]),
+                        float(eargs["x2_m"]),
+                        float(eargs["y2_m"]),
+                        int(eargs.get("direction", 1)),
+                    )
+                elif etype == "polygon":
+                    return sketch_polygon(
+                        model,
+                        float(eargs.get("cx_m", 0.0)),
+                        float(eargs.get("cy_m", 0.0)),
+                        float(eargs["radius_m"]),
+                        int(eargs.get("sides", 6)),
+                    )
+                elif etype == "slot":
+                    return sketch_slot(
+                        model,
+                        float(eargs["x1_m"]),
+                        float(eargs["y1_m"]),
+                        float(eargs["x2_m"]),
+                        float(eargs["y2_m"]),
+                        float(eargs["radius_m"]),
+                    )
+                elif etype == "spline":
+                    return sketch_spline(model, eargs.get("points", []))
+                else:
+                    raise ValueError(f"未知的草图几何图元类型: {etype}")
+
+            has_entities = isinstance(args.get("entities"), list) and len(args["entities"]) > 0
+            has_profile_points = isinstance(args.get("profile_points"), list) and len(args["profile_points"]) > 0
             shape = args.get("shape", "rectangle")
-            if shape == "rectangle":
-                w = float(args["width_m"])
-                h = float(args["height_m"])
-                cx = float(args.get("cx_m", 0.0))
-                cy = float(args.get("cy_m", 0.0))
-                sketch_rectangle(model, cx, cy, w, h)
-            elif shape == "corner_rectangle":
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                rect_lines = sketch_corner_rectangle(model, x1, y1, x2, y2)
-            elif shape == "circle":
-                r = float(args["radius_m"])
-                cx = float(args.get("cx_m", 0.0))
-                cy = float(args.get("cy_m", 0.0))
-                circle_obj = sketch_circle(model, cx, cy, r)
-            elif shape == "line":
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                sketch_line(model, x1, y1, x2, y2)
-            elif shape == "arc":
-                cx = float(args["cx_m"])
-                cy = float(args["cy_m"])
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                direction = int(args.get("direction", 1))
-                sketch_arc(model, cx, cy, x1, y1, x2, y2, direction)
-            elif shape == "polygon":
-                cx = float(args.get("cx_m", 0.0))
-                cy = float(args.get("cy_m", 0.0))
-                r = float(args["radius_m"])
-                sides = int(args.get("sides", 6))
-                sketch_polygon(model, cx, cy, r, sides)
-            elif shape == "slot":
-                x1 = float(args["x1_m"])
-                y1 = float(args["y1_m"])
-                x2 = float(args["x2_m"])
-                y2 = float(args["y2_m"])
-                r = float(args["radius_m"])
-                sketch_slot(model, x1, y1, x2, y2, r)
-            elif shape == "spline":
-                points = args.get("points", [])
-                sketch_spline(model, points)
+
+            if has_entities or has_profile_points:
+                if has_entities:
+                    for ent in args["entities"]:
+                        if not isinstance(ent, dict):
+                            raise ValueError(f"SKETCH_2D entities 项必须为 dict，当前: {ent!r}")
+                        etype = str(ent.get("type") or ent.get("shape") or "").strip().lower()
+                        if not etype:
+                            raise ValueError(f"SKETCH_2D entities 项缺少 type/shape 字段: {ent!r}")
+                        created = _draw_entity(etype, ent)
+                        if bool(ent.get("construction", False)):
+                            _mark_construction(created)
+
+                if has_profile_points:
+                    pts = args["profile_points"]
+                    if len(pts) < 2:
+                        raise ValueError("SKETCH_2D profile_points 至少需要 2 个点")
+                    norm_pts = [(float(pt[0]), float(pt[1])) for pt in pts]
+                    for idx in range(len(norm_pts) - 1):
+                        p1, p2 = norm_pts[idx], norm_pts[idx + 1]
+                        sketch_line(model, p1[0], p1[1], p2[0], p2[1])
+                    closed = bool(args.get("closed", True))
+                    if closed and len(norm_pts) >= 3:
+                        p_last, p_first = norm_pts[-1], norm_pts[0]
+                        if math.hypot(p_last[0] - p_first[0], p_last[1] - p_first[1]) > 1e-12:
+                            sketch_line(model, p_last[0], p_last[1], p_first[0], p_first[1])
             else:
-                raise ValueError(f"未知的草图几何图元类型: {shape}")
+                _draw_entity(shape, args)
+
+            # 可选草图圆角（在草图退出前施加）
+            sketch_fillets = args.get("sketch_fillets")
+            if isinstance(sketch_fillets, list) and sketch_fillets:
+                for sf in sketch_fillets:
+                    if not isinstance(sf, dict):
+                        continue
+                    r_val = sf.get("radius_m")
+                    if r_val is None and sf.get("radius_mm") is not None:
+                        r_val = float(sf["radius_mm"]) / 1000.0
+                    if r_val is None:
+                        raise ValueError(f"sketch_fillets 项缺少 radius_m/radius_mm: {sf!r}")
+                    r_m = float(r_val)
+                    if r_m <= 0.0:
+                        raise ValueError(f"sketch_fillets 半径必须大于 0: {r_m}")
+                    if "x_m" in sf and "y_m" in sf:
+                        try:
+                            model.ClearSelection2(True)
+                            sel_ok = bool(
+                                model.Extension.SelectByID2(
+                                    "", "SKETCHPOINT", float(sf["x_m"]), float(sf["y_m"]), 0.0, False, 0, _callout_variant(), 0
+                                )
+                            )
+                            if not sel_ok:
+                                logger.warning(f"sketch_fillets 选点未命中草图点: ({sf['x_m']}, {sf['y_m']})")
+                        except Exception as sel_err:
+                            logger.warning(f"sketch_fillets 选点异常: {sel_err}")
+                    model.SketchManager.CreateFillet(r_m, 1)
 
             # 若请求自动标注尺寸，在草图退出前施加真实 DisplayDimension
-            if bool(args.get("add_dimensions", False)):
+            if bool(args.get("add_dimensions", False)) and not (has_entities or has_profile_points):
                 try:
                     try:
                         from .sw_part import _empty_callout
                     except Exception:
                         from sw_part import _empty_callout
                     if shape == "corner_rectangle" and rect_lines:
+                        x1 = float(args["x1_m"])
+                        y1 = float(args["y1_m"])
+                        x2 = float(args["x2_m"])
+                        y2 = float(args["y2_m"])
                         model.ClearSelection2(True)
                         rect_lines[0].Select4(False, _empty_callout())
                         model.AddDimension2((x1 + x2) / 2.0, y1 - 0.015, 0)
@@ -803,6 +930,9 @@ class CADGraphExecutor:
                         rect_lines[1].Select4(False, _empty_callout())
                         model.AddDimension2(x2 + 0.015, (y1 + y2) / 2.0, 0)
                     elif shape == "circle" and circle_obj:
+                        r = float(args["radius_m"])
+                        cx = float(args.get("cx_m", 0.0))
+                        cy = float(args.get("cy_m", 0.0))
                         model.ClearSelection2(True)
                         circle_obj.Select4(False, _empty_callout())
                         model.AddDimension2(cx + r * 1.5, cy + r * 1.5, 0)
@@ -875,6 +1005,24 @@ class CADGraphExecutor:
             return feat_name or node.name or "Revolve1"
 
         # -------------------------------------------------------------
+        # 4b. 旋转切除 (REVOLVE_CUT)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.REVOLVE_CUT:
+            sk_name = resolve_parent_sketch()
+            angle_rad = float(args.get("angle_rad", 6.283185307179586))
+            axis_name = args.get("axis_sketch_name") or args.get("axis_name")
+            feat = revolve_cut(model, sk_name, angle_rad, axis_sketch_name=axis_name)
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 旋转切除求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            feat_name = getattr(feat, "Name", None) if hasattr(feat, "Name") else None
+            return feat_name or node.name or "Cut-Revolve1"
+
+        # -------------------------------------------------------------
         # 5. 圆角 (FILLET)
         # -------------------------------------------------------------
         elif ftype == FeatureType.FILLET:
@@ -898,39 +1046,28 @@ class CADGraphExecutor:
             distance_m = float(args["distance_m"])
             angle_deg = float(args.get("angle_deg", 45.0))
             edge_sem = args.get("edge_semantics")
-            try:
-                sm = getattr(model, "SelectionManager", None)
-                sel_cnt = int(sm.GetSelectedObjectCount2(-1)) if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)) else 0
-            except Exception:
-                sel_cnt = 0
-            if edge_sem or sel_cnt <= 0:
+            if isinstance(edge_sem, dict) and edge_sem:
                 try:
-                    try:
-                        from .sw_brep import select_edge_by_semantics
-                    except ImportError:
-                        from sw_brep import select_edge_by_semantics
-                    if isinstance(edge_sem, dict) and edge_sem:
-                        select_edge_by_semantics(model, **edge_sem)
-                    else:
-                        # 优先选圆边（如阶梯轴端面圆边），无圆边则退回选任意一条边
-                        res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
-                        if int(res_sel.get("selected_count", 0)) < 1:
-                            select_edge_by_semantics(model, max_edges=1, clear_first=True)
+                    from .sw_brep import select_edge_by_semantics
+                except ImportError:
+                    from sw_brep import select_edge_by_semantics
+                sel_kwargs = dict(edge_sem)
+                sel_kwargs.setdefault("clear_first", True)
+                res_sel = select_edge_by_semantics(model, **sel_kwargs)
+                if int(res_sel.get("selected_count", 0)) < 1:
+                    raise RuntimeError(
+                        f"CHAMFER 节点 [{node.id}:{node.name}] 未找到匹配 edge_semantics={edge_sem!r} 的边"
+                    )
+            else:
+                try:
+                    sm = getattr(model, "SelectionManager", None)
+                    sel_cnt = int(sm.GetSelectedObjectCount2(-1)) if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)) else 0
                 except Exception:
-                    pass
+                    sel_cnt = 0
+                if sel_cnt <= 0:
+                    raise ValueError(f"CHAMFER 节点缺少 edge_semantics 且当前无已选边: [{node.id}:{node.name}]")
+
             feat = chamfer(model, distance_m, angle_deg=angle_deg)
-            if (feat is False or feat is None) and not edge_sem:
-                try:
-                    try:
-                        from .sw_brep import select_edge_by_semantics
-                    except ImportError:
-                        from sw_brep import select_edge_by_semantics
-                    res_sel = select_edge_by_semantics(model, circular=True, max_edges=1, clear_first=True)
-                    if int(res_sel.get("selected_count", 0)) < 1:
-                        select_edge_by_semantics(model, max_edges=1, clear_first=True)
-                    feat = chamfer(model, distance_m, angle_deg=angle_deg)
-                except Exception:
-                    pass
             if feat is False or feat is None:
                 raise RuntimeError(f"SolidWorks 倒角特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
             if feat and node.name:
@@ -1045,9 +1182,9 @@ class CADGraphExecutor:
             base_plane = str(args.get("base_plane") or args.get("plane") or "Front Plane")
             offset_m = _dim_m(args, "offset_m", "offset_mm", default=0.0) or 0.0
             try:
-                from .sw_part import _get_plane_name_candidates, _callout_variant
+                from .sw_part import _get_plane_name_candidates
             except ImportError:
-                from sw_part import _get_plane_name_candidates, _callout_variant
+                from sw_part import _get_plane_name_candidates
 
             selected = False
             model.ClearSelection2(True)
@@ -1211,7 +1348,551 @@ class CADGraphExecutor:
             return getattr(feat, "Name", None) or node.name or "EdgeFlange1"
 
         # -------------------------------------------------------------
+        # 16. 抽壳 (SHELL)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.SHELL:
+            thickness_m = _dim_m(args, "thickness_m", "thickness_mm", default=0.002)
+            outward = bool(args.get("outward", False))
+            face_sem = args.get("face_semantics")
+            if face_sem:
+                try:
+                    from .sw_brep import select_face_by_semantics
+                except ImportError:
+                    from sw_brep import select_face_by_semantics
+                sem_list = [face_sem] if isinstance(face_sem, dict) else list(face_sem)
+                for idx, sem in enumerate(sem_list):
+                    if not isinstance(sem, dict):
+                        raise ValueError(f"SHELL face_semantics 项必须为 dict: {sem!r}")
+                    sel_kwargs = dict(sem)
+                    sel_kwargs["clear_first"] = idx == 0
+                    sel_kwargs.setdefault("mark", 1)
+                    meta = select_face_by_semantics(model, **sel_kwargs)
+                    if meta is None:
+                        raise RuntimeError(f"SHELL 节点 [{node.id}:{node.name}] 未找到匹配 face_semantics={sem!r} 的面")
+                feat = shell(model, float(thickness_m), faces_to_remove=None, outward=outward)
+            else:
+                faces_to_remove = args.get("faces_to_remove")
+                feat = shell(model, float(thickness_m), faces_to_remove=faces_to_remove, outward=outward)
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 抽壳特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name and not isinstance(feat, dict):
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            if isinstance(feat, dict):
+                return str(feat.get("Name") or node.name or "Shell1")
+            return getattr(feat, "Name", None) or node.name or "Shell1"
+
+        # -------------------------------------------------------------
+        # 17. 镜像特征 (MIRROR)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.MIRROR:
+            feature_name = args.get("feature_name")
+            if not feature_name:
+                for dep_id in reversed(node.depends_on):
+                    if dep_id in node_entity_map:
+                        feature_name = node_entity_map[dep_id]
+                        break
+            if not feature_name:
+                raise ValueError(f"MIRROR 节点 [{node.id}] 缺少 feature_name 母特征引用")
+            mirror_plane_name = args.get("mirror_plane_name") or args.get("mirror_plane")
+            if not mirror_plane_name:
+                raise ValueError(f"MIRROR 节点 [{node.id}] 缺少 mirror_plane_name 镜像基准面")
+            feat = mirror_feature(model, str(feature_name), str(mirror_plane_name))
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 镜像特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Mirror1"
+
+        # -------------------------------------------------------------
+        # 18. 拔模特征 (DRAFT)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.DRAFT:
+            if "angle_rad" in args and args["angle_rad"] is not None:
+                angle_rad = float(args["angle_rad"])
+            elif "angle_deg" in args and args["angle_deg"] is not None:
+                angle_rad = math.radians(float(args["angle_deg"]))
+            else:
+                raise ValueError(f"DRAFT 节点 [{node.id}] 缺少 angle_rad 或 angle_deg 参数")
+            flip_dir = bool(args.get("flip_dir", False))
+            edge_draft = bool(args.get("edge_draft", False))
+            prop_type = int(args.get("prop_type", 0))
+            is_step_draft = bool(args.get("is_step_draft", False))
+            is_body_draft = bool(args.get("is_body_draft", False))
+            if "draft_type" in args and args["draft_type"] is not None and "edge_draft" not in args:
+                edge_draft = int(args["draft_type"]) != 0
+            if "step_draft_type" in args and args["step_draft_type"] is not None and "is_step_draft" not in args:
+                is_step_draft = int(args["step_draft_type"]) != 0
+
+            neutral_sem = args.get("neutral_face_semantics")
+            draft_sem = args.get("draft_face_semantics")
+            if neutral_sem or draft_sem:
+                try:
+                    from .sw_brep import select_face_by_semantics
+                except ImportError:
+                    from sw_brep import select_face_by_semantics
+                selected_any = False
+                if neutral_sem:
+                    sel_kwargs = dict(neutral_sem)
+                    sel_kwargs["clear_first"] = True
+                    sel_kwargs["mark"] = 1
+                    meta = select_face_by_semantics(model, **sel_kwargs)
+                    if meta is None:
+                        raise RuntimeError(f"DRAFT 节点 [{node.id}:{node.name}] 未找到匹配 neutral_face_semantics 的中性面")
+                    selected_any = True
+                if draft_sem:
+                    d_list = [draft_sem] if isinstance(draft_sem, dict) else list(draft_sem)
+                    for idx, sem in enumerate(d_list):
+                        sel_kwargs = dict(sem)
+                        sel_kwargs["clear_first"] = (not selected_any) and (idx == 0)
+                        sel_kwargs["mark"] = 2
+                        meta = select_face_by_semantics(model, **sel_kwargs)
+                        if meta is None:
+                            raise RuntimeError(f"DRAFT 节点 [{node.id}:{node.name}] 未找到匹配 draft_face_semantics={sem!r} 的拔模面")
+                        selected_any = True
+
+            feat = draft(
+                model,
+                angle_rad,
+                flip_dir=flip_dir,
+                edge_draft=edge_draft,
+                prop_type=prop_type,
+                is_step_draft=is_step_draft,
+                is_body_draft=is_body_draft,
+            )
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 拔模特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Draft1"
+
+        # -------------------------------------------------------------
+        # 19. 实体组合 (COMBINE)
+        # -------------------------------------------------------------
+        elif ftype == FeatureType.COMBINE:
+            body_names = args.get("body_names")
+            operation = str(args.get("operation", "add"))
+            feat = combine(model, body_names=body_names, operation=operation)
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 实体组合特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            if feat and node.name:
+                try:
+                    feat.Name = node.name
+                except Exception:
+                    pass
+            return getattr(feat, "Name", None) or node.name or "Combine1"
+
+        # -------------------------------------------------------------
         # 其他或扩展特征类型
         # -------------------------------------------------------------
         else:
             raise NotImplementedError(f"FeatureGraph 尚未支持该特征类型分发: {ftype}")
+
+
+class _AssemblyVerificationError(RuntimeError):
+    """装配体几何验收或干涉检查未通过时触发严格回滚的内部异常。"""
+
+    def __init__(self, message: str, spec_verification: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.spec_verification = spec_verification
+
+
+class AssemblyGraphExecutor:
+    """
+    装配体级 IR 执行引擎：
+    - 受控内联子零件落盘（DSH_ALLOWED_ROOTS / DSH_DEFAULT_CWD / 同级 _asm_parts/）与文档预算控制（close_on_finish=True）；
+    - 新建装配体 -> add_component（None 立即抛错）-> comp_map[comp.id] 精确映射 -> set_component_fixed -> 可选位姿变换；
+    - add_mate_by_component_entities 实体映射配合 -> inspect_interference -> 可选 verify_cad_spec -> 通过后再保存；
+    - 严格故障回滚顺序：① 关闭装配体文档 -> ② 关闭未关闭的内联子零件文档 -> ③ 仅删除 inline_created_files（绝不删外部既有 part_path）。
+    """
+
+    def __init__(self, sw_app: Optional[Any] = None, sta_worker: Optional[Any] = None) -> None:
+        self._sw_app = sw_app
+        self._sta_worker = sta_worker
+
+    def _get_worker(self):
+        if self._sta_worker is not None:
+            return self._sta_worker
+        try:
+            return get_sta_worker()
+        except Exception as exc:
+            logger.warning(f"无法获取 STA Worker: {exc}")
+            return None
+
+    @staticmethod
+    def _resolve_inline_part_path(
+        comp: Any,
+        output_assembly_path: Optional[str],
+    ) -> str:
+        try:
+            from .path_security import require_allowed_path, validate_path_against_allowed_roots
+        except ImportError:
+            from path_security import require_allowed_path, validate_path_against_allowed_roots
+
+        if getattr(comp, "save_path", None):
+            candidate = str(comp.save_path).strip()
+        elif output_assembly_path:
+            out_p = Path(str(output_assembly_path))
+            candidate = str(out_p.parent / "_asm_parts" / f"{comp.id}.SLDPRT")
+        else:
+            base_root = os.environ.get("DSH_DEFAULT_CWD", "").strip()
+            if not base_root:
+                raw_roots = os.environ.get("DSH_ALLOWED_ROOTS", "").strip()
+                if raw_roots:
+                    try:
+                        parsed = json.loads(raw_roots)
+                        if isinstance(parsed, list) and parsed and isinstance(parsed[0], str):
+                            base_root = parsed[0].strip()
+                    except Exception:
+                        base_root = raw_roots.split(os.pathsep)[0].strip()
+            if not base_root:
+                raise PermissionError(
+                    f"Access denied: inline component '{comp.id}' requires save_path, output_assembly_path, "
+                    "DSH_DEFAULT_CWD, or DSH_ALLOWED_ROOTS (refusing %TEMP%/repo/vendor)."
+                )
+            candidate = str(Path(base_root) / "_asm_parts" / f"{comp.id}.SLDPRT")
+
+        if not validate_path_against_allowed_roots(candidate):
+            raise PermissionError(
+                f"Access denied: inline component path '{candidate}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
+            )
+        return require_allowed_path(candidate, label="save_path")
+
+    def execute(
+        self,
+        assembly_input: Any,
+        output_assembly_path: Optional[str] = None,
+        collect_metrics: bool = True,
+        close_on_finish: bool = False,
+        overwrite_existing: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        ir_asm = compile_assembly_graph_from_dict(assembly_input)
+        effective_overwrite = bool(
+            ir_asm.overwrite_existing if overwrite_existing is None else overwrite_existing
+        )
+        if output_assembly_path is not None:
+            try:
+                from .path_security import require_allowed_path, validate_path_against_allowed_roots
+            except ImportError:
+                from path_security import require_allowed_path, validate_path_against_allowed_roots
+            out_str = str(output_assembly_path).strip()
+            if not out_str or not validate_path_against_allowed_roots(out_str):
+                raise PermissionError(
+                    f"Access denied: output_assembly_path '{output_assembly_path}' is outside allowed roots"
+                )
+            output_assembly_path = require_allowed_path(out_str, label="output_assembly_path")
+
+        worker = self._get_worker()
+        if worker is not None and hasattr(worker, "execute"):
+            return worker.execute(
+                lambda: self._execute_internal(
+                    ir_asm=ir_asm,
+                    output_assembly_path=output_assembly_path,
+                    collect_metrics=collect_metrics,
+                    close_on_finish=close_on_finish,
+                    overwrite_existing=effective_overwrite,
+                )
+            )
+        return self._execute_internal(
+            ir_asm=ir_asm,
+            output_assembly_path=output_assembly_path,
+            collect_metrics=collect_metrics,
+            close_on_finish=close_on_finish,
+            overwrite_existing=effective_overwrite,
+        )
+
+    def _execute_internal(
+        self,
+        ir_asm: AssemblyGraphIR,
+        output_assembly_path: Optional[str],
+        collect_metrics: bool,
+        close_on_finish: bool,
+        overwrite_existing: bool = False,
+    ) -> Dict[str, Any]:
+        try:
+            from . import sw_assembly
+            from . import sw_measure
+            from .path_security import require_allowed_path
+            from .sw_self_heal import verify_cad_spec
+        except ImportError:
+            import sw_assembly
+            import sw_measure
+            from path_security import require_allowed_path
+            from sw_self_heal import verify_cad_spec
+
+        t0 = time.time()
+        sw = self._sw_app
+        asm_model: Optional[Any] = None
+        asm_doc_title = ""
+        inline_created_files: List[str] = []
+        open_inline_docs: List[Tuple[Any, str]] = []
+        resolved_part_paths: Dict[str, str] = {}
+        inline_results: Dict[str, Any] = {}
+        inserted_components: Dict[str, Any] = {}
+        mate_results: List[Dict[str, Any]] = []
+        interference_report: Optional[Dict[str, Any]] = None
+        mass_properties: Optional[Dict[str, Any]] = None
+        bounding_box: Optional[Dict[str, Any]] = None
+        spec_verification: Optional[Dict[str, Any]] = None
+        saved_file_path: Optional[str] = None
+        rolled_back = False
+
+        try:
+            if sw is None:
+                sw, _active = connect_solidworks(wait_seconds=15, visible=False)
+                if sw is None:
+                    raise RuntimeError("无法连接到本地 SolidWorks COM 实例")
+
+            # 1. 解析外部路径并受控构建内联子零件（单件构建完立即 close_on_finish=True 控预算）
+            for comp in ir_asm.components:
+                if comp.part_path is not None and str(comp.part_path).strip():
+                    resolved_part_paths[comp.id] = require_allowed_path(
+                        str(comp.part_path), label="part_path"
+                    )
+                    continue
+
+                target_part = self._resolve_inline_part_path(comp, output_assembly_path)
+                if getattr(comp, "save_path", None) and os.path.exists(target_part) and not overwrite_existing:
+                    raise FileExistsError(
+                        f"组件 '{comp.id}' 的显式 save_path 已存在且 overwrite_existing=False: {target_part}"
+                    )
+                Path(target_part).parent.mkdir(parents=True, exist_ok=True)
+                existed_before = os.path.exists(target_part)
+
+                same_thread_worker = type("_SameThreadWorker", (), {"execute": staticmethod(lambda fn: fn())})()
+                part_exec = CADGraphExecutor(
+                    sta_worker=same_thread_worker,
+                    sw_app=sw,
+                    enable_task_context=True,
+                    auto_rollback_on_failure=True,
+                )
+                part_res = part_exec.execute(
+                    graph_input=comp.inline_graph,
+                    output_part_path=target_part,
+                    model_doc=None,
+                    collect_metrics=collect_metrics,
+                    close_on_finish=True,
+                    preflight_dfm=True,
+                    apply_equations=True,
+                )
+                if not existed_before and os.path.exists(target_part):
+                    inline_created_files.append(target_part)
+
+                rem_doc = getattr(part_exec, "last_model_doc", None)
+                if rem_doc is not None:
+                    created_info = getattr(part_res, "created_document", None) or {}
+                    rem_title = str(created_info.get("title") or get_com_member(rem_doc, "GetTitle", default="") or "")
+                    open_inline_docs.append((rem_doc, rem_title))
+
+                if not part_res.success:
+                    diag = getattr(part_res, "diagnostics", {}) or {}
+                    raise RuntimeError(
+                        f"内联子零件 '{comp.id}' 构建失败: {diag.get('primary_failure') or part_res.failed_nodes}"
+                    )
+                resolved_part_paths[comp.id] = target_part
+                inline_results[comp.id] = {
+                    "part_path": target_part,
+                    "succeeded_nodes": list(getattr(part_res, "succeeded_nodes", None) or []),
+                }
+
+            # 2. 创建装配体文档
+            asm_model = new_document(sw, "assembly")
+            if asm_model is None:
+                raise RuntimeError("无法创建 SolidWorks 装配体文档")
+            asm_doc_title = str(get_com_member(asm_model, "GetTitle", default="") or "")
+
+            # 3. 逐一插入零部件，建立精确 comp_map 并显式固定/浮动与可选变换
+            comp_map: Dict[str, Any] = {}
+            for comp in ir_asm.components:
+                part_file = resolved_part_paths[comp.id]
+                x_m = float(comp.x_mm) / 1000.0
+                y_m = float(comp.y_mm) / 1000.0
+                z_m = float(comp.z_mm) / 1000.0
+                comp_obj = sw_assembly.add_component(
+                    asm_model,
+                    part_file,
+                    x=x_m,
+                    y=y_m,
+                    z=z_m,
+                    config_name=comp.config_name,
+                    sw=sw,
+                )
+                if comp_obj is None:
+                    raise RuntimeError(f"插入组件 '{comp.id}' ({part_file}) 失败: add_component 返回 None")
+
+                comp_map[comp.id] = comp_obj
+                if float(comp.angle_x_deg) != 0.0:
+                    sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=False)
+                    sw_assembly.apply_component_transform_x(
+                        comp_obj,
+                        x_m,
+                        y_m,
+                        z_m,
+                        angle_rad=math.radians(float(comp.angle_x_deg)),
+                    )
+                    if bool(comp.fixed):
+                        sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=True)
+                else:
+                    sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=bool(comp.fixed))
+                inserted_components[comp.id] = {
+                    "name": get_com_member(comp_obj, "Name2", default=comp.id),
+                    "part_path": part_file,
+                    "fixed": bool(comp.fixed),
+                }
+
+            # 4. 添加实体映射配合
+            for m in ir_asm.mates:
+                ca = comp_map[m.component_a]
+                cb = comp_map[m.component_b]
+                mate_obj = sw_assembly.add_mate_by_component_entities(
+                    asm_model,
+                    ca,
+                    cb,
+                    mate_type=m.mate_type,
+                    entity_a=m.entity_a,
+                    entity_b=m.entity_b,
+                    distance_m=float(m.distance_mm) / 1000.0,
+                    lock_rotation=bool(m.lock_rotation),
+                    name=m.name,
+                )
+                mate_results.append({
+                    "id": m.id,
+                    "mate_type": m.mate_type,
+                    "name": m.name or get_com_member(mate_obj, "Name", default=m.id),
+                    "created": mate_obj is not None,
+                })
+
+            try:
+                get_com_member(asm_model, "EditRebuild3")
+            except Exception:
+                pass
+
+            # 5. 干涉检查
+            interference_report = sw_measure.inspect_interference(asm_model)
+            interf_count = interference_report.get("interference_count")
+            interf_errors = interference_report.get("errors") or []
+            if ir_asm.require_zero_interference and (
+                interf_errors or interf_count is None or int(interf_count) > 0
+            ):
+                raise RuntimeError(
+                    f"装配体零干涉校验失败: interference_count={interf_count}, errors={interf_errors}"
+                )
+
+            # 6. 可选度量采集与 SPADA 几何验收
+            diagnostics: Dict[str, Any] = {}
+            if collect_metrics:
+                try:
+                    mass_properties = collect_mass_properties(asm_model)
+                except Exception as m_err:
+                    logger.debug(f"装配体质量属性读取异常: {m_err}")
+                try:
+                    bounding_box = collect_bounding_box(asm_model)
+                except Exception as b_err:
+                    logger.debug(f"装配体包围盒读取异常: {b_err}")
+
+            if ir_asm.verification_spec is not None:
+                exec_summary = {
+                    "success": True,
+                    "mass_properties": mass_properties or {},
+                    "bounding_box": bounding_box or {},
+                    "diagnostics": diagnostics,
+                    "interference": interference_report or {},
+                    "created_features": [mr["name"] for mr in mate_results if mr.get("name")],
+                    "succeeded_nodes": list(inserted_components.keys()) + [mr["id"] for mr in mate_results],
+                }
+                spec_verification = verify_cad_spec(exec_summary, ir_asm.verification_spec)
+                if not spec_verification.get("passed"):
+                    raise _AssemblyVerificationError(
+                        f"装配体 SPADA 几何验收未通过: {spec_verification.get('failed_assertions')}",
+                        spec_verification=spec_verification,
+                    )
+
+            # 7. 全部通过后落盘保存装配体
+            if output_assembly_path:
+                save_document(asm_model, output_assembly_path)
+                saved_file_path = output_assembly_path
+
+            out_payload: Dict[str, Any] = {
+                "success": True,
+                "status": "COMPLETED",
+                "assembly_id": ir_asm.assembly_id,
+                "components": inserted_components,
+                "inline_parts": inline_results,
+                "mates": mate_results,
+                "interference": interference_report,
+                "mass_properties": mass_properties,
+                "bounding_box": bounding_box,
+                "saved_file_path": saved_file_path,
+                "duration_ms": (time.time() - t0) * 1000.0,
+            }
+            if spec_verification is not None:
+                out_payload["spec_verification"] = spec_verification
+            return out_payload
+
+        except Exception as exc:
+            rolled_back = True
+            rollback_actions: List[str] = []
+            # 严格回滚顺序：① 关闭装配体文档 -> ② 关闭任何仍打开的内联子零件文档 -> ③ 仅删 inline_created_files
+            if asm_model is not None and sw is not None:
+                try:
+                    t_asm = asm_doc_title or str(get_com_member(asm_model, "GetTitle", default="") or "")
+                    if t_asm:
+                        get_com_member(sw, "CloseDoc", t_asm)
+                        rollback_actions.append(f"close_assembly:{t_asm}")
+                except Exception as rb_asm_err:
+                    rollback_actions.append(f"close_assembly_error:{rb_asm_err}")
+
+            for p_doc, p_title in open_inline_docs:
+                if sw is None:
+                    break
+                try:
+                    t_part = p_title or str(get_com_member(p_doc, "GetTitle", default="") or "")
+                    if t_part:
+                        get_com_member(sw, "CloseDoc", t_part)
+                        rollback_actions.append(f"close_inline_part:{t_part}")
+                except Exception as rb_part_err:
+                    rollback_actions.append(f"close_inline_part_error:{rb_part_err}")
+
+            for fp in inline_created_files:
+                try:
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                        rollback_actions.append(f"delete_inline_file:{fp}")
+                except Exception as rm_err:
+                    rollback_actions.append(f"delete_inline_file_error:{fp}:{rm_err}")
+
+            err_payload: Dict[str, Any] = {
+                "success": False,
+                "status": "ROLLED_BACK",
+                "assembly_id": ir_asm.assembly_id,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "components": inserted_components,
+                "mates": mate_results,
+                "interference": interference_report,
+                "rollback_occurred": True,
+                "rollback_actions": rollback_actions,
+                "duration_ms": (time.time() - t0) * 1000.0,
+            }
+            if isinstance(exc, _AssemblyVerificationError) and exc.spec_verification is not None:
+                err_payload["spec_verification"] = exc.spec_verification
+            elif spec_verification is not None:
+                err_payload["spec_verification"] = spec_verification
+            return err_payload
+
+        finally:
+            if close_on_finish and not rolled_back and asm_model is not None and sw is not None:
+                try:
+                    t_asm = asm_doc_title or str(get_com_member(asm_model, "GetTitle", default="") or "")
+                    if t_asm:
+                        get_com_member(sw, "CloseDoc", t_asm)
+                except Exception:
+                    pass

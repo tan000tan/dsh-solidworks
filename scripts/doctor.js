@@ -588,7 +588,17 @@ except Exception as e:
   // 11. SANDBOX_ROOTS_SAFETY
   // ---------------------------------------------------------
   const defaultSandbox = process.env.DSH_ALLOWED_ROOTS
-    ? (() => { try { return JSON.parse(process.env.DSH_ALLOWED_ROOTS)[0]; } catch { return resolveSandboxDir(ROOT_DIR); } })()
+    ? (() => {
+        try {
+          const parsed = JSON.parse(process.env.DSH_ALLOWED_ROOTS);
+          if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+            return parsed[0].trim();
+          }
+        } catch {
+          // fallback
+        }
+        return resolveSandboxDir(ROOT_DIR);
+      })()
     : resolveSandboxDir(ROOT_DIR);
   let sandboxOk = false;
   let sandboxMsg = '';

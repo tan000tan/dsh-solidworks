@@ -139,9 +139,14 @@ def describe_edge(edge, index=0):
         if descriptor["is_circle"]:
             candidate = abs(float(curve_params[6])) * 2.0 * _MM_PER_M
             length = descriptor.get("length_mm")
-            if length is None and candidate > 0.0:
+            is_closed_circle = (
+                not (start_mm and end_mm and len(start_mm) >= 3 and len(end_mm) >= 3)
+                or math.sqrt(sum((end_mm[axis] - start_mm[axis]) ** 2 for axis in range(3))) < 1e-4
+            )
+            if length is None and 0.0 < candidate <= 1e7:
                 descriptor["diameter_mm"] = round(candidate, 6)
-                descriptor["length_mm"] = round(math.pi * candidate, 6)
+                if is_closed_circle:
+                    descriptor["length_mm"] = round(math.pi * candidate, 6)
             elif length is not None and 0.0 < candidate <= max(length, 1e-6) * 4.0 + 1e-6:
                 descriptor["diameter_mm"] = round(candidate, 6)
         elif descriptor["direction"] is None:

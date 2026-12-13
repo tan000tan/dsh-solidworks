@@ -1,0 +1,181 @@
+{
+  "case": "D4_v080_flagship_suite",
+  "complex_part_volume_mm3": 35448.8756,
+  "complex_part_bbox_mm": [
+    83.1445,
+    63.1445,
+    30.0
+  ],
+  "complex_part_features": [
+    "Sketch_Base_Rounded",
+    "Boss_Housing",
+    "Draft_Outer",
+    "Shell_Housing",
+    "Sketch_Rev_Bore",
+    "Revolve_Cut_Bore"
+  ],
+  "complex_part_spec_passed": true,
+  "complex_part_png_bytes": 213707,
+  "complex_part_step_bytes": 57666,
+  "assembly_volume_mm3": 35626.6032,
+  "assembly_interference_count": 0,
+  "assembly_mates_created": 2,
+  "assembly_spec_passed": true,
+  "assembly_png_bytes": 227919,
+  "window_context": {
+    "status": "ok",
+    "running": true,
+    "year": 2026,
+    "responding": true,
+    "has_modal_dialog": false,
+    "elevation_state": "standard",
+    "uipi_blocked": false,
+    "cua_ready": true,
+    "exe_path": "<SOLIDWORKS_EXE>",
+    "window_title": "SOLIDWORKS Design Standard 2026 SP4.1 - 仅供学术使用 - [case4_complex_part.SLDPRT]"
+  },
+  "elapsed_ms": 35666.69,
+  "trace": [
+    {
+      "subcase": "D4-1_complex_part",
+      "status": "COMPLETED",
+      "created_features": [
+        "Sketch_Base_Rounded",
+        "Boss_Housing",
+        "Draft_Outer",
+        "Shell_Housing",
+        "Sketch_Rev_Bore",
+        "Revolve_Cut_Bore"
+      ],
+      "volume_mm3": 35448.8756,
+      "bbox_mm": [
+        83.1445,
+        63.1445,
+        30.0
+      ],
+      "solid_body_count": 1,
+      "spec_verification": {
+        "passed": true,
+        "failed_assertions": [],
+        "metrics": {
+          "volume_mm3": 35448.875553,
+          "bbox_size_mm": [
+            83.144467,
+            63.144467,
+            30.0
+          ],
+          "solid_body_count": 1,
+          "interference_count": null,
+          "created_features": [
+            "Sketch_Base_Rounded",
+            "Boss_Housing",
+            "Draft_Outer",
+            "Shell_Housing",
+            "Sketch_Rev_Bore",
+            "Revolve_Cut_Bore"
+          ],
+          "succeeded_nodes": [
+            "sk_base",
+            "boss_base",
+            "draft_walls",
+            "shell_cavity",
+            "sk_rev_cut",
+            "rev_cut_bore"
+          ]
+        }
+      },
+      "png_output": "case4_complex_part_iso.png",
+      "png_bytes": 213707,
+      "step_output": "case4_complex_part.step",
+      "step_bytes": 57666
+    },
+    {
+      "subcase": "D4-2_assembly_graph_ir",
+      "status": "COMPLETED",
+      "components": {
+        "bushing_flange": {
+          "name": "bushing_flange-1",
+          "part_path": "<WORK_DIR>\\_asm_parts\\bushing_flange.SLDPRT",
+          "fixed": true
+        },
+        "stepped_pin": {
+          "name": "stepped_pin-1",
+          "part_path": "<WORK_DIR>\\_asm_parts\\stepped_pin.SLDPRT",
+          "fixed": false
+        }
+      },
+      "mates": [
+        {
+          "id": "mate_conc",
+          "mate_type": "concentric",
+          "name": "D4_Concentric",
+          "created": true
+        },
+        {
+          "id": "mate_coin",
+          "mate_type": "coincident",
+          "name": "D4_Coincident_Front",
+          "created": true
+        }
+      ],
+      "interference_count": 0,
+      "assembly_volume_mm3": 35626.6032,
+      "spec_verification": {
+        "passed": true,
+        "failed_assertions": [],
+        "metrics": {
+          "volume_mm3": 35626.60317,
+          "bbox_size_mm": [
+            50.0,
+            50.0,
+            30.0
+          ],
+          "solid_body_count": null,
+          "interference_count": 0,
+          "created_features": [
+            "D4_Concentric",
+            "D4_Coincident_Front"
+          ],
+          "succeeded_nodes": [
+            "bushing_flange",
+            "stepped_pin",
+            "mate_conc",
+            "mate_coin"
+          ]
+        }
+      },
+      "png_output": "case4_assembly_iso.png",
+      "png_bytes": 227919
+    },
+    {
+      "subcase": "D4-3_window_context",
+      "window_context": {
+        "status": "ok",
+        "running": true,
+        "pid": 22800,
+        "exe_path": "<SOLIDWORKS_EXE>",
+        "year": 2026,
+        "hwnd": 1051774,
+        "window_title": "SOLIDWORKS Design Standard 2026 SP4.1 - 仅供学术使用 - [case4_complex_part.SLDPRT]",
+        "window_rect": {
+          "left": 0,
+          "top": 0,
+          "right": 1638,
+          "bottom": 1024,
+          "width": 1638,
+          "height": 1024
+        },
+        "active_doc_title": "case4_complex_part.SLDPRT",
+        "responding": true,
+        "modal_dialogs": [],
+        "has_modal_dialog": false,
+        "is_elevated": false,
+        "is_self_elevated": false,
+        "elevation_state": "standard",
+        "uipi_blocked": false,
+        "cua_ready": true,
+        "cua_warnings": []
+      }
+    }
+  ]
+}

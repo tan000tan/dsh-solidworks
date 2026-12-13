@@ -855,16 +855,8 @@ def extrude_midplane(model, sketch_name, total_depth):
     )
 
 
-def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None):
-    """
-    旋转凸台
-
-    参数:
-        sketch_name: 轮廓草图名称
-        angle_rad: 旋转角度（弧度），2*pi 表示 360 度
-        axis_sketch_name: 旋转轴草图名称（None 则自动查找轮廓草图内中心线或使用当前预选轴线）
-    """
-    # 确保退出草图编辑态，否则 FeatureRevolve2 在部分 SolidWorks 版本会返回 None
+def _prepare_revolve_selection(model, sketch_name, axis_sketch_name=None):
+    """确保退出草图、选中轮廓草图 (Mark=0) 与旋转轴线段 (Mark=4)，供 revolve_boss/revolve_cut 复用。"""
     try:
         sm = getattr(model, "SketchManager", None)
         if sm is not None and getattr(sm, "ActiveSketch", None) is not None:
@@ -933,6 +925,18 @@ def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None):
         except Exception:
             pass
 
+
+def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None):
+    """
+    旋转凸台
+
+    参数:
+        sketch_name: 轮廓草图名称
+        angle_rad: 旋转角度（弧度），2*pi 表示 360 度
+        axis_sketch_name: 旋转轴草图名称（None 则自动查找轮廓草图内中心线或使用当前预选轴线）
+    """
+    _prepare_revolve_selection(model, sketch_name, axis_sketch_name=axis_sketch_name)
+
     feat = model.FeatureManager.FeatureRevolve2(
         True, True, False,
         False, False, False,
@@ -942,6 +946,41 @@ def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None):
         0.0, 0.0,
         0, 0, 0, True, True, True
     )
+    try:
+        model.EditRebuild3()
+    except Exception:
+        pass
+    return feat
+
+
+def revolve_cut(model, sketch_name, angle_rad, axis_sketch_name=None):
+    """
+    旋转切除（复用构造线选轴逻辑，优先调用 FeatureRevolve2(..., IsCut=True)，回退 FeatureRevolveCut）。
+
+    参数:
+        sketch_name: 轮廓草图名称
+        angle_rad: 旋转角度（弧度），2*pi 表示 360 度
+        axis_sketch_name: 旋转轴草图名称（None 则自动查找轮廓草图内中心线或使用当前预选轴线）
+    """
+    _prepare_revolve_selection(model, sketch_name, axis_sketch_name=axis_sketch_name)
+
+    fm = model.FeatureManager
+    feat = None
+    if hasattr(fm, "FeatureRevolve2") and callable(getattr(fm, "FeatureRevolve2", None)):
+        feat = fm.FeatureRevolve2(
+            True, True, False,
+            True, False, False,
+            0, 0,
+            float(angle_rad), 0,
+            False, False,
+            0.0, 0.0,
+            0, 0, 0, True, True, True,
+        )
+    elif hasattr(fm, "FeatureRevolveCut") and callable(getattr(fm, "FeatureRevolveCut", None)):
+        feat = fm.FeatureRevolveCut(float(angle_rad), False, 0.0, 0, 0, False, True)
+    else:
+        raise AttributeError("SolidWorks FeatureManager 未暴露 FeatureRevolve2 或 FeatureRevolveCut 接口")
+
     try:
         model.EditRebuild3()
     except Exception:
@@ -1172,6 +1211,109 @@ def mirror_feature(model, feature_name, mirror_plane_name):
             feat = model.FeatureManager.InsertMirrorFeature2(False, True, False, False, 0)
         except Exception:
             pass
+    return feat
+
+
+_COMBINE_OP_MAP = {
+    "add": 15903,
+    "subtract": 15902,
+    "common": 15901,
+}
+
+
+def draft(
+    model,
+    angle_rad,
+    flip_dir=False,
+    edge_draft=False,
+    prop_type=0,
+    is_step_draft=False,
+    is_body_draft=False,
+    draft_type=None,
+    step_draft_type=None,
+):
+    """
+    拔模特征（依赖调用前已选中的中性面 Mark=1 与拔模面 Mark=2）。
+    调用 SolidWorks 官方接口 IFeatureManager::InsertMultiFaceDraft(
+        Angle, FlipDir, EdgeDraft, PropType, IsStepDraft, IsBodyDraft
+    )。
+
+    参数:
+        angle_rad: 拔模角度（弧度，必须为有限正数）
+        flip_dir: 是否反转拔模方向
+        edge_draft: 是否为边线/分型线拔模（False=中性面拔模）
+        prop_type: 拔模延伸类型（0=无）
+        is_step_draft: 是否为阶梯拔模
+        is_body_draft: 是否为实体拔模
+        draft_type: 兼容旧参名（0=中性面拔模，非 0 映射为 edge_draft=True）
+        step_draft_type: 兼容旧参名（0=无，非 0 映射为 is_step_draft=True）
+    """
+    angle_val = float(angle_rad)
+    if not math.isfinite(angle_val) or angle_val <= 0.0:
+        raise ValueError(f"拔模角度必须为有限正数（弧度），当前为: {angle_rad!r}")
+
+    resolved_edge_draft = bool(edge_draft)
+    if draft_type is not None and not resolved_edge_draft:
+        resolved_edge_draft = int(draft_type) != 0
+
+    resolved_is_step_draft = bool(is_step_draft)
+    if step_draft_type is not None and not resolved_is_step_draft:
+        resolved_is_step_draft = int(step_draft_type) != 0
+
+    fm = getattr(model, "FeatureManager", None)
+    if fm is None or not callable(getattr(fm, "InsertMultiFaceDraft", None)):
+        raise AttributeError("SolidWorks FeatureManager 未暴露 InsertMultiFaceDraft 接口")
+
+    feat = fm.InsertMultiFaceDraft(
+        float(angle_val),
+        bool(flip_dir),
+        bool(resolved_edge_draft),
+        int(prop_type),
+        bool(resolved_is_step_draft),
+        bool(is_body_draft),
+    )
+
+    try:
+        model.EditRebuild3()
+    except Exception:
+        pass
+    return feat
+
+
+def combine(model, body_names=None, operation="add"):
+    """
+    实体组合特征（加/减/交：add=15903, subtract=15902, common=15901）。
+
+    参数:
+        body_names: 可选实体名称列表；传入时自动按 SolidWorks Mark 契约选中
+        operation: "add" | "subtract" | "common"
+    """
+    op_key = str(operation or "add").strip().lower()
+    if op_key not in _COMBINE_OP_MAP:
+        raise ValueError(f"不支持的组合操作类型: {operation!r}，可选: {sorted(_COMBINE_OP_MAP.keys())}")
+    op_code = _COMBINE_OP_MAP[op_key]
+
+    if body_names:
+        names = [body_names] if isinstance(body_names, str) else list(body_names)
+        model.ClearSelection2(True)
+        for idx, bname in enumerate(names):
+            # Subtract: 主实体 Mark=1，被减实体 Mark=2；Add/Common: 所有实体 Mark=2
+            mark = 1 if (op_key == "subtract" and idx == 0) else 2
+            ok = _select_by_id(model.Extension, str(bname), "SOLIDBODY", append=(idx > 0), mark=mark)
+            if not ok:
+                model.ClearSelection2(True)
+                raise ValueError(f"无法选择组合实体: {bname!r}")
+
+    fm = getattr(model, "FeatureManager", None)
+    if fm is None or not callable(getattr(fm, "InsertCombineFeature", None)):
+        raise AttributeError("SolidWorks FeatureManager 未暴露 InsertCombineFeature 接口")
+
+    empty_var = _callout_variant()
+    feat = fm.InsertCombineFeature(op_code, empty_var, empty_var)
+    try:
+        model.EditRebuild3()
+    except Exception:
+        pass
     return feat
 
 

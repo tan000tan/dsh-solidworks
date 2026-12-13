@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.7.0`（待合并 `main` 封版发布 `v0.7.0`） |
-| 基线分支 / Commit | `main` @ `fd3eab6` |
-| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.7.0`（MC-3 封版） |
-| 线上 DSH 市场已发布版本 | `v0.5.0` -> 本次提交 `v0.7.0` 更新 PR |
-| 当前微循环 | **MC-3（实机旗舰全链路验证 + Live Proof 沉淀 + v0.7.0 封版发布）**：已完成 SolidWorks 2026 SP4.1 (`34.4.1`) 全链路验证、4 项实机 COM 兼容修复、`docs/live-proof/` D3 硬资产沉淀与 `0.7.0` 封版 |
-| 门禁状态 | `[MC-3 全量离线门禁 + SolidWorks 2026 SP4.1 实机通过]` |
+| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC3 封版交付） |
+| 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) -> `v0.8.0` |
+| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.8.0` |
+| 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0` PR 待提交 |
+| 当前微循环 | **v0.8.0-MC3（MC-2 P1/P2 清零 + 纯内存上下文限流 + SW 2026 SP4.1 D4 实机大考 + 双语门面升级 + v0.8.0 封版）** |
+| 门禁状态 | `[v0.8.0-MC3 4 道离线门禁全绿（20/20 JS 214 断言 + 57/57 Python 433 用例 + doc-check PASS + fault-injection 25/25 PASS）]` |
 
 ## 2. MC-1 关键改动指针
 
@@ -44,7 +44,52 @@
    - `P0-2`：`sw_symbolic_dfm.py:evaluate_symbolic_expression` 增设长度（512）、AST 节点数（128）与嵌套深度（24）上限，并统一捕获 `OverflowError`/`RecursionError`/`ArithmeticError`/`TypeError` 及非有限数结果转为 `ValueError`。
    - `P0-3`：`sw_symbolic_dfm.py:build_template_feature_graph("l_mounting_bracket")` 补齐 `Sketch_Vertical` + `Boss_Vertical` 垂直立板节点链路，使 `Sketch_Rib`/`Rib_Support` 形成真实 L 型支撑体。
    - `P0-4`：`sw_self_heal.py:execute_graph_with_self_healing` 与 `server.py:solidworks_execute_feature_graph` 打通 `active_model_getter` 活跃模型句柄透传及视觉评审失败后的文档关闭/残留特征逆序回滚。
-6. **保留至 MC-3 实机大考收口的 P1/P2 清单**：
-   - `P1`：SolidWorks 2026 SP4.1 实机端到端验证 5 套工业模板（含 L 型支架 `InsertRib` 方向与实体合并验证）、视觉自愈多轮真机闭环及 `sw_brep.py` 实机 `GetPersistReference3`/邻接面稳定性校准。
-   - `P1`：`native/SwFastPathAddin/` 早绑定 Named Pipe 代理与 `DSH_SW_BACKEND=auto/pipe` 实机联调回归。
-   - `P2`：视觉自愈默认调参策略对符号化方程参数的联动微调优化，以及 MC-3 正式版本号升级与发布封版。
+6. **MC-3 实机大考与收口结果**：
+   - `MC-2 P1/P2` 全数清零：单轮 `defer_save` 与 `run_visual_review`/`close_on_finish` 时序闭环、`AssemblyGraphExecutor` 先变换后固定顺序、`save_path` 覆写保护、内联零件同线程 STA 传递修复、`set_component_fixed` 与装配体符号公式双层放行单测补齐。
+   - `M2` 纯内存上下文限流：`solidworks_list_edges` 与 `solidworks_extract_brep_graph` 新增 `max_inline_bytes`（默认 `16384`，`0` 关闭截断，B-Rep 截断保持邻接子图零悬空引用）及精简 `/no-prose` `x-prompt-sections`。
+   - `D4` SolidWorks 2026 SP4.1 实机大考通过：`case4_complex_part`（`35448.8756 mm³`）、`case4_assembly`（`35626.6032 mm³`、`0` 干涉、`2` 配合）、`get_solidworks_window_context`（`cua_ready=true`）。
+   - `v0.8.0` 仍保留 `native/SwFastPathAddin/` 实机联调与模板全覆盖在后续版本跟踪，不在本轮虚构通过。
+
+## 4. v0.8.0-MC1 关键改动指针
+
+1. **M1（复合草图 + 5 类高级特征 + 递归符号求值）**：
+   - `sw_symbolic_dfm.py`：升级 `resolve_symbolic_parameters` 递归求值嵌套 `dict`/`list`（`entities`/`profile_points`/`sketch_fillets`）；升级 `preflight_dfm_and_constraints` 检查嵌套非正尺寸；`stepped_drive_shaft` 模板 `chamfer_end` 补齐显式 `edge_semantics`；加固 `_com_get` 兜底分支。
+   - `sw_part.py` & `feature_graph_ir.py` & `cad_graph_executor.py`：补齐 `revolve_cut`、`draft`、`combine` 底层函数与 `REVOLVE_CUT`/`SHELL`/`MIRROR`/`DRAFT`/`COMBINE` 5 类特征派发；升级 `SKETCH_2D` 支持 `entities`、`profile_points`（默认首尾闭合）与 `sketch_fillets`；`sw_brep.py:select_face_by_semantics` 支持可选 `mark`。
+2. **M2（DSH 0.3.0-rc.1 适配 + 无锁零 COM 窗口上下文 + Codex TOML）**：
+   - `sw_process.py` & `server.py`：新增纯 Win32 无 COM `get_solidworks_window_context` 与无锁只读 MCP 工具 `solidworks_get_window_context`（支持中文 `#32770` 弹窗捕获与 UIPI 提权探测）。
+   - `lib/index.js`：新增 `deferNonCoreTools` 配置项（默认 `false`）、`CORE_EAGER_TOOLS` 白名单与旧宿主剥离 `deferLoading` 自动重试降级。
+   - `scripts/generate_mcp_config.js`：新增 `--format json|codex` 支持标准 Codex TOML 输出。
+3. **M3（双层符号安全沙箱 + P1/P2 清零 + `native/` 路径防泄露）**：
+   - `path_security.py` & `lib/policy.js`：显式路径键优先于符号表达式豁免；Python 侧升级为严格 AST 白名单校验，JS 侧补齐同源 `isSymbolicDimExpr` 校验。
+   - `sw_manufacturing.py`、`cad_graph_executor.py`、`sw_edge_select.py`：修复 `sheet_metal_edge_flange` 参数一致与失败显式报错、`CHAMFER` 移除盲选逻辑并要求显式选边或 `edge_semantics`、圆弧长度兜底仅限闭合整圆。
+   - `native/SwFastPathAddin/SwFastPathAddin.csproj` & `tests/package.test.js`：移除本机硬编码路径改用 `$(SOLIDWORKS_API_DIR)`，并将 `native/` 纳入全仓本机路径泄露扫描。
+4. **M4（全仓工具契约同步）**：87 → 88 MCP 工具（26 read / 35 write / 27 high），90 → 91 声明工具，全仓代码/测试/文档同源对齐。
+5. **v0.8.0-MC1 P0 阻断定点修复（2/2 清零）**：
+   - `P0-1`：`sw_part.py:draft` 与 `cad_graph_executor.py` 移除不存在的 `InsertFeatureDraft` / `InsertDraft2`，改为调用 SolidWorks 官方 `IFeatureManager::InsertMultiFaceDraft(Angle, FlipDir, EdgeDraft, PropType, IsStepDraft, IsBodyDraft)` 精确 6 参数签名，保持 `draft_type` / `step_draft_type` 向后兼容映射，并修正 `tests/v08_mc1_test.py` 假绿 Mock。
+   - `P0-2`：`lib/policy.js:isSymbolicDimExpr` 移除易被绕过的正则判定，替换为零外部依赖词法器（128 token 上限，拒绝 `True`/`False`/`None` 与任意非法字符/点分扩展名）+ 递归下降算术解析器（最大深度 24，严格消费到 EOF，逗号仅限 `abs`/`min`/`max`/`round` 参数列表，要求至少含 1 个数值或白名单调用），与 Python `path_security.py:_is_symbolic_dim_expr` 同源；并在 `tests/policy.test.js` 补齐含非空 `allowedRoots` + `normalizePathArgs` 的完整对抗矩阵。
+6. **MC-1 遗留 7 项 P1/P2 瑕疵清单（已在 v0.8.0-MC2 全部清零）**：
+   - ~~`P1`：`FeatureRevolveCut` 7 参回退~~ -> 已修正为官方 7 参签名。
+   - ~~`P1`：`sketch_fillets` `_empty_callout()` 兜底兼容~~ -> 已在选点前 `ClearSelection2(True)` 并使用 `_callout_variant()` + `logger.warning`。
+   - ~~`P1`：`InsertCombineFeature` 空 VARIANT 传参~~ -> 已改传 `_callout_variant()`。
+   - ~~`P2`：`sw_process.py` 存量 `WinDLL` 引用清理统一~~ -> 已全部替换为隔离 `ctypes.WinDLL(..., use_last_error=True)` 并显式声明 `argtypes`/`restype`。
+   - ~~`P2`：`feature_graph_ir.py` `TOOL_MAPPING` 冗余/映射一致性收口~~ -> 已将 `REVOLVE_BOSS`/`MIRROR` 对齐为 `solidworks_revolve`/`solidworks_mirror_feature`。
+   - ~~`P2`：`lib/index.js` `CORE_EAGER_TOOLS` 冗余工具名清理~~ -> 已替换为真实元工具 `solidworks_confirm`/`solidworks_setup_runtime`。
+   - ~~`P2`：`scripts/generate_mcp_config.js` 空数组配置字段兜底优化~~ -> 已在 `generate_mcp_config.js` 与 `doctor.js` 同步修复空数组 `[]` 退化。
+
+## 5. v0.8.0-MC2 关键改动指针
+
+1. **M1（SPADA 确定性几何 TDD 验收器 `CADSpecVerifier` + 断言驱动自愈）**：
+   - `cad_graph_executor.py`：`COMPLETED` 指标采集增加 `solid_body_count`（仅 `isinstance(raw_bodies, (list, tuple))` 写入，防 `MagicMock` 误计数）。
+   - `sw_self_heal.py`：新增 `verify_cad_spec` / `CADSpecVerifier`；`SelfHealingCadLoop.run_with_healing` 回填结构化失败断言码与消息；`execute_graph_with_self_healing` 新增 `verification_spec`、消除假绿体积 `1.0`、中间失败轮次传 `output_part_path=None` 防脏盘；`default_graph_adjust_fn` 支持 `VOLUME_BELOW_MIN`/`VOLUME_ABOVE_MAX`。
+   - `server.py`：`FeatureGraphExecuteInput` 新增 `verification_spec`，`self_heal=False` 未通过时标 `status="verification_failed"`。
+2. **M2（装配体级 IR 引擎 `AssemblyGraphIR` + `AssemblyGraphExecutor`）**：
+   - `sw_assembly.py`：下沉 `set_component_fixed`、改进 `add_mate5_checked` 过滤 `MateGroup` 容器、新增实体映射配合 `add_mate_by_component_entities`。
+   - `feature_graph_ir.py` & `cad_graph_executor.py`：新增 `AssemblyComponentSpec`/`AssemblyMateSpec`/`AssemblyGraphIR` 与 `AssemblyGraphExecutor`（受控 `_asm_parts/` 内联落盘、单件 `close_on_finish=True` 预算控制、零干涉与 SPADA 验收、严格三步回滚顺序绝不删外部 `part_path`）。
+   - `path_security.py`、`lib/policy.js`、`server.py`：双层沙箱空串堵洞（`part_path`/`save_path`/`output_assembly_path`），新增 HIGH 级工具 `solidworks_execute_assembly_graph`（88→89 MCP / 91→92 声明工具）。
+3. **M3（`sw_backend.py` 纯 `ctypes` Win32 Overlapped I/O 超时加固）**：
+   - `CSharpPipeBackend` 替换阻塞式 `open()`/`readline()` 为纯 `ctypes` Overlapped I/O，超时触发 `CancelIoEx` + `CloseHandle` 零线程泄漏，分块读上限 16MB，暴露 `timeout_ms` 与 `last_error`。
+4. **M4（MC-1 7 项 P1/P2 清零 + 全仓 `89 / 92` 同步）**：
+   - 完成上述 7 项 P1/P2 及 `doctor.js` 空数组修复，全仓代码/测试/中英文文档对齐为 `89` MCP 工具（`26 read / 35 write / 28 high`）+ `3` 元工具 = `92` 声明工具。
+5. **MC-2 Diff 复盘 P0 定点修复（2/2 清零）**：
+   - `P0-1`：`sw_backend.py:_wait_overlapped` 在 `WAIT_TIMEOUT` 及非 `WAIT_OBJECT_0` 分支调用 `CancelIoEx` 后，无论其返回 `True`/`False` 均同步阻塞调用 `GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True)` 等待内核归还 IRP，根除释放 `ov`/缓冲区/`h_ev` 触发的 Use-After-Free（UAF）。
+   - `P0-2`：`sw_backend.py` 新增 `_is_invalid_handle(handle, invalid_handle_val)` 统一拦截 `None`/`0`/`-1`/`ctypes.c_void_p(-1).value`/`0xFFFFFFFFFFFFFFFF`，替换 `CreateFileW` 与 `CreateEventW` 句柄校验；并在 `tests/v08_mc2_test.py` 补齐 `sizeof(_OVERLAPPED) == 32`、IRP 同步回收顺序断言、`-1` 句柄拦截断言与真实 Win32 `CreateNamedPipeW` 超时集成单测。

@@ -6,14 +6,15 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SwFastPathAddin</AssemblyName>
+    <SOLIDWORKS_API_DIR Condition="'$(SOLIDWORKS_API_DIR)' == ''">C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist</SOLIDWORKS_API_DIR>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="SolidWorks.Interop.sldworks">
-      <HintPath>D:\Solidwork\SOLIDWORKS\api\redist\SolidWorks.Interop.sldworks.dll</HintPath>
+      <HintPath>$(SOLIDWORKS_API_DIR)\SolidWorks.Interop.sldworks.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="SolidWorks.Interop.swconst">
-      <HintPath>D:\Solidwork\SOLIDWORKS\api\redist\SolidWorks.Interop.swconst.dll</HintPath>
+      <HintPath>$(SOLIDWORKS_API_DIR)\SolidWorks.Interop.swconst.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>

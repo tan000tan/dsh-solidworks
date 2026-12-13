@@ -33,8 +33,8 @@ function walk(dir, out = []) {
 
 test('package.json declares the identity and the bundle patch the host needs', () => {
   assert.equal(pkg.name, 'dsh-solidworks');
-  assert.equal(pkg.version, '0.7.0');
-  assert.equal(manifest.version, '0.7.0');
+  assert.equal(pkg.version, '0.8.0');
+  assert.equal(manifest.version, '0.8.0');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.license, 'AGPL-3.0-only');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
@@ -129,7 +129,7 @@ test('manifest tool list matches the risk table exactly', () => {
 
   const counts = { read: 0, write: 0, high: 0 };
   for (const tier of Object.values(RISK_TABLE)) counts[tier] += 1;
-  assert.deepEqual(counts, { read: 25, write: 35, high: 27 });
+  assert.deepEqual(counts, { read: 26, write: 35, high: 28 });
 });
 
 test('licence and notice travel with the package', () => {
@@ -231,8 +231,9 @@ test('shipped files (docs, provenance, tests) do not leak build machine paths', 
   const lib = walk('lib');
   const bin = walk('bin');
   const vendor = walk('vendor');
+  const native = walk('native').filter((rel) => !/(^|\/)(bin|obj)(\/|$)/i.test(rel));
 
-  const targets = [...roots, ...docs, ...tests, ...scripts, ...lib, ...bin, ...vendor];
+  const targets = [...roots, ...docs, ...tests, ...scripts, ...lib, ...bin, ...vendor, ...native];
   assert.ok(targets.length >= 20, `expected target files, found ${targets.length}`);
 
   for (const rel of targets) {

@@ -423,6 +423,7 @@ class TestM3SelfHealTemplatesAndSandbox(unittest.TestCase):
             mock.patch("sw_manufacturing.create_rib_native", return_value=mock.MagicMock(Name="Rib1")),
             mock.patch("sw_manufacturing.sheet_metal_base_flange", return_value=mock.MagicMock(Name="BF1")),
             mock.patch("sw_manufacturing.sheet_metal_edge_flange", return_value=mock.MagicMock(Name="EF1")),
+            mock.patch("sw_brep.select_edge_by_semantics", return_value={"status": "ok", "selected_count": 1, "selected": [{"index": 0}]}),
         ):
             for tpl in tpls:
                 graph_dict = sw_symbolic_dfm.build_template_feature_graph(tpl["id"])

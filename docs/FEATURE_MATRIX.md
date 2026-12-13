@@ -1,9 +1,9 @@
 # Feature matrix
 
-This page lists every tool the plugin registers today: **87 MCP tools** (25 read, 35 write, 27 high risk) **+ 3 host meta-tools**. It is generated from the runtime registry and the source tree by
+This page lists every tool the plugin registers today: **89 MCP tools** (26 read, 35 write, 28 high risk) **+ 3 host meta-tools**. It is generated from the runtime registry and the source tree by
 `audit/promotion-phase/03-local-remediation/gen-feature-matrix.cjs`, so the list cannot drift from the code without the generator failing.
 
-Three DSH host meta-tools exist on top of these 87: `solidworks_status`, `solidworks_confirm`, and `solidworks_setup_runtime`. They are registered by the plugin itself, not by the MCP server. `solidworks_confirm` always fails closed with `SELF_APPROVAL_PROHIBITED`; it exists so a caller can prove it cannot self-approve.
+Three DSH host meta-tools exist on top of these 89: `solidworks_status`, `solidworks_confirm`, and `solidworks_setup_runtime`. They are registered by the plugin itself, not by the MCP server. `solidworks_confirm` always fails closed with `SELF_APPROVAL_PROHIBITED`; it exists so a caller can prove it cannot self-approve.
 
 ## How to read the status column
 
@@ -24,9 +24,9 @@ The *Real SolidWorks* column carries the full 71-tool baseline recorded in
 **1 `known-limitation`**, plus **14 distinct defects** written up with reproductions. Items updated by the **v0.3.3 targeted SolidWorks 2026 SP4.1 re-verification** (`audit/v033-targeted-l4/l4-results.json`: `solidworks_connect`, `solidworks_open_document`, `solidworks_add_component`, `solidworks_add_coincident_mate`, `solidworks_shell`, `solidworks_export_assembly_bom`) are explicitly tagged `(v0.3.3 targeted re-verified)`; all other rows retain their inherited v0.3.2 status. This is evidence of
 *reachability and behaviour on one machine*, not a guarantee of geometric correctness on other models.
 
-Risk levels come from `lib/policy.js` (`RISK_TABLE`): 25 read, 35 write, 27 high. The mode gate follows from the risk level:
+Risk levels come from `lib/policy.js` (`RISK_TABLE`): 26 read, 35 write, 28 high. The mode gate follows from the risk level:
 read tools need `read-only` or above, write tools need `standard` or above, high-risk tools need `full` and a per-call approval by the
-DSH host UI. Under the default `read-only` mode only the 25 read tools are published to the model at all.
+DSH host UI. Under the default `read-only` mode only the 26 read tools are published to the model at all.
 
 Automated-test coverage: 26 have functional test references, 19 only appear in policy/host-layer tests, 25 have no reference at all. A functional reference means
 the test file names the tool; it does not mean the test asserts real SolidWorks behaviour.
@@ -49,10 +49,11 @@ the test file names the tool; it does not mean the test asserts real SolidWorks 
 | `solidworks_inspect_hole_features` | Read B-Rep holes, compound segments, slot arcs and optional hole checks | open part | none / `expected_holes`, `position_tolerance_mm`, `diameter_tolerance_mm` | `status`, `measurements`, `position_checks`, `document` | **read** | read-only+ | policy-layer reference only (1) | `verified` (partial: D-12) | Read-only B-Rep parsing |
 | `solidworks_inspect_native_geometry` | Read body names, bounding box, volume, errors and component transforms; never saves | none (read-only) | `expected_document_path` / none | `bodies[]`, `boundingBox`, `volume`, `errors[]`, `components[]` | **read** | read-only+ | policy-layer reference only (2) | `verified` | Uses a PowerShell subprocess plus native COM |
 
-### Assembly (10)
+### Assembly (11)
 
 | Tool | What it does | Prerequisites | Parameters (required / optional) | Returns | Risk | Mode gate | Automated test | Real SolidWorks | Known limitation |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `solidworks_execute_assembly_graph` | Execute a declarative Assembly Graph IR (components, inline parts, entity mates, interference & SPADA checks) | validated Assembly Graph IR | `assembly` / `output_assembly_path`, `collect_metrics`, `close_on_finish` | `success`, `status`, `assembly_id`, `components`, `inline_parts`, `mates`, `interference`, `spec_verification`, `saved_file_path` | **high** | full + host approval | `automated-test-passed` (`v08_mc2_test.py`) | `unverified` | HIGH: writes assembly & inline parts; rolls back on failure |
 | `solidworks_interference_check` | Run interference detection on the active assembly and list every hit | open assembly with 2+ components | none / `treat_subassemblies_as_components`, `treat_coincidence_as_interference` | `status`, `interference_count`, `items`, `severity`, `manual_review_required`, `options`, `treat_subassemblies_as_components`, `treat_coincidence_as_interference`, `errors`, `path` | **read** | read-only+ | policy-layer reference only (1) | `verified` (partial: D-11) | Needs a fully loaded assembly |
 | `solidworks_add_component` | Insert an existing part or sub-assembly into the active assembly, optionally fixed | open assembly | `path` / `x_mm`, `y_mm`, `z_mm`, `config_name`, `fix_component` | `status`, `component`, `fixed`, `component_count`, `document` | **write** | standard+ | none | `verified` (v0.3.3 targeted re-verified: D-03a ownership + asm reactivation pass) | Inserts existing files only; creates no geometry |
 | `solidworks_set_component_fixed` | Fix or float assembly components matched by name substring | open assembly | `component_keyword` / `fixed` | `status`, `fixed`, `component`, `document` | **write** | standard+ | none | `blocked` — PermissionError / DEF-SEC-01 — blocked by th… | Name-substring matching can be ambiguous |

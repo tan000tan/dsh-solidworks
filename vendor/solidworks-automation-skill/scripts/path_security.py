@@ -13,6 +13,7 @@ Mirrors `lib/policy.js` so JS Policy and Python MCP/scripts enforce identical gu
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -38,7 +39,7 @@ _EXPLICIT_PATH_KEY_RE = re.compile(
     r"^(path|filepath|file_path|dir|directory|folder|root|destination|output_dir|output_path|"
     r"input_path|spec_path|source_path|step_path|replacement_path|source_model|sourcemodel|"
     r"expected_document_path|brep_evidence_path|profile_paths|file_paths|pdf_path|drawing_path|"
-    r"document_path|template_path|assembly_path|backup_dir|log_path|scene_path|save_path|"
+    r"document_path|template_path|assembly_path|part_path|output_assembly_path|backup_dir|log_path|scene_path|save_path|"
     r"drawing_template|template_candidates|templatecandidates|target_folder|targetfolder)$",
     re.IGNORECASE,
 )
@@ -318,29 +319,95 @@ def safe_ensure_parent_dir(
 
 
 _SYMBOLIC_DIM_KEY_RE = re.compile(r"(?:_m|_mm|_deg|_rad)$", re.IGNORECASE)
-_SYMBOLIC_ARITH_RE = re.compile(r'^[0-9A-Za-z_"\s\.\(\)\+\-\*/]+$')
+_SYMBOLIC_QUOTED_VAR_RE = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
+_SYMBOLIC_ALLOWED_FUNCS = frozenset({"abs", "min", "max", "round"})
+_SYMBOLIC_ALLOWED_BINOPS = (
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.Pow,
+)
+_SYMBOLIC_ALLOWED_UNARYOPS = (ast.UAdd, ast.USub)
+
+
+def _is_explicit_path_key(key: str) -> bool:
+    return bool(
+        key
+        and (
+            _EXPLICIT_PATH_KEY_RE.match(key)
+            or re.search(r"(?:^|_)(path|dir|folder|root|destination)(?:$|_)", key, re.IGNORECASE)
+            or re.search(r"(?:Path|Dir|Directory|Folder|Root|Model|Template|File|Candidates)$", key)
+        )
+    )
 
 
 def _is_symbolic_dim_expr(key: str, trimmed: str) -> bool:
-    """放行形如 '"width" / 1000.0' 的纯数值符号算术表达式，防止 '/' 除号被误判为路径。"""
+    """
+    严格 AST 校验形如 '"width" / 1000.0' 的纯数值符号算术表达式，防止 '/' 除号被误判为路径。
+    严禁 ast.Attribute 与 str 常量，要求至少包含 1 个数值常量或白名单函数调用。
+    """
     if not key or not _SYMBOLIC_DIM_KEY_RE.search(key):
+        return False
+    if len(trimmed) == 0 or len(trimmed) > 512:
         return False
     if any(tok in trimmed for tok in ("\\", "..", ":", "~", "%", "$", "//")):
         return False
     if trimmed.startswith("/") or trimmed.endswith("/"):
         return False
-    if not _SYMBOLIC_ARITH_RE.match(trimmed):
+    if _PATH_EXT_RE.search(trimmed):
         return False
-    # 必须包含引号变量引用或空格围绕的除号（排除类似 foo/bar.txt 的相对路径）
-    return ('"' in trimmed or " / " in trimmed) and not _PATH_EXT_RE.search(trimmed)
+
+    cleaned = _SYMBOLIC_QUOTED_VAR_RE.sub(r"\1", trimmed)
+    if '"' in cleaned or "'" in cleaned:
+        return False
+
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
+        return False
+
+    has_numeric_or_call = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Expression, ast.Load)):
+            continue
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, _SYMBOLIC_ALLOWED_BINOPS):
+                return False
+            continue
+        if isinstance(node, _SYMBOLIC_ALLOWED_BINOPS):
+            continue
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, _SYMBOLIC_ALLOWED_UNARYOPS):
+                return False
+            continue
+        if isinstance(node, _SYMBOLIC_ALLOWED_UNARYOPS):
+            continue
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                return False
+            has_numeric_or_call = True
+            continue
+        if isinstance(node, ast.Name):
+            continue
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _SYMBOLIC_ALLOWED_FUNCS:
+                return False
+            if node.keywords:
+                return False
+            has_numeric_or_call = True
+            continue
+        return False
+
+    return has_numeric_or_call
 
 
 def _is_path_like(key: str, val: str) -> bool:
     trimmed = val.strip()
     if not trimmed:
         return bool(key and _EXPLICIT_PATH_KEY_RE.match(key))
-    if _is_symbolic_dim_expr(key, trimmed):
-        return False
     if _BARE_NAME_KEY_RE.match(key):
         return (
             any(tok in trimmed for tok in ("/", "\\", "..", ":"))
@@ -348,17 +415,15 @@ def _is_path_like(key: str, val: str) -> bool:
             or bool(_TILDE_RE.match(trimmed))
             or bool(_WINDOWS_RESERVED_DEVICE_RE.match(trimmed))
         )
+    if _is_explicit_path_key(key):
+        return True
+    if _is_symbolic_dim_expr(key, trimmed):
+        return False
     if trimmed.lower().startswith("file:") or re.match(r"^[a-zA-Z]:", trimmed) or trimmed.startswith("\\\\") or trimmed.startswith("/"):
         return True
     if "\\" in trimmed or "/" in trimmed:
         return True
     if _ENV_VAR_RE.search(trimmed) or _TILDE_RE.match(trimmed):
-        return True
-    if key and (
-        _EXPLICIT_PATH_KEY_RE.match(key)
-        or re.search(r"(?:^|_)(path|dir|folder|root|destination)(?:$|_)", key, re.IGNORECASE)
-        or re.search(r"(?:Path|Dir|Directory|Folder|Root|Model|Template|File|Candidates)$", key)
-    ):
         return True
     if _PATH_EXT_RE.search(trimmed) and key and re.search(r"(file|model|drawing|spec|target|path|doc)", key, re.IGNORECASE):
         return True
