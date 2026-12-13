@@ -3,7 +3,7 @@
   "manifestVersion": "0.15",
   "id": "dsh-solidworks.solidworks",
   "name": "dsh-solidworks",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "license": "AGPL-3.0-only",
   "facets": {
     "host": {
@@ -52,7 +52,7 @@
       {
         "name": "dsh-solidworks:cad-policy",
         "order": 3400,
-        "summary": "SolidWorks tools are policy-gated: read-only by default; high-risk calls require interactive human approval via the DSH host UI (ctx.approval); solidworks_confirm is diagnostic-only and self-approval is disabled (SELF_APPROVAL_PROHIBITED); solidworks_status explains a broken environment."
+        "summary": "SolidWorks is policy-gated: read-only by default; high-risk calls require interactive ctx.approval (solidworks_confirm is diagnostic-only, self-approval prohibited). Prefer FeatureGraphIR (solidworks_execute_feature_graph + verification_spec) and AssemblyGraphIR (solidworks_execute_assembly_graph) for multi-feature/assembly work; call solidworks_get_window_context before Computer Use on modals; enable deferNonCoreTools on DSH 0.3.x; keep responses concise."
       }
     ],
     "x-tool-namespaces": [

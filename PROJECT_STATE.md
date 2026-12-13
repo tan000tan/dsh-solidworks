@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC2 隔离施工窗口） |
-| 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) |
-| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.7.0`（发布冻结，保持 `0.7.0`） |
-| 线上 DSH 市场已发布版本 | `v0.5.0` -> `v0.7.0` |
-| 当前微循环 | **v0.8.0-MC2（SPADA 确定性几何 TDD 验收闭环 + 装配体级 IR 引擎 + Win32 Overlapped 管道超时 + MC-1 7 项 P1/P2 清零）** |
-| 门禁状态 | `[v0.8.0-MC2 4 道离线门禁全绿（20/20 JS 213 断言 + 57/57 Python 427 用例 + doc-check 24 PASS/0 FAIL/0 SKIP + fault-injection 25/25 PASS）]` |
+| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC3 封版交付） |
+| 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) -> `v0.8.0` |
+| 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.8.0` |
+| 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0` PR 待提交 |
+| 当前微循环 | **v0.8.0-MC3（MC-2 P1/P2 清零 + 纯内存上下文限流 + SW 2026 SP4.1 D4 实机大考 + 双语门面升级 + v0.8.0 封版）** |
+| 门禁状态 | `[v0.8.0-MC3 4 道离线门禁全绿（20/20 JS 214 断言 + 57/57 Python 433 用例 + doc-check PASS + fault-injection 25/25 PASS）]` |
 
 ## 2. MC-1 关键改动指针
 
@@ -44,11 +44,11 @@
    - `P0-2`：`sw_symbolic_dfm.py:evaluate_symbolic_expression` 增设长度（512）、AST 节点数（128）与嵌套深度（24）上限，并统一捕获 `OverflowError`/`RecursionError`/`ArithmeticError`/`TypeError` 及非有限数结果转为 `ValueError`。
    - `P0-3`：`sw_symbolic_dfm.py:build_template_feature_graph("l_mounting_bracket")` 补齐 `Sketch_Vertical` + `Boss_Vertical` 垂直立板节点链路，使 `Sketch_Rib`/`Rib_Support` 形成真实 L 型支撑体。
    - `P0-4`：`sw_self_heal.py:execute_graph_with_self_healing` 与 `server.py:solidworks_execute_feature_graph` 打通 `active_model_getter` 活跃模型句柄透传及视觉评审失败后的文档关闭/残留特征逆序回滚。
-6. **保留至 MC-3 实机大考收口的 P1/P2 清单**：
-   - `P1`：SolidWorks 2026 SP4.1 实机端到端验证 5 套工业模板（含 L 型支架 `InsertRib` 方向与实体合并验证）、视觉自愈多轮真机闭环及 `sw_brep.py` 实机 `GetPersistReference3`/邻接面稳定性校准。
-   - `P1`：`native/SwFastPathAddin/` 早绑定 Named Pipe 代理与 `DSH_SW_BACKEND=auto/pipe` 实机联调回归。
-   - `P2`：视觉自愈默认调参策略对符号化方程参数的联动微调优化，以及 MC-3 正式版本号升级与发布封版。
-   - `P1/P2`（MC-2 复盘留待 MC-3 顺手收口）：`defer_save` 单轮校验写盘边界、`AssemblyGraphExecutor` 先变换后固定顺序、`save_path` 已存在覆写保护、补 `set_component_fixed` 与装配体符号公式双层放行单测。
+6. **MC-3 实机大考与收口结果**：
+   - `MC-2 P1/P2` 全数清零：单轮 `defer_save` 与 `run_visual_review`/`close_on_finish` 时序闭环、`AssemblyGraphExecutor` 先变换后固定顺序、`save_path` 覆写保护、内联零件同线程 STA 传递修复、`set_component_fixed` 与装配体符号公式双层放行单测补齐。
+   - `M2` 纯内存上下文限流：`solidworks_list_edges` 与 `solidworks_extract_brep_graph` 新增 `max_inline_bytes`（默认 `16384`，`0` 关闭截断，B-Rep 截断保持邻接子图零悬空引用）及精简 `/no-prose` `x-prompt-sections`。
+   - `D4` SolidWorks 2026 SP4.1 实机大考通过：`case4_complex_part`（`35448.8756 mm³`）、`case4_assembly`（`35626.6032 mm³`、`0` 干涉、`2` 配合）、`get_solidworks_window_context`（`cua_ready=true`）。
+   - `v0.8.0` 仍保留 `native/SwFastPathAddin/` 实机联调与模板全覆盖在后续版本跟踪，不在本轮虚构通过。
 
 ## 4. v0.8.0-MC1 关键改动指针
 

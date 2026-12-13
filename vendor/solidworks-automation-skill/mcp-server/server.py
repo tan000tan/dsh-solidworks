@@ -56,7 +56,7 @@ from enum import Enum
 
 from pathlib import Path
 
-from typing import Any, Dict, Literal, Optional, Union, get_args, get_origin
+from typing import Annotated, Any, Dict, Literal, Optional, Union, get_args, get_origin
 
 
 
@@ -1603,6 +1603,18 @@ class SolidWorksEdgeInspectionInput(BaseInput):
 
     )
 
+    max_inline_bytes: int = Field(
+
+        default=16384,
+
+        ge=0,
+
+        le=1048576,
+
+        description="Soft inline JSON byte budget (0 disables trimming).",
+
+    )
+
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1785,6 +1797,7 @@ class AssemblyGraphExecuteInput(BaseInput):
     output_assembly_path: Optional[str] = Field(default=None, description="Optional target file path to save the assembly (.SLDASM).")
     collect_metrics: bool = Field(default=True, description="Whether to collect assembly mass properties and bounding box.")
     close_on_finish: bool = Field(default=False, description="Whether to close the generated assembly document upon completion.")
+    overwrite_existing: bool = Field(default=False, description="Allow overwriting existing files at explicit component save_path.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -4809,42 +4822,93 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                 active_model_getter=_get_active_model,
                 rollback_fn=_rollback_failed_round,
                 verification_spec=params.verification_spec,
+                close_on_finish=params.close_on_finish,
             )
 
-        result = executor.execute(
+        defer_save = bool(params.verification_spec is not None and params.output_path)
+        keep_open_for_post = bool(defer_save or review_dir)
+        out: Optional[Dict[str, Any]] = None
+        try:
+            result = executor.execute(
 
-            graph_input=params.graph,
+                graph_input=params.graph,
 
-            output_part_path=params.output_path,
+                output_part_path=None if defer_save else params.output_path,
 
-            collect_metrics=params.collect_metrics,
+                collect_metrics=params.collect_metrics,
 
-            close_on_finish=params.close_on_finish,
+                close_on_finish=False if keep_open_for_post else params.close_on_finish,
 
-            preflight_dfm=params.preflight_dfm,
+                preflight_dfm=params.preflight_dfm,
 
-            apply_equations=params.apply_equations,
+                apply_equations=params.apply_equations,
 
-        )
+            )
 
-        out = result.to_dict()
-        if params.verification_spec:
-            from scripts.sw_self_heal import verify_cad_spec
-            spec_ver = verify_cad_spec(out, params.verification_spec)
-            out["spec_verification"] = spec_ver
-            if not spec_ver.get("passed"):
-                out["status"] = "verification_failed"
-        if review_dir and out.get("success"):
-            out["review_output_dir"] = review_dir
-            try:
-                from scripts.sw_review import run_review
-                _sw, active_model = _active_model_required()
-                basename = str(out.get("target_part_name") or out.get("graph_id") or "review")
-                report, report_path = run_review(active_model, review_dir, basename=basename)
-                out["visual_review"] = {"status": "ok", "report_path": str(report_path), "report": report}
-            except Exception as rev_err:
-                out["visual_review"] = {"status": "error", "error": str(rev_err)}
-        return out
+            out = result.to_dict()
+            if params.verification_spec:
+                from scripts.sw_self_heal import verify_cad_spec
+                spec_ver = verify_cad_spec(out, params.verification_spec)
+                out["spec_verification"] = spec_ver
+                if not spec_ver.get("passed"):
+                    out["status"] = "verification_failed"
+
+            spec_passed = (not params.verification_spec) or bool((out.get("spec_verification") or {}).get("passed"))
+            if out.get("success") and spec_passed:
+                target_model = getattr(executor, "last_model_doc", None)
+                if target_model is None and (defer_save or review_dir):
+                    try:
+                        _sw, target_model = _active_model_required()
+                    except Exception:
+                        target_model = None
+
+                if defer_save and params.output_path:
+                    if target_model is None:
+                        out.setdefault("diagnostics", {})["save_error"] = "no_active_model_handle"
+                    else:
+                        from scripts.sw_connect import save_document
+                        saved = save_document(target_model, params.output_path)
+                        if saved is False:
+                            out.setdefault("diagnostics", {})["save_error"] = "save_document returned False"
+                        else:
+                            out["saved_file_path"] = params.output_path
+
+                if review_dir:
+                    out["review_output_dir"] = review_dir
+                    try:
+                        from scripts.sw_review import run_review
+                        if target_model is None:
+                            _sw, target_model = _active_model_required()
+                        basename = str(out.get("target_part_name") or out.get("graph_id") or "review")
+                        report, report_path = run_review(target_model, review_dir, basename=basename)
+                        out["visual_review"] = {"status": "ok", "report_path": str(report_path), "report": report}
+                    except Exception as rev_err:
+                        out["visual_review"] = {"status": "error", "error": str(rev_err)}
+            return out
+        finally:
+            if params.close_on_finish and keep_open_for_post and isinstance(out, dict):
+                created_doc_info = out.get("created_document") or {}
+                if bool(created_doc_info.get("is_newly_created")) and not bool(out.get("rollback_occurred")):
+                    doc_title = str(created_doc_info.get("title") or "")
+                    target_model = getattr(executor, "last_model_doc", None)
+                    sw_app = getattr(executor, "_sw_app", None)
+                    try:
+                        if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
+                            doc_title = str(target_model.GetTitle() or "")
+                        if sw_app is None:
+                            try:
+                                sw_app, _ = _active_model_required()
+                            except Exception:
+                                sw_app = None
+                        if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
+                            sw_app.CloseDoc(doc_title)
+                    except Exception:
+                        pass
+                    if hasattr(executor, "last_model_doc"):
+                        try:
+                            executor.last_model_doc = None
+                        except Exception:
+                            pass
 
 
 
@@ -4876,6 +4940,7 @@ def solidworks_execute_assembly_graph_tool(params: AssemblyGraphExecuteInput) ->
             output_assembly_path=params.output_assembly_path,
             collect_metrics=params.collect_metrics,
             close_on_finish=params.close_on_finish,
+            overwrite_existing=params.overwrite_existing,
         )
 
     return _run_locked(op, params.response_format, load_automation=True, use_lock=True)
@@ -5256,6 +5321,114 @@ def _run_feature_with_edges(params, edge_spec, create_feature):
 
 
 
+def _encoded_json_bytes(payload: Dict[str, Any]) -> int:
+    """Measure UTF-8 byte length using the exact _result() indent=2 JSON serialization."""
+    return len(json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
+
+
+def _trim_list_edges_payload(payload: Dict[str, Any], max_inline_bytes: int) -> Dict[str, Any]:
+    """Enforce an in-memory JSON byte ceiling on solidworks_list_edges without writing to disk."""
+    budget = int(max_inline_bytes)
+    if budget <= 0 or _encoded_json_bytes(payload) <= budget:
+        return payload
+
+    trimmed = dict(payload)
+    trimmed["truncated"] = True
+    trimmed["inline_budget_bytes"] = budget
+
+    if trimmed.get("rejected_sample") and _encoded_json_bytes(trimmed) > budget:
+        trimmed["omitted_rejected_sample"] = len(trimmed["rejected_sample"])
+        trimmed["rejected_sample"] = []
+    if trimmed.get("errors") and _encoded_json_bytes(trimmed) > budget:
+        orig_errs = list(trimmed["errors"])
+        trimmed["errors"] = orig_errs[:3]
+        if len(orig_errs) > 3:
+            trimmed["omitted_errors"] = len(orig_errs) - 3
+
+    all_edges = list(trimmed.get("edges") or [])
+    if _encoded_json_bytes(trimmed) <= budget or not all_edges:
+        trimmed["returned_count"] = len(all_edges)
+        trimmed["omitted_edges"] = 0
+        return trimmed
+
+    lo, hi, best = 0, len(all_edges), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = dict(trimmed)
+        cand["edges"] = all_edges[:mid]
+        cand["returned_count"] = mid
+        cand["omitted_edges"] = len(all_edges) - mid
+        if _encoded_json_bytes(cand) <= budget:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    trimmed["edges"] = all_edges[:best]
+    trimmed["returned_count"] = best
+    trimmed["omitted_edges"] = len(all_edges) - best
+    return trimmed
+
+
+def _trim_brep_graph_payload(payload: Dict[str, Any], max_inline_bytes: int) -> Dict[str, Any]:
+    """Enforce an in-memory JSON byte ceiling on B-Rep graph output while keeping retained adjacency coherent."""
+    budget = int(max_inline_bytes)
+    if budget <= 0 or _encoded_json_bytes(payload) <= budget:
+        return payload
+
+    all_faces = list(payload.get("faces") or [])
+    all_edges = list(payload.get("edges") or [])
+    all_adj = list(payload.get("adjacency") or [])
+
+    surface_counts: Dict[str, int] = {}
+    for f in all_faces:
+        if isinstance(f, dict):
+            st = str(f.get("surface_type") or "other")
+            surface_counts[st] = surface_counts.get(st, 0) + 1
+    circular_edges = sum(1 for e in all_edges if isinstance(e, dict) and bool(e.get("is_circle")))
+
+    base = dict(payload)
+    base["truncated"] = True
+    base["inline_budget_bytes"] = budget
+    base["summary"] = {
+        "surface_types": surface_counts,
+        "circular_edges": circular_edges,
+        "straight_edges": len(all_edges) - circular_edges,
+    }
+
+    def _build(permille: int) -> Dict[str, Any]:
+        kf = (len(all_faces) * permille) // 1000
+        ke = (len(all_edges) * permille) // 1000
+        kept_faces = all_faces[:kf]
+        kept_edges = all_edges[:ke]
+        kept_fids = {f["face_id"] for f in kept_faces if isinstance(f, dict) and "face_id" in f}
+        kept_eids = {e["edge_id"] for e in kept_edges if isinstance(e, dict) and "edge_id" in e}
+        kept_adj = [
+            a
+            for a in all_adj
+            if isinstance(a, dict) and a.get("face_id") in kept_fids and a.get("edge_id") in kept_eids
+        ]
+        cand = dict(base)
+        cand["faces"] = kept_faces
+        cand["edges"] = kept_edges
+        cand["adjacency"] = kept_adj
+        cand["omitted_faces"] = len(all_faces) - len(kept_faces)
+        cand["omitted_edges"] = len(all_edges) - len(kept_edges)
+        cand["omitted_adjacency"] = len(all_adj) - len(kept_adj)
+        return cand
+
+    lo, hi, best_p = 0, 1000, 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _encoded_json_bytes(_build(mid)) <= budget:
+            best_p = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    return _build(best_p)
+
+
 @mcp.tool(
 
     name="solidworks_list_edges",
@@ -5366,7 +5539,7 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
 
 
 
-        return {
+        payload = {
 
             "status": "ok",
 
@@ -5387,6 +5560,8 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
             "errors": (errors + [item for descriptor in descriptors for item in descriptor.get("errors", [])])[:10],
 
         }
+
+        return _trim_list_edges_payload(payload, params.max_inline_bytes)
 
 
 
@@ -9254,12 +9429,19 @@ def solidworks_sheet_metal_flat_pattern_tool(params: _SheetMetalFlatPatternInput
 
 
 @mcp.tool(name="solidworks_extract_brep_graph", title="Extract B-Rep Topology Graph", annotations={"readOnlyHint": True, "destructiveHint": False})
-def solidworks_extract_brep_graph_tool(body_index: Optional[int] = None, response_format: str = "json") -> str:
+def solidworks_extract_brep_graph_tool(
+    body_index: Optional[int] = None,
+    response_format: str = "json",
+    max_inline_bytes: Annotated[int, Field(default=16384, ge=0, le=1048576, description="Soft inline JSON byte budget (0 disables trimming).")] = 16384,
+) -> str:
     """Extract face-edge B-Rep adjacency topology graph from active SolidWorks part."""
     from sw_brep import extract_brep_graph
     def op():
+        if int(max_inline_bytes) < 0:
+            raise ValueError("max_inline_bytes must be >= 0")
         _sw, model = _active_model_required()
-        return extract_brep_graph(model, body_index=body_index)
+        raw = extract_brep_graph(model, body_index=body_index)
+        return _trim_brep_graph_payload(raw, int(max_inline_bytes))
     return _run_locked(op, response_format)
 
 

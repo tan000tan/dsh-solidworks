@@ -426,13 +426,14 @@ def execute_graph_with_self_healing(
     active_model_getter: Optional[Callable[[], Any]] = None,
     rollback_fn: Optional[Callable[..., None]] = None,
     verification_spec: Optional[Dict[str, Any]] = None,
+    close_on_finish: bool = False,
 ) -> Dict[str, Any]:
     """
     高层自愈编排器：
     - 当 model_doc is None 时，每轮由 executor.execute(..., model_doc=None) 独立新建文档，绝不复用已关闭句柄；
       若单轮成功并保留活动文档或提供 active_model_getter，视觉评审可获取该活跃模型句柄；
     - 当提供 verification_spec 时，启用 SPADA 确定性几何 TDD 验收器，禁止在量测缺失/为 0 时伪造 1.0 体积；
-      且当 max_rounds > 1 时中间轮次不向 output_part_path 落盘，仅最终验收通过后保存；
+      且提供 output_part_path 时中间轮次不落盘，仅最终验收通过后保存；
     - 当 review_fn 或几何断言失败且单轮未自动清理时，触发回滚回调/特征清理/关闭新建失败文档后再进入下一轮；
     - 可选接入多视角视觉评审 sw_review.run_review 或外部注入 review_fn。
     """
@@ -442,7 +443,7 @@ def execute_graph_with_self_healing(
     last_exec_obj: Any = None
     last_active_model: Any = model_doc
     last_spec_verification: Optional[Dict[str, Any]] = None
-    defer_save = bool(verification_spec is not None and int(max_rounds) > 1 and output_part_path)
+    defer_save = bool(verification_spec is not None and output_part_path)
 
     def _resolve_active_model() -> Any:
         if model_doc is not None:
@@ -595,25 +596,53 @@ def execute_graph_with_self_healing(
 
         effective_review_fn = _run_sw_review
 
-    outcome = loop.run_with_healing(
-        initial_params=graph_dict,
-        execute_fn=_exec_round,
-        rollback_fn=_rollback_round,
-        adjust_fn=effective_adjust,
-        review_fn=effective_review_fn,
-        geometry_check_fn=_geometry_check if verification_spec is not None else None,
-    )
+    outcome: Dict[str, Any] = {"status": "failed", "rounds": 0, "history": []}
+    try:
+        outcome = loop.run_with_healing(
+            initial_params=graph_dict,
+            execute_fn=_exec_round,
+            rollback_fn=_rollback_round,
+            adjust_fn=effective_adjust,
+            review_fn=effective_review_fn,
+            geometry_check_fn=_geometry_check if verification_spec is not None else None,
+        )
 
-    if defer_save and outcome.get("status") in ("ok", "healed") and output_part_path:
-        target_model = last_active_model if last_active_model is not None else _resolve_active_model()
-        if target_model is not None:
-            try:
-                from .sw_connect import save_document
-            except ImportError:
-                from sw_connect import save_document
-            save_document(target_model, output_part_path)
-            last_exec_dict["saved_file_path"] = output_part_path
-            outcome["saved_file_path"] = output_part_path
+        if defer_save and outcome.get("status") in ("ok", "healed") and output_part_path:
+            target_model = last_active_model if last_active_model is not None else _resolve_active_model()
+            if target_model is not None:
+                try:
+                    from .sw_connect import save_document
+                except ImportError:
+                    from sw_connect import save_document
+                saved = save_document(target_model, output_part_path)
+                if saved is False:
+                    last_exec_dict.setdefault("diagnostics", {})["save_error"] = "save_document returned False"
+                else:
+                    last_exec_dict["saved_file_path"] = output_part_path
+                    outcome["saved_file_path"] = output_part_path
+    finally:
+        if close_on_finish and model_doc is None:
+            created_doc_info = last_exec_dict.get("created_document") or {}
+            if bool(created_doc_info.get("is_newly_created")) and not bool(last_exec_dict.get("rollback_occurred")):
+                target_model = last_active_model if last_active_model is not None else _resolve_active_model()
+                sw_app = getattr(executor, "_sw_app", None)
+                doc_title = str(created_doc_info.get("title") or "")
+                if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
+                    try:
+                        doc_title = str(target_model.GetTitle() or "")
+                    except Exception:
+                        doc_title = ""
+                if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
+                    try:
+                        sw_app.CloseDoc(doc_title)
+                    except Exception:
+                        pass
+            last_active_model = None
+            if hasattr(executor, "last_model_doc"):
+                try:
+                    executor.last_model_doc = None
+                except Exception:
+                    pass
 
     if last_spec_verification is not None:
         outcome["spec_verification"] = last_spec_verification

@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-13
+
+Upgrades the registry to **89 MCP tools + 3 host meta-tools** (92 declared tools: 26 read, 35 write, 28 high) with DSH `0.3.0-rc.1` native adaptation, SPADA deterministic geometry TDD verification, declarative Assembly Graph IR, Win32 overlapped named-pipe timeout protection, in-memory context budget trimming, and SolidWorks 2026 SP4.1 D4 flagship live proof.
+
+### Added
+- **DSH `0.3.0-rc.1` & Official Computer Use Hybrid Architecture (MC-1/MC-3)**:
+  - Added lock-free zero-COM `solidworks_get_window_context` (`READ`) returning Win32 window geometry, localized `#32770` modal dialogs, and UIPI elevation diagnostics for safe coordination with official DSH Computer Use (`cua_run_code`).
+  - Added `deferNonCoreTools` (`lib/index.js`, default `false`) with a 12-tool `CORE_EAGER_TOOLS` whitelist and automatic `deferLoading` stripping fallback on legacy hosts, plus `--format codex` TOML export in `scripts/generate_mcp_config.js`.
+  - Added pure in-memory JSON byte budget trimming (`max_inline_bytes`, default `16384`, `0` disables) on `solidworks_list_edges` and `solidworks_extract_brep_graph` (preserving coherent adjacency subgraphs with zero disk writes).
+- **Composite Sketches, 5 Advanced Features & SPADA Geometry TDD (MC-1/MC-2/MC-3)**:
+  - Extended `SKETCH_2D` (`entities`, closed `profile_points`, `sketch_fillets`) and added `REVOLVE_CUT`, `SHELL`, `MIRROR`, `DRAFT` (`InsertMultiFaceDraft` 6-arg COM signature), and `COMBINE` in `FeatureGraphIR` / `CADGraphExecutor`.
+  - Added deterministic `CADSpecVerifier` (`verify_cad_spec`) and `verification_spec` support (`min_volume_mm3`/`max_volume_mm3`, `expected_bbox_mm`, `expected_solid_bodies`, `max_interference_count`, `required_features`), eliminating fake `1.0` volume pass-through and enforcing post-pass deferred saving (`defer_save`) across both multi-round and single-round flows.
+- **Declarative Assembly Graph IR (`solidworks_execute_assembly_graph`, HIGH) (MC-2/MC-3)**:
+  - Added `AssemblyGraphIR` and `AssemblyGraphExecutor` supporting inline part generation under controlled `_asm_parts/`, entity-mapped `concentric`/`coincident`/`distance`/`parallel` mates (`add_mate5_checked` filtering `MateGroup` containers), zero-interference & SPADA checks, explicit `save_path` overwrite protection (`overwrite_existing=False`), same-thread STA worker propagation for inline parts, and strict 3-step rollback (never deleting external `part_path`).
+- **Live Proof D4 (`docs/live-proof/`)**:
+  - Verified on SolidWorks 2026 SP4.1 (`34.4.1`): D4-1 rounded/drafted/shelled/revolve-cut complex part (`35448.8756 mm³`, `[83.1445, 63.1445, 30.0] mm`, SPADA `passed=true`), D4-2 2-part inline `AssemblyGraphExecutor` (`35626.6032 mm³`, `0` interferences, `2` mates), and D4-3 `get_solidworks_window_context` (`cua_ready=true`).
+
+### Security & Hardening
+- **Dual-Layer Symbolic Dimension Sandbox (`lib/policy.js`, `path_security.py`)**: Replaced regex heuristic with a zero-dependency lexer + recursive-descent parser on JS and strict AST whitelist on Python (`_m`/`_mm`/`_deg`/`_rad` keys), enforcing empty-string path sandbox fail-closed across nested assembly payloads.
+- **Win32 Overlapped Named Pipe I/O (`sw_backend.py`)**: Replaced blocking pipe reads with `ctypes` Overlapped I/O + `CancelIoEx` + synchronous `GetOverlappedResult(..., True)` IRP reclamation and unified invalid handle checks.
+
+### Fixed
+- `sw_self_heal.py` & `server.py`: Fixed single-round `defer_save`, `run_visual_review` + `close_on_finish` execution order (`execute -> save -> review -> CloseDoc`), and document-leak prevention on `verification_failed`.
+- `cad_graph_executor.py`: Fixed `AssemblyGraphExecutor` component rotation order (`Unfix -> Transform -> Fix` when `angle_x_deg != 0`), explicit `save_path` overwrite guard, and same-thread STA worker delegation for inline parts (`SW_DOCUMENT_STATE_UNAVAILABLE`).
+
 ## [0.7.0] - 2026-12-12
 
 Upgrades the registry to **87 MCP tools + 3 host meta-tools** (90 declared tools: 25 read, 35 write, 27 high) and completes the MC-1/MC-2/MC-3 real-hardware validation and release milestone on **SolidWorks 2026 SP4.1 (`34.4.1`)**.

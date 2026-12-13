@@ -340,6 +340,7 @@ class AssemblyGraphIR(BaseModel):
     components: List[AssemblyComponentSpec] = Field(..., min_length=1, description="零部件列表")
     mates: List[AssemblyMateSpec] = Field(default_factory=list, description="配合关系列表")
     require_zero_interference: bool = Field(default=True, description="是否强制要求零干涉")
+    overwrite_existing: bool = Field(default=False, description="是否允许覆盖已存在的显式 save_path 内联零件文件")
     verification_spec: Optional[Dict[str, Any]] = Field(default=None, description="可选 SPADA 确定性几何验收规格")
 
     @model_validator(mode="after")

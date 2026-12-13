@@ -1,4 +1,4 @@
-[![Release](https://img.shields.io/badge/version-0.7.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
+[![Release](https://img.shields.io/badge/version-0.8.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-green.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg)](docs/INSTALL.zh.md)
 [![SolidWorks: 2026 tested](https://img.shields.io/badge/SolidWorks-2026%20tested-brightgreen.svg)](docs/verification.zh.md)
@@ -10,7 +10,7 @@
 - 插件包：`dsh-solidworks`，AGPL-3.0-only
 - 执行引擎：`solidworks-automation-skill` Python MCP 服务器（MIT，内嵌于 `vendor/`，见 `NOTICE`）
 - 英文文档：[README.md](./README.md)
-- **实机 Live Proof（SolidWorks 2026 SP4.1）**：[docs/live-proof/README.zh.md](docs/live-proof/README.zh.md) —— 钣金安装支架（`28575.72 mm³`、展开 DXF）与多零件轴系装配体（`49392.54 mm³`、0 干涉、2D 工程图 PDF）
+- **实机 Live Proof（SolidWorks 2026 SP4.1）**：[docs/live-proof/README.zh.md](docs/live-proof/README.zh.md) —— 钣金安装支架（`28575.72 mm³`、DXF）、三零件轴系装配体（`49392.54 mm³`、0 干涉、PDF）、L 型支架与法兰座（`21250.0 mm³` / `64795.35 mm³`），以及 **v0.8.0 复杂腔体零件与内联装配体**（`35448.88 mm³` SPADA 验收通过 + `35626.60 mm³`、`0` 干涉）
 
 | 钣金安装支架 (D1) | 多零件轴系装配体 (D2) |
 | :---: | :---: |
@@ -27,21 +27,46 @@
 - **不是宏录制器**：每个动作都是一次显式的 MCP 工具调用，参数由调用方给出。
 - **没有在所有 SolidWorks 版本上验证过**：见[当前状态](#当前状态)与 [docs/verification.zh.md](docs/verification.zh.md)。
 
+## v0.8.0 旗舰架构亮点
+
+### 1. DSH 0.3.0-rc.1 原生适配与低上下文税
+
+- **`deferNonCoreTools` 按需延迟加载（`lib/index.js`）**：默认保持 `12` 个核心常驻白名单项（`CORE_EAGER_TOOLS`）即时加载，对 DSH 0.3.0+ 宿主为其余 `77` 个延迟加载项附加 `deferLoading: true`，在旧版宿主拒收未知字段时自动剥离重试降级。
+- **纯内存上下文预算限流（`max_inline_bytes`）**：`solidworks_list_edges` 与 `solidworks_extract_brep_graph` 强制执行纯内存 UTF-8 JSON 字节上限（默认 `16384`，传 `0` 关闭），零磁盘写入，超限时输出结构化统计摘要、`truncated: true`、`omitted_*` 计数与引用 100% 自洽的 B-Rep 保留子图。
+- **Codex TOML 配置导出**：`npm run mcp-config -- --format codex` 在原有 JSON 之外支持直接生成标准 Codex `[mcp_servers.solidworks]` TOML 片段。
+
+### 2. API + DSH 官方 Computer Use 混合架构
+
+- **无锁零 COM 窗口探测**：`solidworks_get_window_context`（`READ`）纯 Win32 采集 `SLDWORKS.exe` 主窗口坐标、活动文档标题、中文 `#32770` 模态弹窗列表与 UIPI 提权风险，完全不抢占 `_sw_lock` 也不触发 COM。
+- **与官方 Computer Use 协同救场**：专为配合 `@deepseek-ai/dsh-cua-windows`（`dsh --profile cua-mcp`、`cua_run_code`）设计，弹窗排查或桌面交互无缝协同，绝不侵占宿主唯一 `ctx.computerUse` 槽位。
+
+### 3. 复杂零件与多零件装配体 IR + SPADA 几何 TDD 闭环
+
+- **复合草图与 5 类高级特征**：`SKETCH_2D` 支持多图元 `entities`、闭合 `profile_points` 与 `sketch_fillets`；`CADGraphExecutor` 支持 `REVOLVE_CUT`、`SHELL`、`MIRROR`、`DRAFT`（`InsertMultiFaceDraft`）与 `COMBINE`，并由 JS/Python 双层 AST/递归下降符号尺寸沙箱（`_m`/`_mm`/`_deg`/`_rad`）防护。
+- **声明式装配体级 IR（`solidworks_execute_assembly_graph`）**：在受控 `_asm_parts/` 目录内联构建子零件（含显式 `save_path` 覆写保护），按 `Unfix -> Transform -> Fix` 顺序施放并旋转组件，通过 `MateGroup` 差分校验的 `concentric`/`coincident`/`distance`/`parallel` 配合完成装配，叠加零干涉检测与严格三步回滚。
+- **SPADA 确定性几何 TDD 验收（`verification_spec`）**：校验 `min_volume_mm3`/`max_volume_mm3`、`expected_bbox_mm`、`expected_solid_bodies`、`max_interference_count` 与 `required_features`，几何断言未通过前禁止写盘（`defer_save`），并在 `close_on_finish=true` 时可靠关闭新建文档。
+
+### 4. SolidWorks 2026 SP4.1 D4 实机硬资产预览
+
+| 复杂拔模/抽壳/旋转切除腔体零件 (D4-1) | 双内联衬套与销轴装配体 IR (D4-2) |
+| :---: | :---: |
+| ![复杂腔体零件](docs/live-proof/case4_complex_part_iso.png) | ![双内联衬套装配体](docs/live-proof/case4_assembly_iso.png) |
+
 ## 能做什么
 
 | 领域 | 已提供的工具能力 |
 | :--- | :--- |
-| 零件建模 | 新建文档、草图、拉伸、旋转、圆角、倒角、抽壳、线性/圆周阵列、镜像、孔特征 |
-| 装配体 | 打开文档、添加并固定零部件、重合/距离/同轴配合、干涉检查 |
-| 工程图与导出 | 生成工程图、审阅工程图、导出当前文档、批量导出、装配体 BOM、打包 |
-| 检查 | 质量属性、包围盒、边线、原生几何检查、配置、运动算例检查 |
-| 尺寸与属性 | 识别尺寸、尺寸影响分析、安全改尺寸、自定义属性、单位 |
-| 复核流程 | 当前文档复核、排除已复核实体、STEP 导入、零部件替换 |
-| 诊断 | 环境体检、插件状态、工具清单、策略与权限诊断 |
+| 零件建模 | 新建文档、复合草图、拉伸、旋转/旋转切除、圆角、倒角、抽壳、拔模、组合、阵列、镜像、孔特征 |
+| 装配体 | 声明式装配体 IR（`solidworks_execute_assembly_graph`）、添加并固定零部件、重合/距离/同轴配合、干涉检查 |
+| 工程图与导出 | 生成工程图、审阅工程图、导出当前文档、批量导出、装配体 BOM、打包、STEP/DXF |
+| 检查 | 质量属性、包围盒、限流边线列表、B-Rep 拓扑图、STEP 特征识别、配置、无锁窗口上下文 |
+| 尺寸与属性 | 识别尺寸、尺寸影响分析、安全改尺寸、`EquationMgr` 全局变量方程、自定义属性、单位 |
+| 复核与验收 | SPADA `verification_spec`、多视角 `solidworks_review_active`、排除已复核实体、自愈特征图闭环 |
+| 诊断 | 环境体检、插件状态、工具清单、策略与审计诊断、Win32 Overlapped 管道后端 |
 
 当前经 MCP 注册 **89 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。逐个工具的状态——已实现、已注册、自动化测试通过、真实 SolidWorks 通过、尚未验证——见 [docs/FEATURE_MATRIX.zh.md](docs/FEATURE_MATRIX.zh.md)。
 
-上面的能力列表并不是同等成熟。沿用自 v0.3.2 的 71 工具全量真机走查基线里，**v0.3.2 基线共 71 项，其中 33 项 `verified`（其中 7 项只验证了主路径）、13 项 `failed`、24 项 `blocked`**（缺前置条件，例如无 Motion 许可、目标不是 ActiveDoc）。在 v0.6.0 针对 SolidWorks 2026 SP4.1 的定向真机复测中，**D-01（冷启动门禁与 `connect`）、D-02（`open_document` 切换 `ActiveDoc`）、D-03a/D-03b（装配组件归属与跨进程账本）、D-04（`shell` `VT_VOID`）、D-05（`list_edges`）、D-06（`chamfer`）、D-07（`pattern`）、D-08（`solidworks_add_coincident_mate` 装饰器）、D-10（`export_active` PDF 导出）、D-11（`interference_check` 空装配体）、以及 D-12（尺寸 `ICE` 映射）** 均已实机复测通过；**D-09、D-13（`pack_and_go`）与 `solidworks_revolve` 明确延后至 v0.6.0 处理**。依赖某个工具前先看矩阵里的 `Real SolidWorks` 列；返回成功只说明调用跑到结束，不代表几何一定正确。
+上面的能力列表并不是同等成熟。沿用自 v0.3.2 的 71 工具全量真机走查基线里，**v0.3.2 基线共 71 项，其中 33 项 `verified`（其中 7 项只验证了主路径）、13 项 `failed`、24 项 `blocked`**（缺前置条件，例如无 Motion 许可、目标不是 ActiveDoc）。随后在 SolidWorks 2026 SP4.1 上的定向复测与实机大考验证了 D-01..D-12、D1–D3 全链路以及 **v0.8.0 D4 旗舰套件**（`35448.8756 mm³` 复杂零件、`35626.6032 mm³` 零干涉装配体、`cua_ready=true`）；`D-13`（`pack_and_go` 复杂外部引用）与 Motion/FEA 求解器仍未完整实机闭环。依赖某个工具前先看 [docs/verification.zh.md](docs/verification.zh.md)，返回成功只说明调用跑到结束，不代表未覆盖路径的几何一定正确。
 
 ## 运行要求
 
@@ -49,7 +74,7 @@
 | :--- | :--- |
 | 操作系统 | Windows 10 或 Windows 11，64 位 |
 | SolidWorks | 桌面版已安装、至少手动启动过一次、许可证已激活 |
-| DeepSeek Harness | `>=0.1.7-rc.2` |
+| DeepSeek Harness | `>=0.1.7-rc.2`（支持 DSH `0.3.0-rc.1` `deferNonCoreTools` 与 CUA 协同） |
 | Node.js | `>=22.12` |
 | Python | 3.10+ 64 位，或使用 DSH 自带的 Python 运行时 |
 
@@ -89,15 +114,15 @@ npm run doctor
 
 | 项目 | 状态 |
 | :--- | :--- |
-| 当前版本 | **v0.7.0**（`package.json`，89 个 MCP 工具 + 3 个宿主元工具；v0.8.0-MC2 新增 SPADA 几何验收器、装配体 IR 引擎 `solidworks_execute_assembly_graph`、Win32 Overlapped 管道超时与 MC-1 P1/P2 清零） |
-| DSH 插件目录 | 当前线上目录指向 **v0.3.2**（PR #16343 于 2026-11-17 合并）；v0.6.0 目录更新 PR 待发布后提交 |
-| 真机验证 | Windows 11 x64 + SolidWorks 2026 SP4.1：含 v0.6.0 实机复测项与沿用 v0.3.2 全量基线，见 [docs/verification.zh.md](docs/verification.zh.md) |
+| 当前版本 | **v0.8.0**（`package.json`，89 个 MCP 工具 + 3 个宿主元工具；SPADA `CADSpecVerifier`、装配体 IR 引擎、`deferNonCoreTools`、`solidworks_get_window_context`、纯内存限流、Win32 Overlapped 管道超时） |
+| DSH 插件目录 | 投稿清单已对齐 **v0.8.0**（`docs/submission/tan000tan__dsh-solidworks.yml`）；线上目录随最新 PR 合入同步 |
+| 真机验证 | Windows 11 x64 + SolidWorks 2026 SP4.1：含 v0.8.0 D4 旗舰套件、D1–D3 实机证据与 v0.3.2 全量基线，见 [docs/verification.zh.md](docs/verification.zh.md) |
 | Other SolidWorks versions (unverified) | **未验证**——仅为标称兼容，代码中无版本门控 |
-| 自动化测试 | `npm run test:all`：213 项断言，覆盖 20 个套件，另有 57 个 Python 套件；具体见 [docs/verification.zh.md](docs/verification.zh.md) |
-| 工程图 / DFM / FEA / 运动 | 已注册工具，但真机验证深度不如零件建模 |
+| 自动化测试 | `npm run test:all`：214 项断言，覆盖 20 个套件，另有 57 个 Python 套件（433 个用例）；具体见 [docs/verification.zh.md](docs/verification.zh.md) |
+| 工程图 / DFM / FEA / 运动 | 已注册工具，但真机验证深度不如零件与装配建模 |
 | Mock 覆盖 | fake-COM 层只覆盖策略、schema 与错误路径，不代表真实 SolidWorks 行为 |
 
-关于这张表有两点要说明：在 v0.6.0 Release 与目录 PR 正式发布前，DSH 插件目录页仍指向 v0.3.2 且展示旧版 README；自动化测试的数字描述的是测试套件，不是 CAD 工具——测试通过只代表插件自身代码按设计运行，不代表某次 SolidWorks 操作一定成功。
+关于这张表有两点要说明：自动化测试通过代表插件自身代码对着桩与不变量按设计运行，不代表任意 SolidWorks 几何操作必然成功；`native/SwFastPathAddin/` C# 早绑定命名管道加速仍属可选组件，尚未与真实 COM 端到端闭环（默认后端仍为 `com`）。
 
 ## 已知限制
 
@@ -106,10 +131,10 @@ npm run doctor
 - 默认 `read-only`，所以新装好之后在改模式之前不能建模。
 - 影子备份只覆盖改尺寸路径，不是每次几何修改都备份。
 - 重建、出图这类长操作可能超过单次调用超时（默认 300 秒），需要重试。
-- SolidWorks 的模态对话框会阻塞 COM 调用；插件会快速失败而不是一直挂住，但弹窗仍需你手动关掉。
+- SolidWorks 的模态对话框会阻塞 COM 调用；插件会快速失败并暴露 `solidworks_get_window_context` 辅助定位，但弹窗仍需操作员或 Computer Use 关闭。
 - 教育版、学生版、网络许可版未做系统测试。
-- 默认 `read-only` 发布的 19 项并不是同等健康：真机走查里 9 个是干净的 `verified`，3 个 `verified（部分）`，3 个 `failed`，4 个因前置不满足无法执行（blocked）。
-- 返回成功不代表未覆盖路径的几何必然正确；`D-09`（`schema_version` 兼容）、`D-13`（`pack_and_go`）与 `solidworks_revolve` 已明确延后至 v0.6.0。
+- 默认 `read-only` 发布的 26 项在 v0.3.2 历史基线里并非同等健康：部分历史检查工具在缺少前置条件时仍记为 `blocked` 或 `failed`。
+- `sheet_metal_edge_flange`（`InsertSheetMetalEdgeFlange2`）在 SolidWorks 2026 SP4.1 晚期绑定 COM 下语义选边可成功但特征调用返回 `None`；`D-13`（`solidworks_pack_and_go`）复杂外部引用遍历仍受 COM 限制。
 
 ## 文档
 

@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -48,6 +49,50 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _sanitize_text(text: str, work_dir: Path) -> str:
+    """彻底脱敏：移除本机盘符绝对路径、仓库路径、临时目录与当前用户名，确保零泄露。"""
+    s = str(text)
+    replacements = [
+        (str(work_dir), "<WORK_DIR>"),
+        (str(work_dir).replace("\\", "/"), "<WORK_DIR>"),
+        (str(REPO_ROOT), "<WORKSPACE>"),
+        (str(REPO_ROOT).replace("\\", "/"), "<WORKSPACE>"),
+    ]
+    user_home = os.path.expanduser("~")
+    if user_home and user_home != "~":
+        replacements.append((user_home, "<USER_HOME>"))
+        replacements.append((user_home.replace("\\", "/"), "<USER_HOME>"))
+    for raw, token in replacements:
+        if raw:
+            s = s.replace(raw, token)
+    s = re.sub(r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\"'\s\]]+", "<USER_HOME>", s, flags=re.IGNORECASE)
+    s = re.sub(r"[A-Za-z]:[\\/]+[^\s\"'\]]*SLDWORKS\.EXE", "<SOLIDWORKS_EXE>", s, flags=re.IGNORECASE)
+    s = re.sub(r"[A-Za-z]:[\\/]+Agent[^\s\"'\]]*", "<WORKSPACE>", s, flags=re.IGNORECASE)
+    s = re.sub(r"[A-Za-z]:[\\/]+Solidwork[^\s\"'\]]*", "<SW_DIR>", s, flags=re.IGNORECASE)
+    return s
+
+
+def _sanitize_trace_value(obj, work_dir: Path):
+    """递归清洗 trace 字典/列表中的任意路径与本机用户名。"""
+    if isinstance(obj, dict):
+        return {k: _sanitize_trace_value(v, work_dir) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_trace_value(v, work_dir) for v in obj]
+    if isinstance(obj, str):
+        return _sanitize_text(obj, work_dir)
+    return obj
+
+
+def _sanitize_step_file(step_path: Path, work_dir: Path) -> None:
+    """核查并清洗 STEP 文件头/实体中的任何本机路径或用户名。"""
+    if not step_path.is_file():
+        return
+    raw = step_path.read_text(encoding="utf-8", errors="replace")
+    cleaned = _sanitize_text(raw, work_dir)
+    if cleaned != raw:
+        step_path.write_text(cleaned, encoding="utf-8")
 
 
 def _export_iso_png(model, out_png: Path) -> int:
@@ -377,26 +422,343 @@ def run_d3_mc3_flagship_suite(sw, tpl_part: str, work_dir: Path) -> dict:
     }
 
 
+def run_d4_v080_flagship_suite(sw, tpl_part: str, tpl_asm: str, work_dir: Path) -> dict:
+    """D4：v0.8.0 MC-3 旗舰实机大考（复合草图 + 拔模/抽壳/旋转切除 + SPADA 验收 + AssemblyGraphIR + 无锁窗口上下文）。"""
+    import cad_graph_executor
+    import sw_export
+    import sw_process
+    import sw_self_heal
+
+    t0 = time.perf_counter()
+    trace = []
+    inline_worker = type("_InlineWorker", (), {"execute": staticmethod(lambda fn: fn())})()
+
+    # D4-1：复合草图（profile_points + sketch_fillets）+ DRAFT + SHELL + REVOLVE_CUT + SPADA verification_spec
+    part_graph = {
+        "graph_id": "d4_complex_housing",
+        "target_part_name": "D4_Complex_Housing",
+        "nodes": {
+            "sk_base": {
+                "type": "sketch_2d",
+                "name": "Sketch_Base_Rounded",
+                "parameters": {
+                    "plane": "Front Plane",
+                    "profile_points": [
+                        [-0.04, -0.03],
+                        [0.04, -0.03],
+                        [0.04, 0.03],
+                        [-0.04, 0.03],
+                    ],
+                    "closed": True,
+                    "sketch_fillets": [
+                        {"x_m": -0.04, "y_m": -0.03, "radius_mm": 5.0},
+                        {"x_m": 0.04, "y_m": -0.03, "radius_mm": 5.0},
+                        {"x_m": 0.04, "y_m": 0.03, "radius_mm": 5.0},
+                        {"x_m": -0.04, "y_m": 0.03, "radius_mm": 5.0},
+                    ],
+                },
+            },
+            "boss_base": {
+                "type": "extrude_boss",
+                "name": "Boss_Housing",
+                "depends_on": ["sk_base"],
+                "parameters": {"depth_m": 0.030, "direction": False, "merge": True},
+            },
+            "draft_walls": {
+                "type": "draft",
+                "name": "Draft_Outer",
+                "depends_on": ["boss_base"],
+                "parameters": {
+                    "angle_deg": 3.0,
+                    "flip_dir": False,
+                    "prop_type": 1,
+                    "neutral_face_semantics": {"surface_type": "plane", "normal_dir": [0, 0, -1]},
+                    "draft_face_semantics": [
+                        {"surface_type": "plane", "normal_dir": [1, 0, 0]},
+                    ],
+                },
+            },
+            "shell_cavity": {
+                "type": "shell",
+                "name": "Shell_Housing",
+                "depends_on": ["draft_walls"],
+                "parameters": {
+                    "thickness_mm": 3.0,
+                    "outward": False,
+                    "face_semantics": {"surface_type": "plane", "normal_dir": [0, 0, 1]},
+                },
+            },
+            "sk_rev_cut": {
+                "type": "sketch_2d",
+                "name": "Sketch_Rev_Bore",
+                "depends_on": ["shell_cavity"],
+                "parameters": {
+                    "plane": "Top Plane",
+                    "entities": [
+                        {"type": "centerline", "x1_m": 0.0, "y1_m": 0.0, "x2_m": 0.0, "y2_m": -0.03},
+                        {"type": "line", "x1_m": 0.0, "y1_m": 0.0, "x2_m": 0.010, "y2_m": 0.0},
+                        {"type": "line", "x1_m": 0.010, "y1_m": 0.0, "x2_m": 0.010, "y2_m": -0.0015},
+                        {"type": "line", "x1_m": 0.010, "y1_m": -0.0015, "x2_m": 0.006, "y2_m": -0.0015},
+                        {"type": "line", "x1_m": 0.006, "y1_m": -0.0015, "x2_m": 0.006, "y2_m": -0.005},
+                        {"type": "line", "x1_m": 0.006, "y1_m": -0.005, "x2_m": 0.0, "y2_m": -0.005},
+                        {"type": "line", "x1_m": 0.0, "y1_m": -0.005, "x2_m": 0.0, "y2_m": 0.0},
+                    ],
+                },
+            },
+            "rev_cut_bore": {
+                "type": "revolve_cut",
+                "name": "Revolve_Cut_Bore",
+                "depends_on": ["sk_rev_cut"],
+                "parameters": {"angle_rad": 2.0 * math.pi},
+            },
+        },
+    }
+    part_spec = {
+        "min_volume_mm3": 15000.0,
+        "max_volume_mm3": 65000.0,
+        "expected_bbox_mm": [80.0, 60.0, 30.0],
+        "bbox_tolerance_mm": 5.0,
+        "expected_solid_bodies": 1,
+        "required_features": ["Boss_Housing", "Draft_Outer", "Shell_Housing", "Revolve_Cut_Bore"],
+    }
+
+    part_executor = cad_graph_executor.CADGraphExecutor(
+        sta_worker=inline_worker, sw_app=sw, enable_task_context=True, auto_rollback_on_failure=True
+    )
+    part_out_path = work_dir / "case4_complex_part.SLDPRT"
+    part_res = part_executor.execute(
+        part_graph,
+        output_part_path=None,
+        collect_metrics=True,
+        close_on_finish=False,
+        preflight_dfm=True,
+        apply_equations=True,
+    )
+    part_dict = part_res.to_dict()
+    part_spec_ver = sw_self_heal.verify_cad_spec(part_dict, part_spec)
+    if not part_dict.get("success") or not part_spec_ver.get("passed"):
+        raise RuntimeError(
+            f"D4-1 复杂零件构建或 SPADA 验收失败: success={part_dict.get('success')}, "
+            f"diag={part_dict.get('diagnostics')}, spec={part_spec_ver}"
+        )
+
+    part_doc = part_executor.last_model_doc or sw.ActiveDoc
+    part_doc.SaveAs3(str(part_out_path), 0, 1)
+    register_owned_document(str(part_out_path))
+    part_png = LIVE_PROOF_DIR / "case4_complex_part_iso.png"
+    part_png_bytes = _export_iso_png(part_doc, part_png)
+    part_step = LIVE_PROOF_DIR / "case4_complex_part.step"
+    sw_export.export_to_step(part_doc, str(part_step))
+    _sanitize_step_file(part_step, work_dir)
+    part_step_bytes = part_step.stat().st_size if part_step.is_file() else 0
+
+    part_vol = round(float((part_dict.get("mass_properties") or {}).get("volume_mm3", 0.0)), 4)
+    part_bbox = [round(float(x), 4) for x in ((part_dict.get("bounding_box") or {}).get("size_mm") or [])]
+
+    # D4-3：在零件打开状态下执行无锁零 COM 窗口上下文探测
+    win_ctx = sw_process.get_solidworks_window_context()
+    win_ctx_sanitized = _sanitize_trace_value(win_ctx, work_dir)
+    sw.CloseAllDocuments(True)
+
+    trace.append({
+        "subcase": "D4-1_complex_part",
+        "status": part_dict.get("status"),
+        "created_features": part_dict.get("created_features"),
+        "volume_mm3": part_vol,
+        "bbox_mm": part_bbox,
+        "solid_body_count": (part_dict.get("diagnostics") or {}).get("solid_body_count"),
+        "spec_verification": part_spec_ver,
+        "png_output": "case4_complex_part_iso.png",
+        "png_bytes": part_png_bytes,
+        "step_output": "case4_complex_part.step",
+        "step_bytes": part_step_bytes,
+    })
+
+    # D4-2：AssemblyGraphExecutor 2 内联零件 + 同心/重合配合 + 零干涉
+    asm_ir = {
+        "assembly_id": "d4_bushing_pin_asm",
+        "components": [
+            {
+                "id": "bushing_flange",
+                "fixed": True,
+                "x_mm": 0.0,
+                "y_mm": 0.0,
+                "z_mm": 0.0,
+                "inline_graph": {
+                    "graph_id": "d4_bushing",
+                    "target_part_name": "D4_Bushing",
+                    "nodes": {
+                        "sk_ring": {
+                            "type": "sketch_2d",
+                            "name": "Sketch_Bushing",
+                            "parameters": {
+                                "plane": "Front Plane",
+                                "entities": [
+                                    {"type": "circle", "cx_m": 0.0, "cy_m": 0.0, "radius_m": 0.025},
+                                    {"type": "circle", "cx_m": 0.0, "cy_m": 0.0, "radius_m": 0.010},
+                                ],
+                            },
+                        },
+                        "boss_bushing": {
+                            "type": "extrude_boss",
+                            "name": "Boss_Bushing",
+                            "depends_on": ["sk_ring"],
+                            "parameters": {"depth_m": 0.016, "midplane": True},
+                        },
+                    },
+                },
+            },
+            {
+                "id": "stepped_pin",
+                "fixed": False,
+                "x_mm": 60.0,
+                "y_mm": 0.0,
+                "z_mm": 0.0,
+                "inline_graph": {
+                    "graph_id": "d4_pin",
+                    "target_part_name": "D4_Pin",
+                    "nodes": {
+                        "sk_pin": {
+                            "type": "sketch_2d",
+                            "name": "Sketch_Pin",
+                            "parameters": {
+                                "plane": "Front Plane",
+                                "shape": "circle",
+                                "cx_m": 0.0,
+                                "cy_m": 0.0,
+                                "radius_m": 0.0099,
+                            },
+                        },
+                        "boss_pin": {
+                            "type": "extrude_boss",
+                            "name": "Boss_Pin",
+                            "depends_on": ["sk_pin"],
+                            "parameters": {"depth_m": 0.030, "midplane": True},
+                        },
+                    },
+                },
+            },
+        ],
+        "mates": [
+            {
+                "id": "mate_conc",
+                "mate_type": "concentric",
+                "component_a": "bushing_flange",
+                "component_b": "stepped_pin",
+                "name": "D4_Concentric",
+            },
+            {
+                "id": "mate_coin",
+                "mate_type": "coincident",
+                "component_a": "bushing_flange",
+                "component_b": "stepped_pin",
+                "entity_a": "Front Plane",
+                "entity_b": "Front Plane",
+                "name": "D4_Coincident_Front",
+            },
+        ],
+        "require_zero_interference": True,
+        "verification_spec": {
+            "min_volume_mm3": 30000.0,
+            "max_volume_mm3": 45000.0,
+            "max_interference_count": 0,
+        },
+    }
+
+    asm_out_path = work_dir / "case4_assembly.SLDASM"
+    asm_executor = cad_graph_executor.AssemblyGraphExecutor(sw_app=sw, sta_worker=inline_worker)
+    asm_res = asm_executor.execute(
+        asm_ir,
+        output_assembly_path=str(asm_out_path),
+        collect_metrics=True,
+        close_on_finish=False,
+    )
+    if not asm_res.get("success"):
+        raise RuntimeError(f"D4-2 装配体 IR 执行失败: {asm_res}")
+
+    asm_png = LIVE_PROOF_DIR / "case4_assembly_iso.png"
+    asm_png_bytes = _export_iso_png(sw.ActiveDoc, asm_png)
+    sw.CloseAllDocuments(True)
+
+    asm_vol = round(float((asm_res.get("mass_properties") or {}).get("volume_mm3", 0.0)), 4)
+    asm_interf = int((asm_res.get("interference") or {}).get("interference_count", -1))
+    trace.append({
+        "subcase": "D4-2_assembly_graph_ir",
+        "status": asm_res.get("status"),
+        "components": _sanitize_trace_value(asm_res.get("components"), work_dir),
+        "mates": asm_res.get("mates"),
+        "interference_count": asm_interf,
+        "assembly_volume_mm3": asm_vol,
+        "spec_verification": asm_res.get("spec_verification"),
+        "png_output": "case4_assembly_iso.png",
+        "png_bytes": asm_png_bytes,
+    })
+    trace.append({
+        "subcase": "D4-3_window_context",
+        "window_context": win_ctx_sanitized,
+    })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return _sanitize_trace_value(
+        {
+            "case": "D4_v080_flagship_suite",
+            "complex_part_volume_mm3": part_vol,
+            "complex_part_bbox_mm": part_bbox,
+            "complex_part_features": part_dict.get("created_features"),
+            "complex_part_spec_passed": bool(part_spec_ver.get("passed")),
+            "complex_part_png_bytes": part_png_bytes,
+            "complex_part_step_bytes": part_step_bytes,
+            "assembly_volume_mm3": asm_vol,
+            "assembly_interference_count": asm_interf,
+            "assembly_mates_created": len([m for m in (asm_res.get("mates") or []) if m.get("created")]),
+            "assembly_spec_passed": bool((asm_res.get("spec_verification") or {}).get("passed")),
+            "assembly_png_bytes": asm_png_bytes,
+            "window_context": {
+                "status": win_ctx_sanitized.get("status"),
+                "running": win_ctx_sanitized.get("running"),
+                "year": win_ctx_sanitized.get("year"),
+                "responding": win_ctx_sanitized.get("responding"),
+                "has_modal_dialog": win_ctx_sanitized.get("has_modal_dialog"),
+                "elevation_state": win_ctx_sanitized.get("elevation_state"),
+                "uipi_blocked": win_ctx_sanitized.get("uipi_blocked"),
+                "cua_ready": win_ctx_sanitized.get("cua_ready"),
+                "exe_path": win_ctx_sanitized.get("exe_path"),
+                "window_title": win_ctx_sanitized.get("window_title"),
+            },
+            "elapsed_ms": elapsed_ms,
+            "trace": trace,
+        },
+        work_dir,
+    )
+
+
 def main() -> None:
     only_d3 = "--only-d3" in sys.argv
+    only_d4 = "--only-d4" in sys.argv
+    run_all = not (only_d3 or only_d4)
     with tempfile.TemporaryDirectory(prefix="sw_live_proof_") as td:
         work_dir = Path(td)
         os.environ["DSH_ALLOWED_ROOTS"] = json.dumps([str(LIVE_PROOF_DIR), str(work_dir)])
         os.environ["DSH_SW_GUARD_PATH"] = str(work_dir / "sw-guard.json")
+        os.environ["DSH_OWNED_LEDGER_PATH"] = str(work_dir / "owned-docs.json")
         sw = win32com.client.Dispatch("SldWorks.Application")
         sw.Visible = True
         tpl_part = sw.GetUserPreferenceStringValue(8)
         tpl_asm = sw.GetUserPreferenceStringValue(9)
         tpl_drw = sw.GetUserPreferenceStringValue(10)
 
-        d1 = d2 = d3 = None
+        d1 = d2 = d3 = d4 = None
         try:
-            if not only_d3:
+            if run_all:
                 d1 = run_d1_sheet_metal_bracket(sw, tpl_part, work_dir)
                 sw.CloseAllDocuments(True)
                 d2 = run_d2_shaft_assembly(sw, tpl_part, tpl_asm, tpl_drw, work_dir)
                 sw.CloseAllDocuments(True)
-            d3 = run_d3_mc3_flagship_suite(sw, tpl_part, work_dir)
+            if run_all or only_d3:
+                d3 = run_d3_mc3_flagship_suite(sw, tpl_part, work_dir)
+                sw.CloseAllDocuments(True)
+            if run_all or only_d4:
+                d4 = run_d4_v080_flagship_suite(sw, tpl_part, tpl_asm, work_dir)
         finally:
             try:
                 sw.CloseAllDocuments(True)
@@ -412,7 +774,14 @@ def main() -> None:
         (LIVE_PROOF_DIR / "case2_trace.json").write_text(json.dumps(d2, indent=2, ensure_ascii=False), encoding="utf-8")
     else:
         d2 = json.loads((LIVE_PROOF_DIR / "case2_trace.json").read_text(encoding="utf-8"))
-    (LIVE_PROOF_DIR / "case3_trace.json").write_text(json.dumps(d3, indent=2, ensure_ascii=False), encoding="utf-8")
+    if d3 is not None:
+        (LIVE_PROOF_DIR / "case3_trace.json").write_text(json.dumps(d3, indent=2, ensure_ascii=False), encoding="utf-8")
+    else:
+        d3 = json.loads((LIVE_PROOF_DIR / "case3_trace.json").read_text(encoding="utf-8"))
+    if d4 is not None:
+        (LIVE_PROOF_DIR / "case4_trace.json").write_text(json.dumps(d4, indent=2, ensure_ascii=False), encoding="utf-8")
+    else:
+        d4 = json.loads((LIVE_PROOF_DIR / "case4_trace.json").read_text(encoding="utf-8"))
 
     artifacts = {}
     for fname in [
@@ -423,6 +792,9 @@ def main() -> None:
         "case2_drawing.pdf",
         "case3_l_bracket_iso.png",
         "case3_flange.step",
+        "case4_complex_part_iso.png",
+        "case4_complex_part.step",
+        "case4_assembly_iso.png",
     ]:
         p = LIVE_PROOF_DIR / fname
         artifacts[fname] = {"bytes": p.stat().st_size, "sha256": _sha256(p)} if p.is_file() else {"bytes": 0, "sha256": ""}
@@ -441,6 +813,18 @@ def main() -> None:
                 "equations_final_count": d3["equations_final_count"],
                 "self_heal_visual_loop_status": d3["self_heal_visual_loop_status"],
                 "elapsed_ms": d3["elapsed_ms"],
+            },
+            {
+                "id": "D4",
+                "complex_part_volume_mm3": d4["complex_part_volume_mm3"],
+                "complex_part_bbox_mm": d4["complex_part_bbox_mm"],
+                "complex_part_spec_passed": d4["complex_part_spec_passed"],
+                "assembly_volume_mm3": d4["assembly_volume_mm3"],
+                "assembly_interference_count": d4["assembly_interference_count"],
+                "assembly_mates_created": d4["assembly_mates_created"],
+                "assembly_spec_passed": d4["assembly_spec_passed"],
+                "window_context_cua_ready": d4["window_context"]["cua_ready"],
+                "elapsed_ms": d4["elapsed_ms"],
             },
         ],
         "artifacts": artifacts,

@@ -900,9 +900,13 @@ class CADGraphExecutor:
                     if "x_m" in sf and "y_m" in sf:
                         try:
                             model.ClearSelection2(True)
-                            model.Extension.SelectByID2(
-                                "", "SKETCHPOINT", float(sf["x_m"]), float(sf["y_m"]), 0.0, False, 0, _callout_variant(), 0
+                            sel_ok = bool(
+                                model.Extension.SelectByID2(
+                                    "", "SKETCHPOINT", float(sf["x_m"]), float(sf["y_m"]), 0.0, False, 0, _callout_variant(), 0
+                                )
                             )
+                            if not sel_ok:
+                                logger.warning(f"sketch_fillets 选点未命中草图点: ({sf['x_m']}, {sf['y_m']})")
                         except Exception as sel_err:
                             logger.warning(f"sketch_fillets 选点异常: {sel_err}")
                     model.SketchManager.CreateFillet(r_m, 1)
@@ -1568,8 +1572,12 @@ class AssemblyGraphExecutor:
         output_assembly_path: Optional[str] = None,
         collect_metrics: bool = True,
         close_on_finish: bool = False,
+        overwrite_existing: Optional[bool] = None,
     ) -> Dict[str, Any]:
         ir_asm = compile_assembly_graph_from_dict(assembly_input)
+        effective_overwrite = bool(
+            ir_asm.overwrite_existing if overwrite_existing is None else overwrite_existing
+        )
         if output_assembly_path is not None:
             try:
                 from .path_security import require_allowed_path, validate_path_against_allowed_roots
@@ -1590,6 +1598,7 @@ class AssemblyGraphExecutor:
                     output_assembly_path=output_assembly_path,
                     collect_metrics=collect_metrics,
                     close_on_finish=close_on_finish,
+                    overwrite_existing=effective_overwrite,
                 )
             )
         return self._execute_internal(
@@ -1597,6 +1606,7 @@ class AssemblyGraphExecutor:
             output_assembly_path=output_assembly_path,
             collect_metrics=collect_metrics,
             close_on_finish=close_on_finish,
+            overwrite_existing=effective_overwrite,
         )
 
     def _execute_internal(
@@ -1605,6 +1615,7 @@ class AssemblyGraphExecutor:
         output_assembly_path: Optional[str],
         collect_metrics: bool,
         close_on_finish: bool,
+        overwrite_existing: bool = False,
     ) -> Dict[str, Any]:
         try:
             from . import sw_assembly
@@ -1649,11 +1660,16 @@ class AssemblyGraphExecutor:
                     continue
 
                 target_part = self._resolve_inline_part_path(comp, output_assembly_path)
+                if getattr(comp, "save_path", None) and os.path.exists(target_part) and not overwrite_existing:
+                    raise FileExistsError(
+                        f"组件 '{comp.id}' 的显式 save_path 已存在且 overwrite_existing=False: {target_part}"
+                    )
                 Path(target_part).parent.mkdir(parents=True, exist_ok=True)
                 existed_before = os.path.exists(target_part)
 
+                same_thread_worker = type("_SameThreadWorker", (), {"execute": staticmethod(lambda fn: fn())})()
                 part_exec = CADGraphExecutor(
-                    sta_worker=None,
+                    sta_worker=same_thread_worker,
                     sw_app=sw,
                     enable_task_context=True,
                     auto_rollback_on_failure=True,
@@ -1713,8 +1729,8 @@ class AssemblyGraphExecutor:
                     raise RuntimeError(f"插入组件 '{comp.id}' ({part_file}) 失败: add_component 返回 None")
 
                 comp_map[comp.id] = comp_obj
-                sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=bool(comp.fixed))
                 if float(comp.angle_x_deg) != 0.0:
+                    sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=False)
                     sw_assembly.apply_component_transform_x(
                         comp_obj,
                         x_m,
@@ -1722,6 +1738,10 @@ class AssemblyGraphExecutor:
                         z_m,
                         angle_rad=math.radians(float(comp.angle_x_deg)),
                     )
+                    if bool(comp.fixed):
+                        sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=True)
+                else:
+                    sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=bool(comp.fixed))
                 inserted_components[comp.id] = {
                     "name": get_com_member(comp_obj, "Name2", default=comp.id),
                     "part_path": part_file,

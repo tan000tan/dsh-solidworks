@@ -1,16 +1,16 @@
 # 验证记录
 
-这一页记录 **v0.5.0**（定向真机复测、运行时一键部署、跨进程归属账本与离线全量回归）以及沿用自 **v0.3.2**（71 工具全量真机基线）的实际验证情况、运行环境以及尚未验证的范围。
-每一条都能对应到一个可复现的命令；下文严格区分 **v0.5.0 定向复测项** 与 **沿用 v0.3.2 全量历史基线**。
+这一页记录 **v0.8.0**（D4 旗舰真机验证、离线全量回归与安全加固）以及沿用自 **v0.3.2**（71 工具全量真机基线）的实际验证情况、运行环境以及尚未验证的范围。
+每一条都能对应到一个可复现的命令；下文严格区分 **v0.8.0 / v0.7.0 / v0.5.0 定向实机项** 与 **沿用 v0.3.2 全量历史基线**。
 写着 *未验证* 的条目，请当成"能力未知"，而不要当成"可用"。
 
 插件注册 **89 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。工具总数由 `tests/package.test.js` 对着 `lib/policy.js` 的
 `RISK_TABLE` 断言，因此这一页不会和代码脱节。
 
-- 验证日期：2026-11-26（v0.5.0 定向 L4 与离线回归；v0.3.2 全量 L4 基线采集于 2026-11-18）
-- 插件版本：0.5.0（`package.json`，分支 `feat/v0.5.0` → `main`）
-- 平台：Windows 11 x64，Node.js v24.21.0，DSH 0.1.7-rc.2
-- 本轮使用的 Python：本机 64 位 Python 3.13（`mcp`、`pywin32`、`comtypes`、`pydantic`、`jsonschema`）；v0.3.2 基线使用 DSH 自带运行时 3.12.14
+- 验证日期：2026-12-13（v0.8.0 D4 旗舰 L4 与离线回归；v0.3.2 全量 L4 基线采集于 2026-11-18）
+- 插件版本：0.8.0（`package.json`，分支 `feat/v0.8.0` → `main`）
+- 平台：Windows 11 x64，Node.js v24.21.0，兼容 DSH >=0.1.7-rc.2 / 0.3.0-rc.1
+- 本轮使用的 Python：本机 64 位 Python 3.12（`mcp`、`pywin32`、`pydantic`、`jsonschema`、`Pillow`）；v0.3.2 基线使用 DSH 自带运行时 3.12.14
 - SolidWorks：2026 SP04.1，COM 版本 34.4.1
 
 下文验证分级：**L1** 环境，**L2** MCP 服务，**L3** DSH 宿主，**L4** 真实 SolidWorks。
@@ -23,7 +23,7 @@
 | L2 MCP 服务（握手、工具列表、Schema、错误处理） | PASS | §3，`npm run test:all` |
 | L3 DSH 宿主（bundle 加载、工具发布、只读门禁） | 加载与门禁 PASS；GUI 审批未走 | §3，`tests/cordis_activation_test.mjs`、`tests/r5-…` |
 | L4 真实 SolidWorks | v0.3.2 全量基线：71/71 个工具都被触达（**33 个 `verified`（其中 7 个只是 partial）**、13 个 `failed`、24 个 `blocked`、1 个 `known-limitation`、14 条缺陷）；v0.5.0 定向复测：D-01、D-02、D-03a/D-03b、D-04、D-05、D-06、D-07、D-08、D-10、D-11、D-12 在 SW 2026 SP4.1 实机 PASS；D-09、D-13、`solidworks_revolve` 延后至 v0.5.0 | §4、§4.4 |
-| 离线自动化套件 | PASS —— 20 个顶层套件，204 项断言；45 个 Python 套件，341 个用例 | §3 |
+| 离线自动化套件 | PASS —— 20 个顶层套件，214 项断言；57 个 Python 套件，433 个用例 | §3 |
 | Other SolidWorks versions (unverified) | **未验证** | §5 |
 
 ## 2. L1 —— 环境
@@ -49,7 +49,7 @@
 
 | 套件 | 断言数 | 覆盖内容 |
 | :--- | ---: | :--- |
-| `tests/policy.test.js` | 32 | 风险表、模式门禁、审批绑定、拒绝路径 |
+| `tests/policy.test.js` | 33 | 风险表、模式门禁、审批绑定、拒绝路径 |
 | `tests/mcp.test.js` | 17 | MCP 握手、工具注册、Schema 形状 |
 | `tests/schema.test.js` | 26 | 已注册工具的输入/输出 Schema 一致性 |
 | `tests/package.test.js` | 12 | 打包内容、文档与产品口径一致、路径泄露与来源守卫 |
@@ -59,7 +59,7 @@
 | `tests/audit_outcome.test.js` | 8 | 接受 / 拒绝 / 失败三类调用的审计记录 |
 | `tests/dsh_adapter_scripts.test.js` | 8 | profile patch 合并（保留用户键）、Bundle 模式守卫、注销范围 |
 
-运行器口径：**合计 **213 项断言**，20 个顶层套件** —— 上面 9 个 `*.test.js` 套件、10 个
+运行器口径：**合计 **214 项断言**，20 个顶层套件** —— 上面 9 个 `*.test.js` 套件、10 个
 `*.mjs` 套件（`approval_security_adversarial_test.mjs`、`cordis_activation_test.mjs`、
 `cordis_service_registration_test.mjs`、`d02_d12_d13_config_and_discovery_test.mjs`、
 `r1_r5_security_matrix_test.mjs`、`runtime_isolation_test.mjs`、
@@ -67,7 +67,7 @@
 `phase3_productization_test.js`、`release-swarm`），以及一个聚合套件（`python-all`），
 它负责跑下面的 Python 套件。
 
-Python 套件（`scripts/run_all_python_tests.py`）：**57 个套件、427 个 unittest 用例、
+Python 套件（`scripts/run_all_python_tests.py`）：**57 个套件、433 个 unittest 用例、
 0 skipped、0 failed**。它们覆盖 vendored 引擎的纯逻辑路径、路径安全、job 状态机、尺寸链路、
 工具注册表完整性（`tests/tool_registry_integrity_test.py`，装饰器绑错函数就会失败）、v0.3.3 缺陷回归守卫（`tests/v033_remediation_test.py`）以及
 fake-COM 层。这里通过只意味着 *Python 代码按规格对假对象工作*，不构成对 SolidWorks 的证据。

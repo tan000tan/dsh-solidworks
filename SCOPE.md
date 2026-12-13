@@ -1,8 +1,8 @@
-# SCOPE.md — v0.7.0 施工边界与 Non-Goals
+# SCOPE.md — v0.8.0 施工边界与 Non-Goals
 
-## 1. v0.7.0 总体定位
+## 1. v0.8.0 总体定位
 
-`v0.7.0` 旨在将 `v0.6.0` 中尚未完成真接线与实机闭环的基础安全能力、拓扑/DFM/自愈能力收敛为**可验证、有真接线、零空壳**的生产可用版本，按 **MC-1 → MC-2 → MC-3** 三个受控微循环逐步推进。
+`v0.8.0` 在 `v0.7.0` 的基础上按 **MC-1 → MC-2 → MC-3** 三个受控微循环推进：完成 DSH `0.3.0-rc.1`（`deferNonCoreTools`、官方 Computer Use 混合协同、`--format codex`）适配、SPADA 确定性几何 TDD 验收闭环、声明式装配体级 IR 引擎、Win32 Overlapped 管道超时加固及 SolidWorks 2026 SP4.1 D4 旗舰实机验证封版。
 
 ## 2. MC-1 明确 In-Scope
 

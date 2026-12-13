@@ -1,4 +1,4 @@
-[![Release](https://img.shields.io/badge/version-0.7.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
+[![Release](https://img.shields.io/badge/version-0.8.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-green.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg)](INSTALL.md)
 [![SolidWorks: 2026 tested](https://img.shields.io/badge/SolidWorks-2026%20tested-brightgreen.svg)](docs/verification.md)
@@ -10,7 +10,7 @@
 - Plugin package: `dsh-solidworks`, AGPL-3.0-only
 - Execution engine: `solidworks-automation-skill` Python MCP server (MIT, vendored under `vendor/`, see `NOTICE`)
 - Chinese documentation: [README.zh.md](./README.zh.md)
-- **Live Proof (SolidWorks 2026 SP4.1)**: [docs/live-proof/README.md](docs/live-proof/README.md) — Sheet Metal Bracket (`28575.72 mm³`, DXF) & 3-Part Shaft Assembly (`49392.54 mm³`, 0 interferences, 2D Drawing PDF)
+- **Live Proof (SolidWorks 2026 SP4.1)**: [docs/live-proof/README.md](docs/live-proof/README.md) — Sheet Metal Bracket (`28575.72 mm³`, DXF), 3-Part Shaft Assembly (`49392.54 mm³`, 0 interferences, PDF), L-Bracket & Flange (`21250.0 mm³` / `64795.35 mm³`), and **v0.8.0 Complex Housing & Inline Bushing Assembly** (`35448.88 mm³` SPADA-verified + `35626.60 mm³`, `0` interferences)
 
 | Sheet Metal Bracket (D1) | Multi-Part Shaft Assembly (D2) |
 | :---: | :---: |
@@ -24,24 +24,49 @@
 
 - It is **local only**: the server runs on your Windows machine and controls the SolidWorks instance on that machine. No cloud CAD service is involved.
 - It is **not a CAD replacement**: it calls the same SolidWorks operations a script would call, with the same limits.
-- It is **not a macro recorder**: every action is an explicit MCP tool call with explicit arguments.
+- It is **not macro recording**: every action is an explicit MCP tool call with explicit arguments.
 - It is **not verified on every SolidWorks release** — see [Current status](#current-status) and [docs/verification.md](docs/verification.md).
+
+## v0.8.0 Flagship Architecture
+
+### 1. DSH 0.3.0-rc.1 Native Adaptation & Context Budget
+
+- **`deferNonCoreTools` lazy loading (`lib/index.js`)**: Keeps `12` core eager tools (`CORE_EAGER_TOOLS`) loaded upfront while attaching `deferLoading: true` to the remaining `77` deferred items on DSH 0.3.0+ hosts, automatically stripping `deferLoading` on legacy hosts that reject unknown tool fields.
+- **In-memory context budget (`max_inline_bytes`)**: `solidworks_list_edges` and `solidworks_extract_brep_graph` enforce an in-memory UTF-8 JSON byte limit (default `16384`, `0` disables) with zero disk side effects, emitting structured summaries, `truncated: true`, `omitted_*` counts, and consistent retained B-Rep subgraphs.
+- **Codex TOML config export**: `npm run mcp-config -- --format codex` emits ready-to-paste Codex `[mcp_servers.solidworks]` TOML alongside JSON config output.
+
+### 2. Hybrid API + Official DSH Computer Use Architecture
+
+- **Zero-COM lock-free window probe**: `solidworks_get_window_context` (`READ`) inspects Win32 `SLDWORKS.exe` window coordinates, active document title, localized `#32770` modal dialogs, and UIPI elevation mismatches without acquiring `_sw_lock` or calling COM.
+- **Cooperative Computer Use handoff**: Designed to pair with `@deepseek-ai/dsh-cua-windows` (`dsh --profile cua-mcp`, `cua_run_code`) for modal dismissal or desktop UI fallback without occupying the host's single `ctx.computerUse` slot.
+
+### 3. Complex Part & Assembly Graph IR + SPADA Geometry TDD
+
+- **Composite sketches & 5 advanced features**: `SKETCH_2D` supports multi-primitive `entities`, closed `profile_points`, and `sketch_fillets`; `CADGraphExecutor` dispatches `REVOLVE_CUT`, `SHELL`, `MIRROR`, `DRAFT` (`InsertMultiFaceDraft`), and `COMBINE`, protected by a dual-layer AST / recursive-descent symbolic dimension sandbox (`_m`/`_mm`/`_deg`/`_rad`).
+- **Declarative Assembly Graph IR (`solidworks_execute_assembly_graph`)**: Builds inline parts under controlled `_asm_parts/` with explicit `save_path` overwrite protection, inserts components with `Unfix -> Transform -> Fix` ordering, applies entity-mapped `concentric`/`coincident`/`distance`/`parallel` mates verified by `MateGroup` delta checks, and runs zero-interference + strict 3-step rollback.
+- **SPADA deterministic geometry verification (`verification_spec`)**: Validates `min_volume_mm3`/`max_volume_mm3`, `expected_bbox_mm`, `expected_solid_bodies`, `max_interference_count`, and `required_features`, deferring disk persistence (`defer_save`) until geometry assertions pass and closing newly created documents cleanly under `close_on_finish=true`.
+
+### 4. SolidWorks 2026 SP4.1 D4 Live Proof
+
+| Complex Draft/Shell/Revolve-Cut Part (D4-1) | Inline Bushing & Pin Assembly IR (D4-2) |
+| :---: | :---: |
+| ![Complex Housing Part](docs/live-proof/case4_complex_part_iso.png) | ![Inline Bushing Assembly](docs/live-proof/case4_assembly_iso.png) |
 
 ## What you can do
 
 | Area | What is available |
 | :--- | :--- |
-| Part modelling | Documents, sketches, extrude, revolve, fillet, chamfer, shell, linear/circular pattern, mirror, holes |
-| Assemblies | Open documents, add and fix components, coincident/distance/concentric mates, interference check |
-| Drawings and export | Generate drawing, review drawing, export active document, batch export, assembly BOM, pack and go |
-| Inspection | Mass properties, bounding box, edges, native geometry inspection, configurations, motion study inspection |
-| Dimensions and metadata | Identify dimensions, dimension impact analysis, safe dimension modification, custom properties, units |
-| Review workflows | Active-document review, reviewed-body exclusion, STEP import, component replacement |
-| Diagnostics | Environment health check, plugin status, tool catalogue, policy and permission diagnostics |
+| Part modelling | Documents, composite sketches, extrude, revolve/revolve-cut, fillet, chamfer, shell, draft, combine, pattern, mirror, holes |
+| Assemblies | Declarative Assembly Graph IR (`solidworks_execute_assembly_graph`), add/fix components, coincident/distance/concentric mates, interference check |
+| Drawings and export | Generate drawing, review drawing, export active document, batch export, assembly BOM, pack and go, STEP/DXF |
+| Inspection | Mass properties, bounding box, budgeted edge listing, B-Rep topology graph, STEP feature recognition, configurations, window context |
+| Dimensions and metadata | Identify dimensions, dimension impact analysis, safe dimension modification, `EquationMgr` equations, custom properties, units |
+| Review & verification | SPADA `verification_spec`, multi-view `solidworks_review_active`, reviewed-body exclusion, self-healing feature graph loop |
+| Diagnostics | Environment health check, plugin status, tool catalogue, policy/audit diagnostics, Win32 Overlapped pipe backend |
 
 The registry currently exposes **89 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). Per-tool status — implemented, registered, covered by automated tests, covered on real SolidWorks, or unverified — is listed in [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md).
 
-The results are uneven, and the areas above are not equally proven. In the full-matrix real-hardware baseline inherited from v0.3.2, **33 of 71 baseline entries were verified (7 only on their main path), 13 failed and 24 were blocked** by a missing precondition such as a Motion licence or an `ActiveDoc`. In v0.6.0 targeted re-verification on SolidWorks 2026 SP4.1, **D-01 (`connect` / CLI cold-start), D-02 (`open_document` `ActiveDoc` switching), D-03a/D-03b (assembly component ownership + cross-process ledger), D-04 (`shell` `VT_VOID`), D-05 (`list_edges`), D-06 (`chamfer`), D-07 (`pattern`), D-08 (`solidworks_add_coincident_mate` decorator), D-10 (`export_active` PDF), D-11 (`interference_check` empty assembly), and D-12 (dimension `ICE` mapping)** passed on real hardware; **D-09, D-13 (`pack_and_go`), and `solidworks_revolve` remain deferred to v0.6.0**. Check the `Real SolidWorks` column before relying on a tool, and treat a successful response as evidence that the call ran, not that the geometry is correct.
+The results are uneven, and the areas above are not equally proven. In the full-matrix real-hardware baseline inherited from v0.3.2, **33 of 71 baseline entries were verified (7 only on their main path), 13 failed and 24 were blocked** by a missing precondition such as a Motion licence or an `ActiveDoc`. Subsequent targeted runs on SolidWorks 2026 SP4.1 verified D-01..D-12, D1–D3 suites, and the **v0.8.0 D4 flagship suite** (`35448.8756 mm³` complex part, `35626.6032 mm³` 0-interference assembly, `cua_ready=true`); `D-13` (`pack_and_go` complex external references) and Motion/FEA backends remain unverified in full. Check [docs/verification.md](docs/verification.md) before relying on a tool, and treat a successful response as evidence that the call ran, not that unverified geometry is guaranteed.
 
 ## Requirements
 
@@ -49,7 +74,7 @@ The results are uneven, and the areas above are not equally proven. In the full-
 | :--- | :--- |
 | Operating system | Windows 10 or Windows 11, 64-bit |
 | SolidWorks | Desktop installation, launched manually at least once, licence activated |
-| DeepSeek Harness | `>=0.1.7-rc.2` |
+| DeepSeek Harness | `>=0.1.7-rc.2` (DSH `0.3.0-rc.1` supported for `deferNonCoreTools` & CUA pairing) |
 | Node.js | `>=22.12` |
 | Python | 3.10+ 64-bit, or the Python runtime bundled with DSH |
 
@@ -89,15 +114,15 @@ Full prerequisites, what setup creates, how to verify success, and how to uninst
 
 | Item | Status |
 | :--- | :--- |
-| Current release | **v0.7.0** (`package.json`, 89 MCP tools + 3 host meta-tools; v0.8.0-MC2 adds SPADA `CADSpecVerifier`, `AssemblyGraphIR` executor `solidworks_execute_assembly_graph`, Win32 overlapped pipe timeout, and MC-1 P1/P2 polish) |
-| DSH plugin catalogue | Entry currently serves **v0.3.2** (PR #16343 merged 2026-11-17); v0.6.0 update PR pending release approval |
-| Real SolidWorks verification | Windows 11 x64 + SolidWorks 2026 SP4.1: v0.6.0 real hardware verification + v0.3.2 full-matrix baseline in [docs/verification.md](docs/verification.md) |
+| Current release | **v0.8.0** (`package.json`, 89 MCP tools + 3 host meta-tools; SPADA `CADSpecVerifier`, `AssemblyGraphIR` executor, `deferNonCoreTools`, `solidworks_get_window_context`, in-memory context budget, Win32 Overlapped pipe timeout) |
+| DSH plugin catalogue | Submission manifest tracks **v0.8.0** (`docs/submission/tan000tan__dsh-solidworks.yml`); live catalogue reflects the latest merged PR |
+| Real SolidWorks verification | Windows 11 x64 + SolidWorks 2026 SP4.1: v0.8.0 D4 flagship suite + D1–D3 live proofs + v0.3.2 full-matrix baseline in [docs/verification.md](docs/verification.md) |
 | Other SolidWorks versions (unverified) | **Not verified** — claimed compatibility only, no version gate in code |
-| Automated tests | `npm run test:all`: 213 assertions across 20 suites, plus 57 Python suites; see [docs/verification.md](docs/verification.md) |
-| Drawings / DFM / FEA / motion | Registered tools that have not been exercised on real hardware to the same depth as part modelling |
+| Automated tests | `npm run test:all`: 214 assertions across 20 suites, plus 57 Python suites (433 cases); see [docs/verification.md](docs/verification.md) |
+| Drawings / DFM / FEA / motion | Registered tools that have not been exercised on real hardware to the same depth as part and assembly modelling |
 | Mock-only coverage | The fake-COM layer covers policy, schema and error paths, not real SolidWorks behaviour |
 
-Two caveats about that table. Until the v0.6.0 release asset and catalogue PR are published, the DSH catalogue continues to serve v0.3.2 and its rendered README lags this file. And the automated numbers describe the test suite, not the CAD tools: passing tests means the plugin's own code behaves as designed, not that a given SolidWorks operation succeeds.
+Two caveats about that table. Passing automated tests means the plugin's own code behaves as designed against stubs and invariants, not that an arbitrary SolidWorks geometry operation will succeed. And `native/SwFastPathAddin/` early-bound named-pipe C# acceleration remains optional and unverified end-to-end against live COM (`com` remains the default backend).
 
 ## Known limitations
 
@@ -106,10 +131,10 @@ Two caveats about that table. Until the v0.6.0 release asset and catalogue PR ar
 - `read-only` is the default, so a new installation cannot model anything until you change the mode.
 - Shadow backups cover the dimension-modification path, not every geometry edit.
 - Long-running rebuilds and drawings can exceed the per-call timeout (default 300 s) and must be retried.
-- SolidWorks modal dialogs block COM calls; the plugin fast-fails instead of hanging, but the user must still dismiss the dialog.
+- SolidWorks modal dialogs block COM calls; the plugin fast-fails instead of hanging and exposes `solidworks_get_window_context` for diagnosis, but the user or Computer Use must dismiss the dialog.
 - Educational, student and network-licence editions are not systematically tested.
-- The default `read-only` tool set is not uniformly healthy: of the 26 read-only tools published by default, 9 are clean `verified`, 3 are `verified (partial)`, 3 `failed` and 4 could not be exercised (blocked) in the real-hardware pass.
-- A successful response is not a correctness guarantee for unverified paths; `D-09` (`schema_version`), `D-13` (`pack_and_go`), and `solidworks_revolve` remain deferred to v0.6.0.
+- The default `read-only` tool set is not uniformly healthy across the v0.3.2 baseline: of the 26 read-only tools published by default, some legacy inspection items remain `blocked` or `failed` when preconditions are missing.
+- `sheet_metal_edge_flange` (`InsertSheetMetalEdgeFlange2`) returns `None` under SolidWorks 2026 SP4.1 late-binding COM despite semantic edge selection succeeding; `D-13` (`solidworks_pack_and_go`) external reference traversal remains a known COM limitation.
 
 ## Documentation
 

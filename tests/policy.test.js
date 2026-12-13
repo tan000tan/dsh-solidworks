@@ -559,3 +559,52 @@ test('v0.8.0-MC2: assembly graph HIGH tier, empty-string path sandbox, and CORE_
   assert.equal(CORE_EAGER_TOOLS.has('solidworks_approve'), false);
   assert.equal(CORE_EAGER_TOOLS.has('solidworks_policy'), false);
 });
+
+test('v0.8.0-MC3: assembly inline_graph allows symbolic formulas and blocks traversal escapes', () => {
+  const sandbox = os.tmpdir();
+  const policy = new Policy({ mode: 'full', allowedRoots: [sandbox] });
+  const asmOk = {
+    assembly: {
+      assembly_id: 'asm_sym',
+      components: [
+        {
+          id: 'c1',
+          inline_graph: {
+            equations: { width: 80.0 },
+            nodes: {
+              sk: {
+                type: 'sketch_2d',
+                name: 'Sk1',
+                parameters: { shape: 'rectangle', width_m: '"width" / 1000.0', height_m: '"width" * 0.5 / 1000.0' },
+              },
+            },
+          },
+        },
+      ],
+      mates: [],
+    },
+    output_assembly_path: path.join(sandbox, 'sym_asm.SLDASM'),
+  };
+  policy.grant('solidworks_execute_assembly_graph', asmOk);
+  const okRes = policy.evaluate('solidworks_execute_assembly_graph', asmOk, { sessionCwd: sandbox });
+  assert.equal(okRes.allowed, true);
+  assert.equal(okRes.rewrittenArgs.assembly.components[0].inline_graph.nodes.sk.parameters.width_m, '"width" / 1000.0');
+
+  const asmBad = {
+    assembly: {
+      assembly_id: 'asm_bad_sym',
+      components: [
+        {
+          id: 'c1',
+          inline_graph: {
+            nodes: { sk: { type: 'sketch_2d', name: 'Sk1', parameters: { width_m: '../etc/passwd' } } },
+          },
+        },
+      ],
+      mates: [],
+    },
+  };
+  const badRes = policy.evaluate('solidworks_execute_assembly_graph', asmBad, { sessionCwd: sandbox });
+  assert.equal(badRes.allowed, false);
+  assert.equal(badRes.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+});

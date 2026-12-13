@@ -21,6 +21,22 @@
       "equations_final_count": 4,
       "self_heal_visual_loop_status": "ok",
       "elapsed_ms": 122859.55
+    },
+    {
+      "id": "D4",
+      "complex_part_volume_mm3": 35448.8756,
+      "complex_part_bbox_mm": [
+        83.1445,
+        63.1445,
+        30.0
+      ],
+      "complex_part_spec_passed": true,
+      "assembly_volume_mm3": 35626.6032,
+      "assembly_interference_count": 0,
+      "assembly_mates_created": 2,
+      "assembly_spec_passed": true,
+      "window_context_cua_ready": true,
+      "elapsed_ms": 35666.69
     }
   ],
   "artifacts": {
@@ -51,6 +67,18 @@
     "case3_flange.step": {
       "bytes": 17071,
       "sha256": "0882585f2e26477641fb00a7ed6d787fa1eb081344f7d1e7dd2b03247f7756eb"
+    },
+    "case4_complex_part_iso.png": {
+      "bytes": 213707,
+      "sha256": "5f08596caf554bc04979dff4e68b40f8ab8b15bcc189c16487d2ebcbbfd03a81"
+    },
+    "case4_complex_part.step": {
+      "bytes": 57666,
+      "sha256": "24d3ceec9b1b526a690d712aca89c3bdcb8d5be42374d1622b89e5701c9e42e8"
+    },
+    "case4_assembly_iso.png": {
+      "bytes": 227919,
+      "sha256": "500fa10050ee9811bc93d9428a79884ed56abf3cd5f5a701d20091907663bea5"
     }
   }
 }
