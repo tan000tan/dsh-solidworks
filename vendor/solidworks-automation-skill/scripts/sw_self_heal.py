@@ -5,6 +5,181 @@ import copy
 from typing import Any, Callable, Dict, List, Optional
 
 
+def _format_spec_failure_error(spec_res: Dict[str, Any]) -> str:
+    failed = list(spec_res.get("failed_assertions") or [])
+    if failed:
+        parts = []
+        for item in failed:
+            if isinstance(item, dict):
+                code = str(item.get("code") or "SPEC_ASSERTION_FAILED")
+                msg = str(item.get("message") or code)
+                parts.append(f"[{code}] {msg}")
+        if parts:
+            return "; ".join(parts)
+    return str(spec_res.get("error") or "geometry_spec_failed")
+
+
+def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    SPADA 确定性几何 TDD 验收器（纯确定性函数，无 LLM/随机性）。
+
+    支持校验：
+    - min_volume_mm3 / max_volume_mm3
+    - expected_bbox_mm (+ bbox_tolerance_mm 默认 0.5)
+    - expected_solid_bodies
+    - max_interference_count
+    - required_features
+    """
+    exec_data = dict(execution_dict or {})
+    spec_data = dict(spec or {})
+
+    mp = exec_data.get("mass_properties") or {}
+    bbox = exec_data.get("bounding_box") or {}
+    diag = exec_data.get("diagnostics") or {}
+    interf = exec_data.get("interference") or {}
+    created_features = list(exec_data.get("created_features") or [])
+    succeeded_nodes = list(exec_data.get("succeeded_nodes") or [])
+
+    raw_vol = mp.get("volume_mm3")
+    vol_mm3: Optional[float] = None
+    if raw_vol is not None:
+        try:
+            vol_mm3 = float(raw_vol)
+        except (TypeError, ValueError):
+            vol_mm3 = None
+
+    bbox_size = bbox.get("size_mm")
+    solid_body_count = diag.get("solid_body_count", exec_data.get("solid_body_count"))
+    interference_count = interf.get("interference_count")
+
+    failed_assertions: List[Dict[str, Any]] = []
+
+    def _fail(code: str, message: str, expected: Any, actual: Any) -> None:
+        failed_assertions.append({
+            "code": code,
+            "message": message,
+            "expected": expected,
+            "actual": actual,
+        })
+
+    min_vol = spec_data.get("min_volume_mm3")
+    max_vol = spec_data.get("max_volume_mm3")
+    if min_vol is not None or max_vol is not None:
+        if vol_mm3 is None:
+            _fail(
+                "VOLUME_MISSING",
+                "缺少有效体积测量结果 volume_mm3",
+                {"min_volume_mm3": min_vol, "max_volume_mm3": max_vol},
+                None,
+            )
+        else:
+            if min_vol is not None and vol_mm3 < float(min_vol):
+                _fail(
+                    "VOLUME_BELOW_MIN",
+                    f"零件体积 {vol_mm3:.4f} mm³ 低于最小要求 {float(min_vol):.4f} mm³",
+                    float(min_vol),
+                    vol_mm3,
+                )
+            if max_vol is not None and vol_mm3 > float(max_vol):
+                _fail(
+                    "VOLUME_ABOVE_MAX",
+                    f"零件体积 {vol_mm3:.4f} mm³ 超过最大限制 {float(max_vol):.4f} mm³",
+                    float(max_vol),
+                    vol_mm3,
+                )
+
+    expected_bbox = spec_data.get("expected_bbox_mm")
+    if expected_bbox is not None:
+        tol = float(spec_data.get("bbox_tolerance_mm", 0.5))
+        if not isinstance(expected_bbox, (list, tuple)) or len(expected_bbox) != 3:
+            _fail("BBOX_MISMATCH", f"期望包围盒格式无效: {expected_bbox!r}", expected_bbox, bbox_size)
+        elif not isinstance(bbox_size, (list, tuple)) or len(bbox_size) != 3:
+            _fail(
+                "BBOX_MISMATCH",
+                f"缺少有效包围盒 bounding_box.size_mm: {bbox_size!r}",
+                [float(x) for x in expected_bbox],
+                bbox_size,
+            )
+        else:
+            try:
+                exp_vec = [float(x) for x in expected_bbox]
+                act_vec = [float(x) for x in bbox_size]
+                deltas = [abs(act_vec[i] - exp_vec[i]) for i in range(3)]
+                if any(d > tol for d in deltas):
+                    _fail(
+                        "BBOX_MISMATCH",
+                        f"包围盒尺寸 {act_vec} 与期望 {exp_vec} 偏差超出容差 {tol} mm",
+                        exp_vec,
+                        act_vec,
+                    )
+            except (TypeError, ValueError):
+                _fail("BBOX_MISMATCH", f"包围盒数值解析失败: {bbox_size!r}", list(expected_bbox), bbox_size)
+
+    expected_bodies = spec_data.get("expected_solid_bodies")
+    if expected_bodies is not None:
+        try:
+            act_bodies = int(solid_body_count) if solid_body_count is not None else None
+        except (TypeError, ValueError):
+            act_bodies = None
+        if act_bodies is None or act_bodies != int(expected_bodies):
+            _fail(
+                "BODY_COUNT_MISMATCH",
+                f"实体数量 {act_bodies} 与期望 {int(expected_bodies)} 不一致",
+                int(expected_bodies),
+                act_bodies,
+            )
+
+    max_interf = spec_data.get("max_interference_count")
+    if max_interf is not None:
+        try:
+            act_interf = int(interference_count) if interference_count is not None else None
+        except (TypeError, ValueError):
+            act_interf = None
+        if act_interf is None or act_interf > int(max_interf):
+            _fail(
+                "INTERFERENCE_EXCEEDED",
+                f"装配体干涉数量 {act_interf} 超过允许上限 {int(max_interf)}",
+                int(max_interf),
+                act_interf,
+            )
+
+    req_features = spec_data.get("required_features")
+    if req_features is not None:
+        present = {str(x) for x in created_features if x} | {str(x) for x in succeeded_nodes if x}
+        for req_item in req_features:
+            req_name = str(req_item)
+            if req_name not in present:
+                _fail(
+                    "MISSING_REQUIRED_FEATURE",
+                    f"缺少必需特征/节点: {req_name}",
+                    req_name,
+                    sorted(present),
+                )
+
+    return {
+        "passed": len(failed_assertions) == 0,
+        "failed_assertions": failed_assertions,
+        "metrics": {
+            "volume_mm3": vol_mm3,
+            "bbox_size_mm": list(bbox_size) if isinstance(bbox_size, (list, tuple)) else bbox_size,
+            "solid_body_count": solid_body_count,
+            "interference_count": interference_count,
+            "created_features": created_features,
+            "succeeded_nodes": succeeded_nodes,
+        },
+    }
+
+
+class CADSpecVerifier:
+    """SPADA 确定性几何 TDD 验收器面向对象封装。"""
+
+    def __init__(self, spec: Dict[str, Any]) -> None:
+        self.spec = dict(spec or {})
+
+    def verify(self, execution_dict: Dict[str, Any]) -> Dict[str, Any]:
+        return verify_cad_spec(execution_dict, self.spec)
+
+
 class SelfHealingCadLoop:
     """最多 3 轮的几何 + 视觉评审断言 + 自动回滚自愈闭环（保持 4 参向后兼容）。"""
 
@@ -18,22 +193,36 @@ class SelfHealingCadLoop:
         rollback_fn: Callable[[], None],
         adjust_fn: Callable[[Dict[str, Any], int, str], Dict[str, Any]],
         review_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
-        geometry_check_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        geometry_check_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Dict[str, Any]:
         params = copy.deepcopy(dict(initial_params))
         history: List[Dict[str, Any]] = []
 
         for round_idx in range(1, self.max_rounds + 1):
-            res = execute_fn(params)
+            res = dict(execute_fn(params) or {})
             vol = float(res.get("volume_mm3", 0.0) or 0.0)
             geom_ok = bool(res.get("ok")) and vol > 0.0
             if geom_ok and geometry_check_fn is not None:
                 try:
-                    geom_ok = bool(geometry_check_fn(res))
+                    raw_chk = geometry_check_fn(res)
+                    if isinstance(raw_chk, dict):
+                        res["spec_verification"] = raw_chk
+                        geom_ok = bool(raw_chk.get("passed", raw_chk.get("ok", False)))
+                        if not geom_ok:
+                            res["error"] = _format_spec_failure_error(raw_chk)
+                    else:
+                        geom_ok = bool(raw_chk)
+                        if not geom_ok:
+                            spec_ver = res.get("spec_verification")
+                            if isinstance(spec_ver, dict) and not spec_ver.get("passed", True):
+                                res["error"] = _format_spec_failure_error(spec_ver)
+                            elif not res.get("error") or str(res.get("error")) == "execution_failed":
+                                res["error"] = "geometry_check_failed"
                 except Exception as exc:
                     geom_ok = False
-                    res = dict(res)
-                    res.setdefault("error", f"geometry_check_error: {exc}")
+                    res["error"] = f"geometry_check_error: {exc}"
+            elif not geom_ok and isinstance(res.get("spec_verification"), dict) and not res["spec_verification"].get("passed", True):
+                res["error"] = _format_spec_failure_error(res["spec_verification"])
 
             review_res: Optional[Dict[str, Any]] = None
             review_ok = True
@@ -54,6 +243,8 @@ class SelfHealingCadLoop:
                 "geom_ok": geom_ok,
                 "volume_mm3": vol,
             }
+            if isinstance(res.get("spec_verification"), dict):
+                entry["spec_verification"] = res["spec_verification"]
             if review_res is not None:
                 entry["review"] = review_res
             history.append(entry)
@@ -71,7 +262,7 @@ class SelfHealingCadLoop:
 
             rollback_fn()
             if not geom_ok:
-                err_msg = str(res.get("error", "geometry_invalid"))
+                err_msg = str(res.get("error") or "geometry_invalid")
             else:
                 err_msg = str((review_res or {}).get("error") or (review_res or {}).get("summary") or "visual_review_failed")
             params = adjust_fn(params, round_idx, err_msg)
@@ -84,7 +275,7 @@ def default_graph_adjust_fn(
     round_idx: int,
     error_msg: str,
 ) -> Dict[str, Any]:
-    """确定性保守调参策略：针对圆角/倒角/筋厚/孔径等常见几何失败按比例安全收敛。"""
+    """确定性保守调参策略：识别 SPADA 断言码（体积超限/不足等）与圆角/倒角/筋厚/孔径并安全收敛。"""
     updated = copy.deepcopy(graph_dict)
     nodes = updated.get("nodes") or {}
     err_low = str(error_msg or "").lower()
@@ -102,6 +293,39 @@ def default_graph_adjust_fn(
         return False
 
     adjusted_any = False
+
+    # 1. SPADA 体积/几何断言码驱动调参
+    if "volume_below_min" in err_low or "volume_missing" in err_low:
+        for node in nodes.values() if isinstance(nodes, dict) else []:
+            ntype = str(node.get("type", "")).lower()
+            params = node.get("parameters")
+            if not isinstance(params, dict):
+                continue
+            if ntype in ("extrude_boss", "revolve_boss", "rib", "sweep", "loft", "sheet_metal_base_flange"):
+                for k in ("depth_m", "depth_mm", "extrude_depth_m", "extrude_depth_mm", "thickness_m", "thickness_mm"):
+                    if _scale_param(params, k, 1.25):
+                        adjusted_any = True
+            elif ntype in ("extrude_cut", "revolve_cut"):
+                for k in ("depth_m", "depth_mm"):
+                    if _scale_param(params, k, 0.8):
+                        adjusted_any = True
+
+    if "volume_above_max" in err_low:
+        for node in nodes.values() if isinstance(nodes, dict) else []:
+            ntype = str(node.get("type", "")).lower()
+            params = node.get("parameters")
+            if not isinstance(params, dict):
+                continue
+            if ntype in ("extrude_boss", "sheet_metal_base_flange"):
+                for k in ("depth_m", "depth_mm", "extrude_depth_m", "extrude_depth_mm", "thickness_m", "thickness_mm"):
+                    if _scale_param(params, k, 0.8):
+                        adjusted_any = True
+            elif ntype in ("extrude_cut", "revolve_cut"):
+                for k in ("depth_m", "depth_mm"):
+                    if _scale_param(params, k, 1.2):
+                        adjusted_any = True
+
+    # 2. 原有圆角/倒角/筋厚/孔径局部收敛策略
     for node in nodes.values() if isinstance(nodes, dict) else []:
         ntype = str(node.get("type", "")).lower()
         params = node.get("parameters")
@@ -201,12 +425,15 @@ def execute_graph_with_self_healing(
     adjust_fn: Optional[Callable[[Dict[str, Any], int, str], Dict[str, Any]]] = None,
     active_model_getter: Optional[Callable[[], Any]] = None,
     rollback_fn: Optional[Callable[..., None]] = None,
+    verification_spec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     高层自愈编排器：
     - 当 model_doc is None 时，每轮由 executor.execute(..., model_doc=None) 独立新建文档，绝不复用已关闭句柄；
       若单轮成功并保留活动文档或提供 active_model_getter，视觉评审可获取该活跃模型句柄；
-    - 当 review_fn 失败或单轮未自动清理时，触发回滚回调/特征清理/关闭新建失败文档后再进入下一轮；
+    - 当提供 verification_spec 时，启用 SPADA 确定性几何 TDD 验收器，禁止在量测缺失/为 0 时伪造 1.0 体积；
+      且当 max_rounds > 1 时中间轮次不向 output_part_path 落盘，仅最终验收通过后保存；
+    - 当 review_fn 或几何断言失败且单轮未自动清理时，触发回滚回调/特征清理/关闭新建失败文档后再进入下一轮；
     - 可选接入多视角视觉评审 sw_review.run_review 或外部注入 review_fn。
     """
     loop = SelfHealingCadLoop(max_rounds=max_rounds)
@@ -214,6 +441,8 @@ def execute_graph_with_self_healing(
     last_exec_dict: Dict[str, Any] = {}
     last_exec_obj: Any = None
     last_active_model: Any = model_doc
+    last_spec_verification: Optional[Dict[str, Any]] = None
+    defer_save = bool(verification_spec is not None and int(max_rounds) > 1 and output_part_path)
 
     def _resolve_active_model() -> Any:
         if model_doc is not None:
@@ -245,10 +474,11 @@ def execute_graph_with_self_healing(
         return None
 
     def _exec_round(curr_graph: Dict[str, Any]) -> Dict[str, Any]:
-        nonlocal last_exec_dict, last_exec_obj, last_active_model
+        nonlocal last_exec_dict, last_exec_obj, last_active_model, last_spec_verification
+        exec_output_path = None if defer_save else output_part_path
         exec_res = executor.execute(
             graph_input=curr_graph,
-            output_part_path=output_part_path,
+            output_part_path=exec_output_path,
             model_doc=model_doc,
             collect_metrics=True,
             close_on_finish=False,
@@ -269,8 +499,8 @@ def execute_graph_with_self_healing(
         if "volume_mm3" not in mp and vol_mm3 > 0.0 and vol_mm3 < 1.0:
             vol_mm3 = vol_mm3 * 1e9
 
-        if bool(as_dict.get("success")) and vol_mm3 <= 0.0:
-            # 离线 Mock 若未返回 mass_properties，允许以 success=True 通过
+        # 消除假绿体积：仅当未提供 verification_spec 且离线 Mock 未返回 mass_properties 字典时才允许兜底 1.0
+        if verification_spec is None and not mp and bool(as_dict.get("success")) and vol_mm3 <= 0.0:
             vol_mm3 = 1.0
 
         diag = as_dict.get("diagnostics") or {}
@@ -280,12 +510,32 @@ def execute_graph_with_self_healing(
             rec = (as_dict.get("node_records") or {}).get(first_fail) or {}
             err_msg = str(rec.get("error_message") or first_fail)
 
-        return {
+        spec_ver: Optional[Dict[str, Any]] = None
+        if verification_spec is not None and bool(as_dict.get("success")):
+            spec_ver = verify_cad_spec(as_dict, verification_spec)
+            last_spec_verification = spec_ver
+            if not spec_ver.get("passed") and not err_msg:
+                err_msg = _format_spec_failure_error(spec_ver)
+
+        round_payload: Dict[str, Any] = {
             "ok": bool(as_dict.get("success")),
             "volume_mm3": vol_mm3,
             "error": err_msg or "execution_failed",
             "execution": as_dict,
         }
+        if spec_ver is not None:
+            round_payload["spec_verification"] = spec_ver
+        return round_payload
+
+    def _geometry_check(round_res: Dict[str, Any]) -> Any:
+        if verification_spec is None:
+            return True
+        cached = round_res.get("spec_verification")
+        if isinstance(cached, dict):
+            return cached
+        exec_dict = round_res.get("execution") or {}
+        spec_ver = verify_cad_spec(exec_dict, verification_spec)
+        return spec_ver
 
     def _rollback_round() -> None:
         nonlocal last_active_model
@@ -299,7 +549,7 @@ def execute_graph_with_self_healing(
                 last_active_model = None
             return None
 
-        # 若本轮执行器未自动回滚（例如建模成功但视觉评审失败），主动清理残留文档或特征
+        # 若本轮执行器未自动回滚（例如建模成功但几何断言/视觉评审失败），主动清理残留文档或特征
         if not bool(last_exec_dict.get("rollback_occurred")):
             created_doc_info = last_exec_dict.get("created_document") or {}
             is_newly_created = bool(created_doc_info.get("is_newly_created"))
@@ -351,6 +601,21 @@ def execute_graph_with_self_healing(
         rollback_fn=_rollback_round,
         adjust_fn=effective_adjust,
         review_fn=effective_review_fn,
+        geometry_check_fn=_geometry_check if verification_spec is not None else None,
     )
+
+    if defer_save and outcome.get("status") in ("ok", "healed") and output_part_path:
+        target_model = last_active_model if last_active_model is not None else _resolve_active_model()
+        if target_model is not None:
+            try:
+                from .sw_connect import save_document
+            except ImportError:
+                from sw_connect import save_document
+            save_document(target_model, output_part_path)
+            last_exec_dict["saved_file_path"] = output_part_path
+            outcome["saved_file_path"] = output_part_path
+
+    if last_spec_verification is not None:
+        outcome["spec_verification"] = last_spec_verification
     outcome["execution"] = last_exec_dict
     return outcome

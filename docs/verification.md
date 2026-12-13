@@ -4,7 +4,7 @@ What has actually been run for **v0.5.0** (targeted re-verification + runtime se
 Every claim here maps to a command you can re-run; v0.5.0 targeted fixes are explicitly separated from the
 v0.3.2 full-matrix baseline below. If a line says *not verified*, treat the corresponding capability as unknown.
 
-The plugin registers **88 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). The tool count is asserted by `tests/package.test.js` against
+The plugin registers **89 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). The tool count is asserted by `tests/package.test.js` against
 `lib/policy.js`'s `RISK_TABLE`, so this page cannot drift from the code.
 
 - Verification date: 2026-11-26 (v0.5.0 targeted L4 + offline suites; v0.3.2 full L4 baseline recorded 2026-11-18)
@@ -51,17 +51,17 @@ Offline suites, no SolidWorks session required. Runner: `npm run test:all`
 
 | Suite | Assertions | What it covers |
 | :--- | ---: | :--- |
-| `tests/policy.test.js` | 30 | risk table, mode gating, approval binding, refusals |
+| `tests/policy.test.js` | 32 | risk table, mode gating, approval binding, refusals |
 | `tests/mcp.test.js` | 17 | MCP handshake, tool registration, schema shape |
 | `tests/schema.test.js` | 26 | input/output schema conformance for the registered tools |
 | `tests/package.test.js` | 12 | tarball contents, docs/product parity, path-leak and provenance guards |
 | `tests/audit.test.js` | 30 | audit log writing, redaction, failure modes |
-| `tests/host.test.js` | 39 | DSH host integration, config resolution, discovery |
-| `tests/crash.test.js` | 9 | crash and restart recovery paths |
+| `tests/host.test.js` | 43 | DSH host integration, config resolution, discovery |
+| `tests/crash.test.js` | 10 | crash and restart recovery paths |
 | `tests/audit_outcome.test.js` | 8 | audit records for accepted / refused / failed calls |
-| `tests/dsh_adapter_scripts.test.js` | 6 | profile patch merging (user keys preserved), bundle-mode guard, unregister scoping |
+| `tests/dsh_adapter_scripts.test.js` | 8 | profile patch merging (user keys preserved), bundle-mode guard, unregister scoping |
 
-Runner accounting: **Total **211 assertions** across 20 top-level suites** — 9 `*.test.js`
+Runner accounting: **Total **213 assertions** across 20 top-level suites** — 9 `*.test.js`
 suites above, 10 `*.mjs` suites (`approval_security_adversarial_test.mjs`,
 `cordis_activation_test.mjs`, `cordis_service_registration_test.mjs`,
 `d02_d12_d13_config_and_discovery_test.mjs`, `r1_r5_security_matrix_test.mjs`,
@@ -69,7 +69,7 @@ suites above, 10 `*.mjs` suites (`approval_security_adversarial_test.mjs`,
 `confirm_human_authorization_test.js`, `phase3_productization_test.js`, plus `release-swarm`),
 and one aggregator suite (`python-all`) that runs the Python suites below.
 
-Python suites (`scripts/run_all_python_tests.py`): **45 suites, 341 unittest cases, 0 skipped,
+Python suites (`scripts/run_all_python_tests.py`): **57 suites, 427 unittest cases, 0 skipped,
 0 failed**. They cover the vendored engine's pure-logic paths, path security, job state machine,
 dimension pipeline, tool-registry integrity (`tests/tool_registry_integrity_test.py`, which fails if
 a decorator is bound to the wrong function), v0.3.3 defect regression guards (`tests/v033_remediation_test.py`), and the fake-COM layer. A pass here means *the Python

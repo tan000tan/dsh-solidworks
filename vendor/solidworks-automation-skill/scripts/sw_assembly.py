@@ -406,8 +406,14 @@ def add_mate5_checked(
     has_feature_tree = False
     try:
         if hasattr(asm_model, "FirstFeature"):
-            before_mates = collect_mate_feature_summary(asm_model)
-            has_feature_tree = True
+            first_feat = safe_get_com_member(asm_model, "FirstFeature")
+            if first_feat is not None:
+                before_mates = [
+                    m
+                    for m in collect_mate_feature_summary(asm_model)
+                    if str(m.get("type") or "") != "MateGroup"
+                ]
+                has_feature_tree = True
     except Exception:
         has_feature_tree = False
 
@@ -459,10 +465,14 @@ def add_mate5_checked(
         )
     if has_feature_tree:
         try:
-            after_mates = collect_mate_feature_summary(asm_model)
-            if len(before_mates) > 0 and len(after_mates) <= len(before_mates):
+            after_mates = [
+                m
+                for m in collect_mate_feature_summary(asm_model)
+                if str(m.get("type") or "") != "MateGroup"
+            ]
+            if len(after_mates) <= len(before_mates):
                 raise RuntimeError(
-                    f"AddMate5 疑似假成功: 返回非空对象但 MateGroup 特征数量未增长 "
+                    f"AddMate5 疑似假成功: 返回非空对象但真实 Mate 数量未增长 "
                     f"(before={len(before_mates)}, after={len(after_mates)}, error_status={error_status.value})"
                 )
         except RuntimeError:
@@ -477,6 +487,104 @@ def add_mate5_checked(
     if clear_selection:
         asm_model.ClearSelection2(True)
     return mate
+
+
+def set_component_fixed(asm_model, component, fixed: bool = True) -> bool:
+    """固定或浮动装配体组件（使用精确组件对象选择，拒绝模糊关键字）。"""
+    if asm_model is None or component is None:
+        raise ValueError("asm_model 和 component 不能为空")
+    asm_model.ClearSelection2(True)
+    selected = False
+    try:
+        selected = bool(component.Select4(False, _empty_callout(), False))
+    except Exception:
+        selected = False
+    if not selected:
+        comp_name = safe_get_com_member(component, "Name2")
+        try:
+            selected = bool(
+                asm_model.Extension.SelectByID2(
+                    comp_name,
+                    "COMPONENT",
+                    0,
+                    0,
+                    0,
+                    False,
+                    0,
+                    _empty_callout(),
+                    0,
+                )
+            )
+        except Exception:
+            selected = False
+    if not selected:
+        comp_name = safe_get_com_member(component, "Name2")
+        raise RuntimeError(f"无法选中装配体组件: {comp_name}")
+
+    member_name = "FixComponent" if fixed else "UnfixComponent"
+    result = safe_get_com_member(asm_model, member_name)
+    asm_model.ClearSelection2(True)
+    return bool(result) if result is not None else True
+
+
+def add_mate_by_component_entities(
+    asm_model,
+    comp_a,
+    comp_b,
+    mate_type,
+    entity_a="Front Plane",
+    entity_b="Front Plane",
+    distance_m=0.0,
+    lock_rotation=False,
+    name=None,
+):
+    """
+    基于真实组件实体对象创建装配体配合（严禁调用字符串路径老接口）。
+
+    支持 mate_type: "coincident" | "concentric" | "distance" | "parallel"。
+    """
+    mt = str(mate_type or "").strip().lower()
+    if mt == "concentric":
+        use_default_cyl = (
+            entity_a in (None, "", "Front Plane", "cylinder")
+            and entity_b in (None, "", "Front Plane", "cylinder")
+        )
+        if use_default_cyl:
+            return add_concentric_mate_by_cylinders(
+                asm_model,
+                comp_a,
+                comp_b,
+                name=name,
+                lock_rotation=bool(lock_rotation),
+            )
+        ent_a = get_component_feature_entity(comp_a, entity_a)
+        ent_b = get_component_feature_entity(comp_b, entity_b)
+        select_entities_for_mate(asm_model, ent_a, ent_b, mark=1)
+        return add_mate5_checked(
+            asm_model,
+            SW_MATE_CONCENTRIC,
+            lock_rotation=bool(lock_rotation),
+            name=name,
+        )
+
+    mate_enum_map = {
+        "coincident": SW_MATE_COINCIDENT,
+        "distance": SW_MATE_DISTANCE,
+        "parallel": SW_MATE_PARALLEL,
+    }
+    if mt not in mate_enum_map:
+        raise ValueError(f"不支持的 mate_type: {mate_type!r}，可选: ['coincident', 'concentric', 'distance', 'parallel']")
+
+    ent_a = get_component_feature_entity(comp_a, entity_a)
+    ent_b = get_component_feature_entity(comp_b, entity_b)
+    select_entities_for_mate(asm_model, ent_a, ent_b, mark=1)
+    return add_mate5_checked(
+        asm_model,
+        mate_enum_map[mt],
+        distance=float(distance_m) if mt == "distance" else 0.0,
+        lock_rotation=bool(lock_rotation),
+        name=name,
+    )
 
 
 def add_concentric_mate_by_cylinders(

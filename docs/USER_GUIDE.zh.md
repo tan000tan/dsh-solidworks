@@ -6,7 +6,7 @@
 
 ## 1. 这个插件做什么
 
-`dsh-solidworks` 是 DeepSeek Harness（DSH）的插件。它在本机启动一个 Python MCP 服务（`vendor/solidworks-automation-skill/mcp-server/server.py`），通过 COM 连接本机安装的 SolidWorks，并把这个服务提供的工具发布给 DSH 里的 AI 助手。当前注册 88 个 CAD 工具；DSH 宿主侧另有 3 个元工具（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`），合计 91 个。
+`dsh-solidworks` 是 DeepSeek Harness（DSH）的插件。它在本机启动一个 Python MCP 服务（`vendor/solidworks-automation-skill/mcp-server/server.py`），通过 COM 连接本机安装的 SolidWorks，并把这个服务提供的工具发布给 DSH 里的 AI 助手。当前注册 89 个 CAD 工具；DSH 宿主侧另有 3 个元工具（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`），合计 92 个。
 
 | 能做什么 | 不能做什么 |
 | --- | --- |

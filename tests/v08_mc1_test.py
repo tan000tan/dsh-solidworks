@@ -292,7 +292,7 @@ class TestM1CompositeSketchAndAdvancedFeatures(unittest.TestCase):
         tool_names = {s["node_id"]: s["tool_name"] for s in plan}
         self.assertEqual(tool_names["rcut"], "solidworks_revolve_cut")
         self.assertEqual(tool_names["sh"], "solidworks_shell")
-        self.assertEqual(tool_names["mir"], "solidworks_mirror")
+        self.assertEqual(tool_names["mir"], "solidworks_mirror_feature")
         self.assertEqual(tool_names["dr"], "solidworks_draft")
         self.assertEqual(tool_names["cmb"], "solidworks_combine")
 
@@ -320,7 +320,11 @@ class TestM1CompositeSketchAndAdvancedFeatures(unittest.TestCase):
 
         entity_map["dr"] = "Draft1"
         self.assertEqual(executor._dispatch_feature(model, ir.nodes["cmb"], entity_map), "Combine1")
-        model.FeatureManager.InsertCombineFeature.assert_called_once_with(15902, None, None)
+        model.FeatureManager.InsertCombineFeature.assert_called_once()
+        cmb_args = model.FeatureManager.InsertCombineFeature.call_args[0]
+        self.assertEqual(cmb_args[0], 15902)
+        for arg in cmb_args[1:]:
+            self.assertTrue(arg is None or getattr(arg, "value", None) is None)
 
     def test_draft_insert_multi_face_draft_signature_and_compat(self):
         import types

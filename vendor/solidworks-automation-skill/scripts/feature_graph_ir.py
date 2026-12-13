@@ -13,8 +13,8 @@ SolidWorks Feature Graph IR (特征拓扑依赖图中间表示与编译器)
 
 from collections import deque
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Dict, List, Literal, Optional, Set
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class FeatureType(str, Enum):
@@ -160,7 +160,7 @@ class FeatureGraphIR(BaseModel):
             FeatureType.SKETCH_2D: "solidworks_create_sketch",
             FeatureType.EXTRUDE_BOSS: "solidworks_create_extrude",
             FeatureType.EXTRUDE_CUT: "solidworks_extrude_cut",
-            FeatureType.REVOLVE_BOSS: "solidworks_revolve_boss",
+            FeatureType.REVOLVE_BOSS: "solidworks_revolve",
             FeatureType.REVOLVE_CUT: "solidworks_revolve_cut",
             FeatureType.FILLET: "solidworks_create_fillet",
             FeatureType.CHAMFER: "solidworks_create_chamfer",
@@ -171,7 +171,7 @@ class FeatureGraphIR(BaseModel):
             FeatureType.SHEET_METAL_BASE_FLANGE: "solidworks_sheet_metal_base_flange",
             FeatureType.SHEET_METAL_EDGE_FLANGE: "solidworks_sheet_metal_edge_flange",
             FeatureType.SHELL: "solidworks_shell",
-            FeatureType.MIRROR: "solidworks_mirror",
+            FeatureType.MIRROR: "solidworks_mirror_feature",
             FeatureType.DRAFT: "solidworks_draft",
             FeatureType.COMBINE: "solidworks_combine",
         }
@@ -295,3 +295,77 @@ def compile_feature_graph_from_dict(data: Dict[str, Any]) -> FeatureGraphIR:
     )
     graph.validate_dag()
     return graph
+
+
+class AssemblyComponentSpec(BaseModel):
+    """装配体 IR 中的单个零部件节点（外部已有 part_path 或内联特征图 inline_graph 二选一）。"""
+    id: str = Field(..., min_length=1, description="组件在装配体图中的唯一 ID")
+    part_path: Optional[str] = Field(default=None, description="已有零件 .SLDPRT/.SLDASM 文件路径")
+    inline_graph: Optional[Dict[str, Any]] = Field(default=None, description="内联 FeatureGraphIR 字典，构建并保存为子零件")
+    save_path: Optional[str] = Field(default=None, description="内联子零件的目标保存路径（可选，须位于允许根目录下）")
+    x_mm: float = Field(default=0.0, description="X 初始放置坐标 (mm)")
+    y_mm: float = Field(default=0.0, description="Y 初始放置坐标 (mm)")
+    z_mm: float = Field(default=0.0, description="Z 初始放置坐标 (mm)")
+    angle_x_deg: float = Field(default=0.0, description="绕 X 轴初始旋转角度 (deg)")
+    fixed: bool = Field(default=False, description="是否固定组件（默认 False，首个组件也会按此设置）")
+    config_name: str = Field(default="", description="配置名称，空串表示默认配置")
+
+    @model_validator(mode="after")
+    def _validate_source_xor(self) -> "AssemblyComponentSpec":
+        has_path = bool(self.part_path is not None and str(self.part_path).strip())
+        has_inline = self.inline_graph is not None
+        if has_path == has_inline:
+            raise ValueError(
+                f"装配组件 '{self.id}' 必须在 part_path 与 inline_graph 之间严格二选一"
+            )
+        return self
+
+
+class AssemblyMateSpec(BaseModel):
+    """装配体 IR 中的机械配合边。"""
+    id: str = Field(..., min_length=1, description="配合唯一 ID")
+    mate_type: Literal["coincident", "concentric", "distance", "parallel"] = Field(..., description="配合类型")
+    component_a: str = Field(..., min_length=1, description="第一个组件 ID")
+    component_b: str = Field(..., min_length=1, description="第二个组件 ID")
+    entity_a: str = Field(default="Front Plane", description="组件 A 特征/基准面名称")
+    entity_b: str = Field(default="Front Plane", description="组件 B 特征/基准面名称")
+    distance_mm: float = Field(default=0.0, description="距离配合间距 (mm)")
+    lock_rotation: bool = Field(default=False, description="同心配合是否锁定旋转")
+    name: Optional[str] = Field(default=None, description="可选 Mate 名称")
+
+
+class AssemblyGraphIR(BaseModel):
+    """装配体级声明式中间表示（Assembly Graph IR）。"""
+    assembly_id: str = Field(default="asm_default", description="装配体图唯一标识")
+    components: List[AssemblyComponentSpec] = Field(..., min_length=1, description="零部件列表")
+    mates: List[AssemblyMateSpec] = Field(default_factory=list, description="配合关系列表")
+    require_zero_interference: bool = Field(default=True, description="是否强制要求零干涉")
+    verification_spec: Optional[Dict[str, Any]] = Field(default=None, description="可选 SPADA 确定性几何验收规格")
+
+    @model_validator(mode="after")
+    def _validate_references(self) -> "AssemblyGraphIR":
+        comp_ids: Set[str] = set()
+        for comp in self.components:
+            if comp.id in comp_ids:
+                raise ValueError(f"装配组件 ID 重复: '{comp.id}'")
+            comp_ids.add(comp.id)
+
+        mate_ids: Set[str] = set()
+        for mate in self.mates:
+            if mate.id in mate_ids:
+                raise ValueError(f"装配配合 ID 重复: '{mate.id}'")
+            mate_ids.add(mate.id)
+            if mate.component_a not in comp_ids:
+                raise ValueError(f"配合 '{mate.id}' 引用了不存在的 component_a: '{mate.component_a}'")
+            if mate.component_b not in comp_ids:
+                raise ValueError(f"配合 '{mate.id}' 引用了不存在的 component_b: '{mate.component_b}'")
+            if mate.component_a == mate.component_b:
+                raise ValueError(f"配合 '{mate.id}' 不能将组件 '{mate.component_a}' 与自身配合")
+        return self
+
+
+def compile_assembly_graph_from_dict(data: Dict[str, Any]) -> AssemblyGraphIR:
+    """从普通字典构造并校验 AssemblyGraphIR。"""
+    if isinstance(data, AssemblyGraphIR):
+        return data
+    return AssemblyGraphIR(**dict(data or {}))

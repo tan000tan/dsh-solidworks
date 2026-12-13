@@ -298,3 +298,38 @@ test('generate_mcp_config.js supports --format codex TOML output without writing
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('generate_mcp_config.js and doctor.js safely fall back when DSH_ALLOWED_ROOTS is empty array []', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-empty-roots-'));
+  try {
+    const cfgRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'generate_mcp_config.js')], {
+      cwd: ROOT,
+      env: { ...process.env, DSH_ALLOWED_ROOTS: '[]' },
+      encoding: 'utf8',
+    });
+    assert.equal(cfgRes.status, 0, cfgRes.stderr || cfgRes.stdout);
+    assert.ok(!cfgRes.stdout.includes('[null]'), 'generate_mcp_config.js must never emit [null] for empty DSH_ALLOWED_ROOTS');
+    assert.ok(!cfgRes.stdout.includes('undefined'), 'generate_mcp_config.js must never emit undefined');
+
+    const docOutDir = path.join(tmp, 'doctor-out');
+    const docRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'doctor.js')], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        DSH_ALLOWED_ROOTS: '[]',
+        DSH_DOCTOR_OUT_DIR: docOutDir,
+        DSH_AUDIT_LOG: path.join(tmp, 'audit.jsonl'),
+        DSH_HOME: path.join(tmp, 'dsh_home'),
+      },
+      encoding: 'utf8',
+    });
+    assert.ok(fs.existsSync(path.join(docOutDir, 'diagnostic-report.json')), docRes.stderr || docRes.stdout);
+    const report = JSON.parse(fs.readFileSync(path.join(docOutDir, 'diagnostic-report.json'), 'utf8'));
+    const sandboxCheck = report.checks.find((c) => c.name === 'SANDBOX_ROOTS_SAFETY');
+    assert.ok(sandboxCheck, 'SANDBOX_ROOTS_SAFETY check must exist');
+    assert.equal(sandboxCheck.level, 'PASS', JSON.stringify(sandboxCheck));
+    assert.ok(!sandboxCheck.summary.includes('undefined') && !sandboxCheck.summary.includes('null'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

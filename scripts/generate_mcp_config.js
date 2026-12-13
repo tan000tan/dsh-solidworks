@@ -88,7 +88,17 @@ function main() {
   const venvPython = getVenvPythonPath();
   const serverPy = path.join(ROOT_DIR, 'vendor', 'solidworks-automation-skill', 'mcp-server', 'server.py');
   const sandboxDir = process.env.DSH_ALLOWED_ROOTS
-    ? (() => { try { return JSON.parse(process.env.DSH_ALLOWED_ROOTS)[0]; } catch { return resolveSandboxDir(ROOT_DIR); } })()
+    ? (() => {
+        try {
+          const parsed = JSON.parse(process.env.DSH_ALLOWED_ROOTS);
+          if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+            return parsed[0].trim();
+          }
+        } catch {
+          // fallback
+        }
+        return resolveSandboxDir(ROOT_DIR);
+      })()
     : resolveSandboxDir(ROOT_DIR);
 
   const hasVenv = Boolean(venvPython);

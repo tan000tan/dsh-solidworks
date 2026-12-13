@@ -18,6 +18,7 @@ import {
   isPathInside,
   realpathWithAncestorWalk,
 } from '../lib/policy.js';
+import { CORE_EAGER_TOOLS } from '../lib/index.js';
 
 test('every shipped tool has an explicit risk tier', () => {
   const names = Object.keys(RISK_TABLE);
@@ -531,4 +532,30 @@ test('v0.8.0-MC1: JS symbolic dimension sandbox parity and solidworks_get_window
     const normalized = normalizePathArgs({ width_m: badRelative }, sandbox);
     assert.notEqual(normalized.width_m, badRelative, `expected normalizePathArgs not to exempt ${badRelative}`);
   }
+});
+
+test('v0.8.0-MC2: assembly graph HIGH tier, empty-string path sandbox, and CORE_EAGER_TOOLS integrity', () => {
+  assert.equal(RISK_TABLE.solidworks_execute_assembly_graph, HIGH);
+  assert.equal(classify('solidworks_execute_assembly_graph'), HIGH);
+
+  const sandbox = os.tmpdir();
+  const policy = new Policy({ mode: 'full', allowedRoots: [sandbox] });
+  for (const badPayload of [
+    { assembly: { components: [{ id: 'c1', part_path: '' }] } },
+    { assembly: { components: [{ id: 'c1', save_path: '   ' }] } },
+    { output_assembly_path: '   ' },
+    { output_assembly_path: '' },
+  ]) {
+    const res = policy.evaluate('solidworks_execute_assembly_graph', badPayload, {
+      sessionCwd: sandbox,
+      grant: { singleUse: true, tool: 'solidworks_execute_assembly_graph', args: badPayload },
+    });
+    assert.equal(res.allowed, false, `expected block for empty path payload: ${JSON.stringify(badPayload)}`);
+    assert.equal(res.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+  }
+
+  assert.equal(CORE_EAGER_TOOLS.has('solidworks_confirm'), true);
+  assert.equal(CORE_EAGER_TOOLS.has('solidworks_setup_runtime'), true);
+  assert.equal(CORE_EAGER_TOOLS.has('solidworks_approve'), false);
+  assert.equal(CORE_EAGER_TOOLS.has('solidworks_policy'), false);
 });

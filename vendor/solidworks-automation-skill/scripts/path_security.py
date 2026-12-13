@@ -39,7 +39,7 @@ _EXPLICIT_PATH_KEY_RE = re.compile(
     r"^(path|filepath|file_path|dir|directory|folder|root|destination|output_dir|output_path|"
     r"input_path|spec_path|source_path|step_path|replacement_path|source_model|sourcemodel|"
     r"expected_document_path|brep_evidence_path|profile_paths|file_paths|pdf_path|drawing_path|"
-    r"document_path|template_path|assembly_path|backup_dir|log_path|scene_path|save_path|"
+    r"document_path|template_path|assembly_path|part_path|output_assembly_path|backup_dir|log_path|scene_path|save_path|"
     r"drawing_template|template_candidates|templatecandidates|target_folder|targetfolder)$",
     re.IGNORECASE,
 )

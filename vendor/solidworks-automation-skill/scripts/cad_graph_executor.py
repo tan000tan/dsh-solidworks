@@ -17,11 +17,14 @@ vendor/solidworks-automation-skill/scripts/cad_graph_executor.py
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 # 引入本skill内模块，支持独立运行与包内导入
@@ -34,6 +37,8 @@ try:
         CyclicDependencyError,
         UndefinedDependencyError,
         compile_feature_graph_from_dict,
+        AssemblyGraphIR,
+        compile_assembly_graph_from_dict,
     )
     from .sw_connect import (
         connect_solidworks,
@@ -53,6 +58,7 @@ try:
         RollbackResult,
     )
     from .sw_part import (
+        _callout_variant,
         start_sketch,
         end_sketch,
         sketch_line,
@@ -92,6 +98,8 @@ except ImportError:
         CyclicDependencyError,
         UndefinedDependencyError,
         compile_feature_graph_from_dict,
+        AssemblyGraphIR,
+        compile_assembly_graph_from_dict,
     )
     from sw_connect import (
         connect_solidworks,
@@ -111,6 +119,7 @@ except ImportError:
         RollbackResult,
     )
     from sw_part import (
+        _callout_variant,
         start_sketch,
         end_sketch,
         sketch_line,
@@ -285,6 +294,7 @@ class CADGraphExecutor:
         self._sw_app = sw_app
         self._enable_task_context = enable_task_context
         self._auto_rollback = auto_rollback_on_failure
+        self.last_model_doc: Optional[Any] = None
 
     def _get_worker(self):
         if self._sta_worker is not None:
@@ -443,6 +453,8 @@ class CADGraphExecutor:
                 if model is None:
                     raise RuntimeError("无法创建 SolidWorks 零件文档")
                 created_doc = True
+
+            self.last_model_doc = model
 
             if model is not None:
                 doc_title = str(get_com_member(model, "GetTitle") or "Part1")
@@ -638,6 +650,12 @@ class CADGraphExecutor:
                         result.bounding_box = collect_bounding_box(model)
                     except Exception as b_err:
                         logger.debug(f"提取包围盒异常: {b_err}")
+                    try:
+                        raw_bodies = get_com_member(model, "GetBodies2", 0, True, default=None)
+                        if isinstance(raw_bodies, (list, tuple)):
+                            result.diagnostics["solid_body_count"] = len(raw_bodies)
+                    except Exception as body_err:
+                        logger.debug(f"提取实体数量异常: {body_err}")
 
             return result
 
@@ -658,6 +676,7 @@ class CADGraphExecutor:
                         doc_title = get_com_member(model, "GetTitle")
                         if doc_title:
                             get_com_member(sw, "CloseDoc", doc_title)
+                    self.last_model_doc = None
                 except Exception as close_err:
                     # 清理异常只记录诊断，绝不覆盖建模原始错误
                     result.diagnostics["close_doc_error"] = str(close_err)
@@ -880,11 +899,12 @@ class CADGraphExecutor:
                         raise ValueError(f"sketch_fillets 半径必须大于 0: {r_m}")
                     if "x_m" in sf and "y_m" in sf:
                         try:
+                            model.ClearSelection2(True)
                             model.Extension.SelectByID2(
-                                "", "SKETCHPOINT", float(sf["x_m"]), float(sf["y_m"]), 0.0, False, 0, None, 0
+                                "", "SKETCHPOINT", float(sf["x_m"]), float(sf["y_m"]), 0.0, False, 0, _callout_variant(), 0
                             )
-                        except Exception:
-                            pass
+                        except Exception as sel_err:
+                            logger.warning(f"sketch_fillets 选点异常: {sel_err}")
                     model.SketchManager.CreateFillet(r_m, 1)
 
             # 若请求自动标注尺寸，在草图退出前施加真实 DisplayDimension
@@ -1158,9 +1178,9 @@ class CADGraphExecutor:
             base_plane = str(args.get("base_plane") or args.get("plane") or "Front Plane")
             offset_m = _dim_m(args, "offset_m", "offset_mm", default=0.0) or 0.0
             try:
-                from .sw_part import _get_plane_name_candidates, _callout_variant
+                from .sw_part import _get_plane_name_candidates
             except ImportError:
-                from sw_part import _get_plane_name_candidates, _callout_variant
+                from sw_part import _get_plane_name_candidates
 
             selected = False
             model.ClearSelection2(True)
@@ -1471,3 +1491,388 @@ class CADGraphExecutor:
         # -------------------------------------------------------------
         else:
             raise NotImplementedError(f"FeatureGraph 尚未支持该特征类型分发: {ftype}")
+
+
+class _AssemblyVerificationError(RuntimeError):
+    """装配体几何验收或干涉检查未通过时触发严格回滚的内部异常。"""
+
+    def __init__(self, message: str, spec_verification: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.spec_verification = spec_verification
+
+
+class AssemblyGraphExecutor:
+    """
+    装配体级 IR 执行引擎：
+    - 受控内联子零件落盘（DSH_ALLOWED_ROOTS / DSH_DEFAULT_CWD / 同级 _asm_parts/）与文档预算控制（close_on_finish=True）；
+    - 新建装配体 -> add_component（None 立即抛错）-> comp_map[comp.id] 精确映射 -> set_component_fixed -> 可选位姿变换；
+    - add_mate_by_component_entities 实体映射配合 -> inspect_interference -> 可选 verify_cad_spec -> 通过后再保存；
+    - 严格故障回滚顺序：① 关闭装配体文档 -> ② 关闭未关闭的内联子零件文档 -> ③ 仅删除 inline_created_files（绝不删外部既有 part_path）。
+    """
+
+    def __init__(self, sw_app: Optional[Any] = None, sta_worker: Optional[Any] = None) -> None:
+        self._sw_app = sw_app
+        self._sta_worker = sta_worker
+
+    def _get_worker(self):
+        if self._sta_worker is not None:
+            return self._sta_worker
+        try:
+            return get_sta_worker()
+        except Exception as exc:
+            logger.warning(f"无法获取 STA Worker: {exc}")
+            return None
+
+    @staticmethod
+    def _resolve_inline_part_path(
+        comp: Any,
+        output_assembly_path: Optional[str],
+    ) -> str:
+        try:
+            from .path_security import require_allowed_path, validate_path_against_allowed_roots
+        except ImportError:
+            from path_security import require_allowed_path, validate_path_against_allowed_roots
+
+        if getattr(comp, "save_path", None):
+            candidate = str(comp.save_path).strip()
+        elif output_assembly_path:
+            out_p = Path(str(output_assembly_path))
+            candidate = str(out_p.parent / "_asm_parts" / f"{comp.id}.SLDPRT")
+        else:
+            base_root = os.environ.get("DSH_DEFAULT_CWD", "").strip()
+            if not base_root:
+                raw_roots = os.environ.get("DSH_ALLOWED_ROOTS", "").strip()
+                if raw_roots:
+                    try:
+                        parsed = json.loads(raw_roots)
+                        if isinstance(parsed, list) and parsed and isinstance(parsed[0], str):
+                            base_root = parsed[0].strip()
+                    except Exception:
+                        base_root = raw_roots.split(os.pathsep)[0].strip()
+            if not base_root:
+                raise PermissionError(
+                    f"Access denied: inline component '{comp.id}' requires save_path, output_assembly_path, "
+                    "DSH_DEFAULT_CWD, or DSH_ALLOWED_ROOTS (refusing %TEMP%/repo/vendor)."
+                )
+            candidate = str(Path(base_root) / "_asm_parts" / f"{comp.id}.SLDPRT")
+
+        if not validate_path_against_allowed_roots(candidate):
+            raise PermissionError(
+                f"Access denied: inline component path '{candidate}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
+            )
+        return require_allowed_path(candidate, label="save_path")
+
+    def execute(
+        self,
+        assembly_input: Any,
+        output_assembly_path: Optional[str] = None,
+        collect_metrics: bool = True,
+        close_on_finish: bool = False,
+    ) -> Dict[str, Any]:
+        ir_asm = compile_assembly_graph_from_dict(assembly_input)
+        if output_assembly_path is not None:
+            try:
+                from .path_security import require_allowed_path, validate_path_against_allowed_roots
+            except ImportError:
+                from path_security import require_allowed_path, validate_path_against_allowed_roots
+            out_str = str(output_assembly_path).strip()
+            if not out_str or not validate_path_against_allowed_roots(out_str):
+                raise PermissionError(
+                    f"Access denied: output_assembly_path '{output_assembly_path}' is outside allowed roots"
+                )
+            output_assembly_path = require_allowed_path(out_str, label="output_assembly_path")
+
+        worker = self._get_worker()
+        if worker is not None and hasattr(worker, "execute"):
+            return worker.execute(
+                lambda: self._execute_internal(
+                    ir_asm=ir_asm,
+                    output_assembly_path=output_assembly_path,
+                    collect_metrics=collect_metrics,
+                    close_on_finish=close_on_finish,
+                )
+            )
+        return self._execute_internal(
+            ir_asm=ir_asm,
+            output_assembly_path=output_assembly_path,
+            collect_metrics=collect_metrics,
+            close_on_finish=close_on_finish,
+        )
+
+    def _execute_internal(
+        self,
+        ir_asm: AssemblyGraphIR,
+        output_assembly_path: Optional[str],
+        collect_metrics: bool,
+        close_on_finish: bool,
+    ) -> Dict[str, Any]:
+        try:
+            from . import sw_assembly
+            from . import sw_measure
+            from .path_security import require_allowed_path
+            from .sw_self_heal import verify_cad_spec
+        except ImportError:
+            import sw_assembly
+            import sw_measure
+            from path_security import require_allowed_path
+            from sw_self_heal import verify_cad_spec
+
+        t0 = time.time()
+        sw = self._sw_app
+        asm_model: Optional[Any] = None
+        asm_doc_title = ""
+        inline_created_files: List[str] = []
+        open_inline_docs: List[Tuple[Any, str]] = []
+        resolved_part_paths: Dict[str, str] = {}
+        inline_results: Dict[str, Any] = {}
+        inserted_components: Dict[str, Any] = {}
+        mate_results: List[Dict[str, Any]] = []
+        interference_report: Optional[Dict[str, Any]] = None
+        mass_properties: Optional[Dict[str, Any]] = None
+        bounding_box: Optional[Dict[str, Any]] = None
+        spec_verification: Optional[Dict[str, Any]] = None
+        saved_file_path: Optional[str] = None
+        rolled_back = False
+
+        try:
+            if sw is None:
+                sw, _active = connect_solidworks(wait_seconds=15, visible=False)
+                if sw is None:
+                    raise RuntimeError("无法连接到本地 SolidWorks COM 实例")
+
+            # 1. 解析外部路径并受控构建内联子零件（单件构建完立即 close_on_finish=True 控预算）
+            for comp in ir_asm.components:
+                if comp.part_path is not None and str(comp.part_path).strip():
+                    resolved_part_paths[comp.id] = require_allowed_path(
+                        str(comp.part_path), label="part_path"
+                    )
+                    continue
+
+                target_part = self._resolve_inline_part_path(comp, output_assembly_path)
+                Path(target_part).parent.mkdir(parents=True, exist_ok=True)
+                existed_before = os.path.exists(target_part)
+
+                part_exec = CADGraphExecutor(
+                    sta_worker=None,
+                    sw_app=sw,
+                    enable_task_context=True,
+                    auto_rollback_on_failure=True,
+                )
+                part_res = part_exec.execute(
+                    graph_input=comp.inline_graph,
+                    output_part_path=target_part,
+                    model_doc=None,
+                    collect_metrics=collect_metrics,
+                    close_on_finish=True,
+                    preflight_dfm=True,
+                    apply_equations=True,
+                )
+                if not existed_before and os.path.exists(target_part):
+                    inline_created_files.append(target_part)
+
+                rem_doc = getattr(part_exec, "last_model_doc", None)
+                if rem_doc is not None:
+                    created_info = getattr(part_res, "created_document", None) or {}
+                    rem_title = str(created_info.get("title") or get_com_member(rem_doc, "GetTitle", default="") or "")
+                    open_inline_docs.append((rem_doc, rem_title))
+
+                if not part_res.success:
+                    diag = getattr(part_res, "diagnostics", {}) or {}
+                    raise RuntimeError(
+                        f"内联子零件 '{comp.id}' 构建失败: {diag.get('primary_failure') or part_res.failed_nodes}"
+                    )
+                resolved_part_paths[comp.id] = target_part
+                inline_results[comp.id] = {
+                    "part_path": target_part,
+                    "succeeded_nodes": list(getattr(part_res, "succeeded_nodes", None) or []),
+                }
+
+            # 2. 创建装配体文档
+            asm_model = new_document(sw, "assembly")
+            if asm_model is None:
+                raise RuntimeError("无法创建 SolidWorks 装配体文档")
+            asm_doc_title = str(get_com_member(asm_model, "GetTitle", default="") or "")
+
+            # 3. 逐一插入零部件，建立精确 comp_map 并显式固定/浮动与可选变换
+            comp_map: Dict[str, Any] = {}
+            for comp in ir_asm.components:
+                part_file = resolved_part_paths[comp.id]
+                x_m = float(comp.x_mm) / 1000.0
+                y_m = float(comp.y_mm) / 1000.0
+                z_m = float(comp.z_mm) / 1000.0
+                comp_obj = sw_assembly.add_component(
+                    asm_model,
+                    part_file,
+                    x=x_m,
+                    y=y_m,
+                    z=z_m,
+                    config_name=comp.config_name,
+                    sw=sw,
+                )
+                if comp_obj is None:
+                    raise RuntimeError(f"插入组件 '{comp.id}' ({part_file}) 失败: add_component 返回 None")
+
+                comp_map[comp.id] = comp_obj
+                sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=bool(comp.fixed))
+                if float(comp.angle_x_deg) != 0.0:
+                    sw_assembly.apply_component_transform_x(
+                        comp_obj,
+                        x_m,
+                        y_m,
+                        z_m,
+                        angle_rad=math.radians(float(comp.angle_x_deg)),
+                    )
+                inserted_components[comp.id] = {
+                    "name": get_com_member(comp_obj, "Name2", default=comp.id),
+                    "part_path": part_file,
+                    "fixed": bool(comp.fixed),
+                }
+
+            # 4. 添加实体映射配合
+            for m in ir_asm.mates:
+                ca = comp_map[m.component_a]
+                cb = comp_map[m.component_b]
+                mate_obj = sw_assembly.add_mate_by_component_entities(
+                    asm_model,
+                    ca,
+                    cb,
+                    mate_type=m.mate_type,
+                    entity_a=m.entity_a,
+                    entity_b=m.entity_b,
+                    distance_m=float(m.distance_mm) / 1000.0,
+                    lock_rotation=bool(m.lock_rotation),
+                    name=m.name,
+                )
+                mate_results.append({
+                    "id": m.id,
+                    "mate_type": m.mate_type,
+                    "name": m.name or get_com_member(mate_obj, "Name", default=m.id),
+                    "created": mate_obj is not None,
+                })
+
+            try:
+                get_com_member(asm_model, "EditRebuild3")
+            except Exception:
+                pass
+
+            # 5. 干涉检查
+            interference_report = sw_measure.inspect_interference(asm_model)
+            interf_count = interference_report.get("interference_count")
+            interf_errors = interference_report.get("errors") or []
+            if ir_asm.require_zero_interference and (
+                interf_errors or interf_count is None or int(interf_count) > 0
+            ):
+                raise RuntimeError(
+                    f"装配体零干涉校验失败: interference_count={interf_count}, errors={interf_errors}"
+                )
+
+            # 6. 可选度量采集与 SPADA 几何验收
+            diagnostics: Dict[str, Any] = {}
+            if collect_metrics:
+                try:
+                    mass_properties = collect_mass_properties(asm_model)
+                except Exception as m_err:
+                    logger.debug(f"装配体质量属性读取异常: {m_err}")
+                try:
+                    bounding_box = collect_bounding_box(asm_model)
+                except Exception as b_err:
+                    logger.debug(f"装配体包围盒读取异常: {b_err}")
+
+            if ir_asm.verification_spec is not None:
+                exec_summary = {
+                    "success": True,
+                    "mass_properties": mass_properties or {},
+                    "bounding_box": bounding_box or {},
+                    "diagnostics": diagnostics,
+                    "interference": interference_report or {},
+                    "created_features": [mr["name"] for mr in mate_results if mr.get("name")],
+                    "succeeded_nodes": list(inserted_components.keys()) + [mr["id"] for mr in mate_results],
+                }
+                spec_verification = verify_cad_spec(exec_summary, ir_asm.verification_spec)
+                if not spec_verification.get("passed"):
+                    raise _AssemblyVerificationError(
+                        f"装配体 SPADA 几何验收未通过: {spec_verification.get('failed_assertions')}",
+                        spec_verification=spec_verification,
+                    )
+
+            # 7. 全部通过后落盘保存装配体
+            if output_assembly_path:
+                save_document(asm_model, output_assembly_path)
+                saved_file_path = output_assembly_path
+
+            out_payload: Dict[str, Any] = {
+                "success": True,
+                "status": "COMPLETED",
+                "assembly_id": ir_asm.assembly_id,
+                "components": inserted_components,
+                "inline_parts": inline_results,
+                "mates": mate_results,
+                "interference": interference_report,
+                "mass_properties": mass_properties,
+                "bounding_box": bounding_box,
+                "saved_file_path": saved_file_path,
+                "duration_ms": (time.time() - t0) * 1000.0,
+            }
+            if spec_verification is not None:
+                out_payload["spec_verification"] = spec_verification
+            return out_payload
+
+        except Exception as exc:
+            rolled_back = True
+            rollback_actions: List[str] = []
+            # 严格回滚顺序：① 关闭装配体文档 -> ② 关闭任何仍打开的内联子零件文档 -> ③ 仅删 inline_created_files
+            if asm_model is not None and sw is not None:
+                try:
+                    t_asm = asm_doc_title or str(get_com_member(asm_model, "GetTitle", default="") or "")
+                    if t_asm:
+                        get_com_member(sw, "CloseDoc", t_asm)
+                        rollback_actions.append(f"close_assembly:{t_asm}")
+                except Exception as rb_asm_err:
+                    rollback_actions.append(f"close_assembly_error:{rb_asm_err}")
+
+            for p_doc, p_title in open_inline_docs:
+                if sw is None:
+                    break
+                try:
+                    t_part = p_title or str(get_com_member(p_doc, "GetTitle", default="") or "")
+                    if t_part:
+                        get_com_member(sw, "CloseDoc", t_part)
+                        rollback_actions.append(f"close_inline_part:{t_part}")
+                except Exception as rb_part_err:
+                    rollback_actions.append(f"close_inline_part_error:{rb_part_err}")
+
+            for fp in inline_created_files:
+                try:
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                        rollback_actions.append(f"delete_inline_file:{fp}")
+                except Exception as rm_err:
+                    rollback_actions.append(f"delete_inline_file_error:{fp}:{rm_err}")
+
+            err_payload: Dict[str, Any] = {
+                "success": False,
+                "status": "ROLLED_BACK",
+                "assembly_id": ir_asm.assembly_id,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "components": inserted_components,
+                "mates": mate_results,
+                "interference": interference_report,
+                "rollback_occurred": True,
+                "rollback_actions": rollback_actions,
+                "duration_ms": (time.time() - t0) * 1000.0,
+            }
+            if isinstance(exc, _AssemblyVerificationError) and exc.spec_verification is not None:
+                err_payload["spec_verification"] = exc.spec_verification
+            elif spec_verification is not None:
+                err_payload["spec_verification"] = spec_verification
+            return err_payload
+
+        finally:
+            if close_on_finish and not rolled_back and asm_model is not None and sw is not None:
+                try:
+                    t_asm = asm_doc_title or str(get_com_member(asm_model, "GetTitle", default="") or "")
+                    if t_asm:
+                        get_com_member(sw, "CloseDoc", t_asm)
+                except Exception:
+                    pass

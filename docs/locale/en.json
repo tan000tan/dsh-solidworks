@@ -1,6 +1,6 @@
 {
   "title": "SolidWorks",
-  "description": "Drive a local SolidWorks desktop through MCP: 88 CAD tools for parts, assemblies, drawings, DFM checks, and FEA. Read-only by default - only 26 read-only tools are published until you raise the plugin mode.",
+  "description": "Drive a local SolidWorks desktop through MCP: 89 CAD tools for parts, assemblies, drawings, DFM checks, and FEA. Read-only by default - only 26 read-only tools are published until you raise the plugin mode.",
   "tags": ["solidworks", "cad", "mechanical", "3d", "mcp"],
   "entry": {
     "summary": "SolidWorks tools run against your own desktop session. Under the default read-only mode only 26 read-only inspection tools are published; switch the plugin mode to \"standard\" for modelling or \"full\" for save/export/close. High-risk calls require an interactive approval prompt in the DSH host UI - the plugin cannot approve itself (solidworks_confirm is diagnostic-only and always refused).",

@@ -4,7 +4,7 @@
 每一条都能对应到一个可复现的命令；下文严格区分 **v0.5.0 定向复测项** 与 **沿用 v0.3.2 全量历史基线**。
 写着 *未验证* 的条目，请当成"能力未知"，而不要当成"可用"。
 
-插件注册 **88 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。工具总数由 `tests/package.test.js` 对着 `lib/policy.js` 的
+插件注册 **89 个 MCP 工具 + 3 个宿主元工具**（`solidworks_status`、`solidworks_confirm`、`solidworks_setup_runtime`）。工具总数由 `tests/package.test.js` 对着 `lib/policy.js` 的
 `RISK_TABLE` 断言，因此这一页不会和代码脱节。
 
 - 验证日期：2026-11-26（v0.5.0 定向 L4 与离线回归；v0.3.2 全量 L4 基线采集于 2026-11-18）
@@ -49,17 +49,17 @@
 
 | 套件 | 断言数 | 覆盖内容 |
 | :--- | ---: | :--- |
-| `tests/policy.test.js` | 30 | 风险表、模式门禁、审批绑定、拒绝路径 |
+| `tests/policy.test.js` | 32 | 风险表、模式门禁、审批绑定、拒绝路径 |
 | `tests/mcp.test.js` | 17 | MCP 握手、工具注册、Schema 形状 |
 | `tests/schema.test.js` | 26 | 已注册工具的输入/输出 Schema 一致性 |
 | `tests/package.test.js` | 12 | 打包内容、文档与产品口径一致、路径泄露与来源守卫 |
 | `tests/audit.test.js` | 30 | 审计日志写入、脱敏、失败路径 |
-| `tests/host.test.js` | 39 | DSH 宿主集成、配置解析、发现逻辑 |
-| `tests/crash.test.js` | 9 | 崩溃与重启恢复路径 |
+| `tests/host.test.js` | 43 | DSH 宿主集成、配置解析、发现逻辑 |
+| `tests/crash.test.js` | 10 | 崩溃与重启恢复路径 |
 | `tests/audit_outcome.test.js` | 8 | 接受 / 拒绝 / 失败三类调用的审计记录 |
-| `tests/dsh_adapter_scripts.test.js` | 6 | profile patch 合并（保留用户键）、Bundle 模式守卫、注销范围 |
+| `tests/dsh_adapter_scripts.test.js` | 8 | profile patch 合并（保留用户键）、Bundle 模式守卫、注销范围 |
 
-运行器口径：**合计 **211 项断言**，20 个顶层套件** —— 上面 9 个 `*.test.js` 套件、10 个
+运行器口径：**合计 **213 项断言**，20 个顶层套件** —— 上面 9 个 `*.test.js` 套件、10 个
 `*.mjs` 套件（`approval_security_adversarial_test.mjs`、`cordis_activation_test.mjs`、
 `cordis_service_registration_test.mjs`、`d02_d12_d13_config_and_discovery_test.mjs`、
 `r1_r5_security_matrix_test.mjs`、`runtime_isolation_test.mjs`、
@@ -67,7 +67,7 @@
 `phase3_productization_test.js`、`release-swarm`），以及一个聚合套件（`python-all`），
 它负责跑下面的 Python 套件。
 
-Python 套件（`scripts/run_all_python_tests.py`）：**45 个套件、341 个 unittest 用例、
+Python 套件（`scripts/run_all_python_tests.py`）：**57 个套件、427 个 unittest 用例、
 0 skipped、0 failed**。它们覆盖 vendored 引擎的纯逻辑路径、路径安全、job 状态机、尺寸链路、
 工具注册表完整性（`tests/tool_registry_integrity_test.py`，装饰器绑错函数就会失败）、v0.3.3 缺陷回归守卫（`tests/v033_remediation_test.py`）以及
 fake-COM 层。这里通过只意味着 *Python 代码按规格对假对象工作*，不构成对 SolidWorks 的证据。

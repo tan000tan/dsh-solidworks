@@ -6,7 +6,7 @@ Applies to: plugin 0.3.2; Windows 10 / 11 x64; DSH `>=0.1.7-rc.2`; Node `>=22.12
 
 ## 1. What this plugin does
 
-`dsh-solidworks` is a DeepSeek Harness (DSH) plugin. It starts a local Python MCP service (`vendor/solidworks-automation-skill/mcp-server/server.py`), connects to the locally installed SolidWorks through COM, and publishes that service's tools to the AI assistant inside DSH. It currently registers 88 CAD tools; DSH adds 3 host-side meta tools (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`), for 91 in total.
+`dsh-solidworks` is a DeepSeek Harness (DSH) plugin. It starts a local Python MCP service (`vendor/solidworks-automation-skill/mcp-server/server.py`), connects to the locally installed SolidWorks through COM, and publishes that service's tools to the AI assistant inside DSH. It currently registers 89 CAD tools; DSH adds 3 host-side meta tools (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`), for 92 in total.
 
 | Can do | Cannot do |
 | --- | --- |

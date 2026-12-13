@@ -12,9 +12,13 @@
 """
 from __future__ import annotations
 
+import ctypes
+import logging
 import os
 import sys
 import threading
+import time
+from ctypes import wintypes
 
 if __name__ == "sw_backend" and "scripts.sw_backend" not in sys.modules:
     sys.modules["scripts.sw_backend"] = sys.modules[__name__]
@@ -22,6 +26,101 @@ elif __name__ == "scripts.sw_backend" and "sw_backend" not in sys.modules:
     sys.modules["sw_backend"] = sys.modules[__name__]
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("solidworks_backend")
+
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_OPEN_EXISTING = 3
+_FILE_FLAG_OVERLAPPED = 0x40000000
+_ERROR_IO_PENDING = 997
+_ERROR_BROKEN_PIPE = 109
+_ERROR_MORE_DATA = 234
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 258
+_MAX_PIPE_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class _OVERLAPPED_OFFSET(ctypes.Structure):
+    _fields_ = [("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD)]
+
+
+class _OVERLAPPED_UNION(ctypes.Union):
+    _fields_ = [("DUMMYSTRUCTNAME", _OVERLAPPED_OFFSET), ("Pointer", ctypes.c_void_p)]
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _anonymous_ = ("DUMMYUNIONNAME",)
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("DUMMYUNIONNAME", _OVERLAPPED_UNION),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
+def _get_pipe_kernel32():
+    """获取独立 kernel32 WinDLL（use_last_error=True）并显式声明 Overlapped 管道 API 签名。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+
+    kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+    kernel32.GetOverlappedResult.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_OVERLAPPED),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+    ]
+    kernel32.GetOverlappedResult.restype = wintypes.BOOL
+
+    kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_OVERLAPPED)]
+    kernel32.CancelIoEx.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    return kernel32
 
 
 class SolidWorksBackend(ABC):
@@ -103,9 +202,12 @@ class CSharpPipeBackend(SolidWorksBackend):
         self,
         pipe_name: str = r"\\.\pipe\dsh_sw_fastpath",
         fallback: Optional[LocalComBackend] = None,
+        timeout_ms: int = 3000,
     ) -> None:
         self.pipe_name = pipe_name
         self._fallback = fallback or LocalComBackend()
+        self.timeout_ms: int = max(1, int(timeout_ms))
+        self.last_error: Optional[str] = None
 
     def bind_connector(self, fn: Callable[..., Tuple[Any, Any]]) -> None:
         """透传连接函数至回退后端，保持与服务端 ``connect_solidworks`` 打桩兼容。"""
@@ -115,34 +217,192 @@ class CSharpPipeBackend(SolidWorksBackend):
         if os.name != "nt":
             return False
         try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            wait_fn = kernel32.WaitNamedPipeW
-            wait_fn.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
-            wait_fn.restype = wintypes.BOOL
-            return bool(wait_fn(self.pipe_name, 50))
+            kernel32 = _get_pipe_kernel32()
+            return bool(kernel32.WaitNamedPipeW(self.pipe_name, min(self.timeout_ms, 500)))
         except Exception:
             return False
 
     def _call_pipe(self, method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         import json as _json
 
+        self.last_error = None
+        if os.name != "nt":
+            self.last_error = "pipe_unsupported_non_windows"
+            return None
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        deadline = time.monotonic() + (self.timeout_ms / 1000.0)
+
+        try:
+            kernel32 = _get_pipe_kernel32()
+            if not kernel32.WaitNamedPipeW(self.pipe_name, min(self.timeout_ms, 500)):
+                err = ctypes.get_last_error()
+                self.last_error = f"pipe_unavailable: WaitNamedPipeW failed (win32_error={err})"
+                logger.warning(self.last_error)
+                return None
+
+            h_pipe = kernel32.CreateFileW(
+                self.pipe_name,
+                _GENERIC_READ | _GENERIC_WRITE,
+                0,
+                None,
+                _OPEN_EXISTING,
+                _FILE_FLAG_OVERLAPPED,
+                None,
+            )
+            if not h_pipe or h_pipe == invalid_handle:
+                err = ctypes.get_last_error()
+                self.last_error = f"pipe_open_failed: CreateFileW failed (win32_error={err})"
+                logger.warning(self.last_error)
+                return None
+        except Exception as exc:
+            self.last_error = f"pipe_init_error: {exc}"
+            logger.warning(self.last_error)
+            return None
+
+        def _wait_overlapped(ov: _OVERLAPPED, op_label: str) -> Optional[int]:
+            rem_ms = max(1, int((deadline - time.monotonic()) * 1000.0))
+            wait_rc = kernel32.WaitForSingleObject(ov.hEvent, rem_ms)
+            if wait_rc == _WAIT_TIMEOUT:
+                kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
+                self.last_error = f"pipe_timeout: {op_label} exceeded {self.timeout_ms}ms"
+                logger.warning(self.last_error)
+                return None
+            if wait_rc != _WAIT_OBJECT_0:
+                err = ctypes.get_last_error()
+                kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
+                self.last_error = f"pipe_wait_failed: {op_label} rc={wait_rc}, win32_error={err}"
+                logger.warning(self.last_error)
+                return None
+            transferred = wintypes.DWORD(0)
+            if not kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), False):
+                err = ctypes.get_last_error()
+                self.last_error = f"pipe_overlapped_error: {op_label} GetOverlappedResult failed (win32_error={err})"
+                logger.warning(self.last_error)
+                return None
+            return int(transferred.value)
+
         try:
             req = _json.dumps({"method": method, "params": params or {}}, ensure_ascii=False).encode("utf-8") + b"\n"
-            with open(self.pipe_name, "r+b", buffering=0) as pipe:
-                pipe.write(req)
-                pipe.flush()
-                raw = pipe.readline()
-            if not raw:
+            offset = 0
+            while offset < len(req):
+                if time.monotonic() >= deadline:
+                    self.last_error = f"pipe_timeout: write exceeded {self.timeout_ms}ms"
+                    logger.warning(self.last_error)
+                    return None
+                h_ev = kernel32.CreateEventW(None, True, False, None)
+                if not h_ev:
+                    err = ctypes.get_last_error()
+                    self.last_error = f"pipe_event_failed: CreateEventW write failed (win32_error={err})"
+                    logger.warning(self.last_error)
+                    return None
+                try:
+                    ov = _OVERLAPPED()
+                    ov.hEvent = h_ev
+                    chunk = req[offset:]
+                    wbuf = ctypes.create_string_buffer(chunk, len(chunk))
+                    written = wintypes.DWORD(0)
+                    ok = kernel32.WriteFile(h_pipe, wbuf, len(chunk), ctypes.byref(written), ctypes.byref(ov))
+                    if ok:
+                        n_written = int(written.value)
+                    else:
+                        err = ctypes.get_last_error()
+                        if err != _ERROR_IO_PENDING:
+                            self.last_error = f"pipe_write_failed: WriteFile failed (win32_error={err})"
+                            logger.warning(self.last_error)
+                            return None
+                        n_res = _wait_overlapped(ov, "write")
+                        if n_res is None:
+                            return None
+                        n_written = min(len(chunk), n_res)
+                    if n_written <= 0:
+                        self.last_error = "pipe_write_failed: 0 bytes written"
+                        logger.warning(self.last_error)
+                        return None
+                    offset += n_written
+                finally:
+                    kernel32.CloseHandle(h_ev)
+
+            chunks: List[bytes] = []
+            total_bytes = 0
+            while True:
+                if time.monotonic() >= deadline:
+                    self.last_error = f"pipe_timeout: read exceeded {self.timeout_ms}ms"
+                    logger.warning(self.last_error)
+                    return None
+                h_ev = kernel32.CreateEventW(None, True, False, None)
+                if not h_ev:
+                    err = ctypes.get_last_error()
+                    self.last_error = f"pipe_event_failed: CreateEventW read failed (win32_error={err})"
+                    logger.warning(self.last_error)
+                    return None
+                try:
+                    ov = _OVERLAPPED()
+                    ov.hEvent = h_ev
+                    rbuf = ctypes.create_string_buffer(4096)
+                    read_len = wintypes.DWORD(0)
+                    ok = kernel32.ReadFile(h_pipe, rbuf, 4096, ctypes.byref(read_len), ctypes.byref(ov))
+                    if ok:
+                        n_read = int(read_len.value)
+                    else:
+                        err = ctypes.get_last_error()
+                        if err == _ERROR_MORE_DATA:
+                            n_read = int(read_len.value)
+                        elif err == _ERROR_IO_PENDING:
+                            n_res = _wait_overlapped(ov, "read")
+                            if n_res is None:
+                                return None
+                            n_read = n_res
+                        elif err == _ERROR_BROKEN_PIPE:
+                            break
+                        else:
+                            self.last_error = f"pipe_read_failed: ReadFile failed (win32_error={err})"
+                            logger.warning(self.last_error)
+                            return None
+                    if n_read <= 0:
+                        break
+                    total_bytes += n_read
+                    if total_bytes > _MAX_PIPE_RESPONSE_BYTES:
+                        self.last_error = f"pipe_response_too_large: exceeded {_MAX_PIPE_RESPONSE_BYTES} bytes"
+                        logger.warning(self.last_error)
+                        return None
+                    piece = rbuf.raw[:n_read]
+                    chunks.append(piece)
+                    if b"\n" in piece:
+                        break
+                finally:
+                    kernel32.CloseHandle(h_ev)
+
+            raw_bytes = b"".join(chunks)
+            if not raw_bytes:
+                self.last_error = "pipe_empty_response"
+                logger.warning(self.last_error)
                 return None
-            data = _json.loads(raw.decode("utf-8"))
-            if isinstance(data, dict) and data.get("status") == "ok":
-                return data
-        except Exception:
+            first_line = raw_bytes.split(b"\n", 1)[0]
+            try:
+                data = _json.loads(first_line.decode("utf-8"))
+            except Exception as json_err:
+                self.last_error = f"pipe_json_error: {json_err}"
+                logger.warning(self.last_error)
+                return None
+
+            if isinstance(data, dict):
+                if data.get("status") == "ok":
+                    return data
+                srv_msg = data.get("message") or data.get("error") or str(data)
+                self.last_error = f"pipe_server_error: {srv_msg}"
+                logger.warning(self.last_error)
+                return None
+
+            self.last_error = "pipe_invalid_payload: expected JSON object"
+            logger.warning(self.last_error)
             return None
-        return None
+        except Exception as exc:
+            self.last_error = f"pipe_unexpected_error: {exc}"
+            logger.warning(self.last_error)
+            return None
+        finally:
+            kernel32.CloseHandle(h_pipe)
 
     def connect(self, **kwargs: Any) -> Tuple[Any, Any]:
         return self._fallback.connect(**kwargs)
@@ -154,7 +414,13 @@ class CSharpPipeBackend(SolidWorksBackend):
         return self._fallback.query_edges(model, body_index=body_index)
 
     def describe(self) -> Dict[str, Any]:
-        return {"backend": self.name, "pipe_name": self.pipe_name, "pipe_available": self.is_pipe_available()}
+        return {
+            "backend": self.name,
+            "pipe_name": self.pipe_name,
+            "pipe_available": self.is_pipe_available(),
+            "timeout_ms": self.timeout_ms,
+            "last_error": self.last_error,
+        }
 
 
 _registry_lock = threading.Lock()

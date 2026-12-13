@@ -1,6 +1,6 @@
 {
   "title": "SolidWorks",
-  "description": "通过 MCP 驱动本机 SolidWorks 桌面：88 个 CAD 工具，覆盖零件、装配、工程图、DFM 检查与 FEA。默认只读——在你提高插件档位之前只发布 26 个只读工具。",
+  "description": "通过 MCP 驱动本机 SolidWorks 桌面：89 个 CAD 工具，覆盖零件、装配、工程图、DFM 检查与 FEA。默认只读——在你提高插件档位之前只发布 26 个只读工具。",
   "tags": ["solidworks", "cad", "机械", "三维", "mcp"],
   "entry": {
     "summary": "SolidWorks 工具作用在你自己的桌面会话上。默认只读档位下只发布 26 个只读检查工具；建模需把插件档位切换到 \"standard\"，保存/导出/关闭需切换到 \"full\"。高风险调用必须在 DSH 宿主界面里由人确认——插件无法自我授权（solidworks_confirm 仅用于诊断，且恒被拒绝）。",

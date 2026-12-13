@@ -376,8 +376,8 @@ class TestDoctorToolsetIntegrity(unittest.TestCase):
             self.assertIn("MCP_TOOLSET_INTEGRITY", checks)
             tool_check = checks["MCP_TOOLSET_INTEGRITY"]
             self.assertEqual(tool_check["level"], "PASS", tool_check)
-            self.assertIn("91", tool_check["summary"])
-            self.assertNotIn("91/73", tool_check["summary"])
+            self.assertIn("92", tool_check["summary"])
+            self.assertNotIn("92/73", tool_check["summary"])
 
 
 class TestMC1LegacyGapCoverage(unittest.TestCase):

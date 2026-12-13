@@ -977,7 +977,7 @@ def revolve_cut(model, sketch_name, angle_rad, axis_sketch_name=None):
             0, 0, 0, True, True, True,
         )
     elif hasattr(fm, "FeatureRevolveCut") and callable(getattr(fm, "FeatureRevolveCut", None)):
-        feat = fm.FeatureRevolveCut(float(angle_rad), False, 0.0, 0, 0, False, True, True)
+        feat = fm.FeatureRevolveCut(float(angle_rad), False, 0.0, 0, 0, False, True)
     else:
         raise AttributeError("SolidWorks FeatureManager 未暴露 FeatureRevolve2 或 FeatureRevolveCut 接口")
 
@@ -1308,7 +1308,8 @@ def combine(model, body_names=None, operation="add"):
     if fm is None or not callable(getattr(fm, "InsertCombineFeature", None)):
         raise AttributeError("SolidWorks FeatureManager 未暴露 InsertCombineFeature 接口")
 
-    feat = fm.InsertCombineFeature(op_code, None, None)
+    empty_var = _callout_variant()
+    feat = fm.InsertCombineFeature(op_code, empty_var, empty_var)
     try:
         model.EditRebuild3()
     except Exception:

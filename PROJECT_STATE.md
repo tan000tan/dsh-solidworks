@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC1 隔离施工窗口，2 项 P0 定点修复已收口） |
+| 当前施工分支 | `feat/v0.8.0`（v0.8.0-MC2 隔离施工窗口） |
 | 基线分支 / Commit | `main` @ `0febc5a` (`v0.7.0`) |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.7.0`（发布冻结，保持 `0.7.0`） |
 | 线上 DSH 市场已发布版本 | `v0.5.0` -> `v0.7.0` |
-| 当前微循环 | **v0.8.0-MC1（多图元复合草图 + 5 类高级特征 + DSH 0.3.0-rc.1 & CUA 窗口上下文 + 双层符号沙箱与 P1/P2 清零）** |
-| 门禁状态 | `[v0.8.0-MC1 2 项 P0 定点修复收口 & 4 道离线门禁全绿（20/20 JS + 56/56 Python + doc-check 24 PASS/0 FAIL/0 SKIP + fault-injection 25/25 PASS）]` |
+| 当前微循环 | **v0.8.0-MC2（SPADA 确定性几何 TDD 验收闭环 + 装配体级 IR 引擎 + Win32 Overlapped 管道超时 + MC-1 7 项 P1/P2 清零）** |
+| 门禁状态 | `[v0.8.0-MC2 4 道离线门禁全绿（20/20 JS 213 断言 + 57/57 Python 427 用例 + doc-check 24 PASS/0 FAIL/0 SKIP + fault-injection 25/25 PASS）]` |
 
 ## 2. MC-1 关键改动指针
 
@@ -66,11 +66,26 @@
 5. **v0.8.0-MC1 P0 阻断定点修复（2/2 清零）**：
    - `P0-1`：`sw_part.py:draft` 与 `cad_graph_executor.py` 移除不存在的 `InsertFeatureDraft` / `InsertDraft2`，改为调用 SolidWorks 官方 `IFeatureManager::InsertMultiFaceDraft(Angle, FlipDir, EdgeDraft, PropType, IsStepDraft, IsBodyDraft)` 精确 6 参数签名，保持 `draft_type` / `step_draft_type` 向后兼容映射，并修正 `tests/v08_mc1_test.py` 假绿 Mock。
    - `P0-2`：`lib/policy.js:isSymbolicDimExpr` 移除易被绕过的正则判定，替换为零外部依赖词法器（128 token 上限，拒绝 `True`/`False`/`None` 与任意非法字符/点分扩展名）+ 递归下降算术解析器（最大深度 24，严格消费到 EOF，逗号仅限 `abs`/`min`/`max`/`round` 参数列表，要求至少含 1 个数值或白名单调用），与 Python `path_security.py:_is_symbolic_dim_expr` 同源；并在 `tests/policy.test.js` 补齐含非空 `allowedRoots` + `normalizePathArgs` 的完整对抗矩阵。
-6. **保留至 v0.8.0-MC2 收口的 P1/P2 瑕疵清单**：
-   - `P1`：`FeatureRevolveCut` 7 参回退（`sw_part.py` 旋转切除旧版本/晚期绑定兼容分支）。
-   - `P1`：`sketch_fillets` `_empty_callout()` 兜底兼容（空标注对象防御）。
-   - `P1`：`InsertCombineFeature` 空 VARIANT 传参（COM 晚期绑定空数组/VARIANT 兼容校准）。
-   - `P2`：`sw_process.py` 存量 `WinDLL` 引用清理统一（与 `_get_isolated_win_dlls` 对齐）。
-   - `P2`：`feature_graph_ir.py` `TOOL_MAPPING` 冗余/映射一致性收口。
-   - `P2`：`lib/index.js` `CORE_EAGER_TOOLS` 冗余工具名清理。
-   - `P2`：`scripts/generate_mcp_config.js` 空数组配置字段兜底优化。
+6. **MC-1 遗留 7 项 P1/P2 瑕疵清单（已在 v0.8.0-MC2 全部清零）**：
+   - ~~`P1`：`FeatureRevolveCut` 7 参回退~~ -> 已修正为官方 7 参签名。
+   - ~~`P1`：`sketch_fillets` `_empty_callout()` 兜底兼容~~ -> 已在选点前 `ClearSelection2(True)` 并使用 `_callout_variant()` + `logger.warning`。
+   - ~~`P1`：`InsertCombineFeature` 空 VARIANT 传参~~ -> 已改传 `_callout_variant()`。
+   - ~~`P2`：`sw_process.py` 存量 `WinDLL` 引用清理统一~~ -> 已全部替换为隔离 `ctypes.WinDLL(..., use_last_error=True)` 并显式声明 `argtypes`/`restype`。
+   - ~~`P2`：`feature_graph_ir.py` `TOOL_MAPPING` 冗余/映射一致性收口~~ -> 已将 `REVOLVE_BOSS`/`MIRROR` 对齐为 `solidworks_revolve`/`solidworks_mirror_feature`。
+   - ~~`P2`：`lib/index.js` `CORE_EAGER_TOOLS` 冗余工具名清理~~ -> 已替换为真实元工具 `solidworks_confirm`/`solidworks_setup_runtime`。
+   - ~~`P2`：`scripts/generate_mcp_config.js` 空数组配置字段兜底优化~~ -> 已在 `generate_mcp_config.js` 与 `doctor.js` 同步修复空数组 `[]` 退化。
+
+## 5. v0.8.0-MC2 关键改动指针
+
+1. **M1（SPADA 确定性几何 TDD 验收器 `CADSpecVerifier` + 断言驱动自愈）**：
+   - `cad_graph_executor.py`：`COMPLETED` 指标采集增加 `solid_body_count`（仅 `isinstance(raw_bodies, (list, tuple))` 写入，防 `MagicMock` 误计数）。
+   - `sw_self_heal.py`：新增 `verify_cad_spec` / `CADSpecVerifier`；`SelfHealingCadLoop.run_with_healing` 回填结构化失败断言码与消息；`execute_graph_with_self_healing` 新增 `verification_spec`、消除假绿体积 `1.0`、中间失败轮次传 `output_part_path=None` 防脏盘；`default_graph_adjust_fn` 支持 `VOLUME_BELOW_MIN`/`VOLUME_ABOVE_MAX`。
+   - `server.py`：`FeatureGraphExecuteInput` 新增 `verification_spec`，`self_heal=False` 未通过时标 `status="verification_failed"`。
+2. **M2（装配体级 IR 引擎 `AssemblyGraphIR` + `AssemblyGraphExecutor`）**：
+   - `sw_assembly.py`：下沉 `set_component_fixed`、改进 `add_mate5_checked` 过滤 `MateGroup` 容器、新增实体映射配合 `add_mate_by_component_entities`。
+   - `feature_graph_ir.py` & `cad_graph_executor.py`：新增 `AssemblyComponentSpec`/`AssemblyMateSpec`/`AssemblyGraphIR` 与 `AssemblyGraphExecutor`（受控 `_asm_parts/` 内联落盘、单件 `close_on_finish=True` 预算控制、零干涉与 SPADA 验收、严格三步回滚顺序绝不删外部 `part_path`）。
+   - `path_security.py`、`lib/policy.js`、`server.py`：双层沙箱空串堵洞（`part_path`/`save_path`/`output_assembly_path`），新增 HIGH 级工具 `solidworks_execute_assembly_graph`（88→89 MCP / 91→92 声明工具）。
+3. **M3（`sw_backend.py` 纯 `ctypes` Win32 Overlapped I/O 超时加固）**：
+   - `CSharpPipeBackend` 替换阻塞式 `open()`/`readline()` 为纯 `ctypes` Overlapped I/O，超时触发 `CancelIoEx` + `CloseHandle` 零线程泄漏，分块读上限 16MB，暴露 `timeout_ms` 与 `last_error`。
+4. **M4（MC-1 7 项 P1/P2 清零 + 全仓 `89 / 92` 同步）**：
+   - 完成上述 7 项 P1/P2 及 `doctor.js` 空数组修复，全仓代码/测试/中英文文档对齐为 `89` MCP 工具（`26 read / 35 write / 28 high`）+ `3` 元工具 = `92` 声明工具。

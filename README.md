@@ -39,7 +39,7 @@
 | Review workflows | Active-document review, reviewed-body exclusion, STEP import, component replacement |
 | Diagnostics | Environment health check, plugin status, tool catalogue, policy and permission diagnostics |
 
-The registry currently exposes **88 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). Per-tool status — implemented, registered, covered by automated tests, covered on real SolidWorks, or unverified — is listed in [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md).
+The registry currently exposes **89 MCP tools + 3 host meta-tools** (`solidworks_status`, `solidworks_confirm`, `solidworks_setup_runtime`). Per-tool status — implemented, registered, covered by automated tests, covered on real SolidWorks, or unverified — is listed in [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md).
 
 The results are uneven, and the areas above are not equally proven. In the full-matrix real-hardware baseline inherited from v0.3.2, **33 of 71 baseline entries were verified (7 only on their main path), 13 failed and 24 were blocked** by a missing precondition such as a Motion licence or an `ActiveDoc`. In v0.6.0 targeted re-verification on SolidWorks 2026 SP4.1, **D-01 (`connect` / CLI cold-start), D-02 (`open_document` `ActiveDoc` switching), D-03a/D-03b (assembly component ownership + cross-process ledger), D-04 (`shell` `VT_VOID`), D-05 (`list_edges`), D-06 (`chamfer`), D-07 (`pattern`), D-08 (`solidworks_add_coincident_mate` decorator), D-10 (`export_active` PDF), D-11 (`interference_check` empty assembly), and D-12 (dimension `ICE` mapping)** passed on real hardware; **D-09, D-13 (`pack_and_go`), and `solidworks_revolve` remain deferred to v0.6.0**. Check the `Real SolidWorks` column before relying on a tool, and treat a successful response as evidence that the call ran, not that the geometry is correct.
 
@@ -74,7 +74,7 @@ Full prerequisites, what setup creates, how to verify success, and how to uninst
 
 | Mode | Behaviour |
 | :--- | :--- |
-| `read-only` (default) | Only read and analysis tools are published (26 of 88). Create/modify/save/export tools are withheld and cannot be called. |
+| `read-only` (default) | Only read and analysis tools are published (26 of 89). Create/modify/save/export tools are withheld and cannot be called. |
 | `standard` | Modelling tools are published; destructive tools such as save, close and export remain withheld. |
 | `full` | Destructive tools become callable, and each high-risk call requires interactive approval from the host application. |
 
@@ -89,11 +89,11 @@ Full prerequisites, what setup creates, how to verify success, and how to uninst
 
 | Item | Status |
 | :--- | :--- |
-| Current release | **v0.7.0** (`package.json`, 88 MCP tools + 3 host meta-tools; v0.8.0-MC1 adds composite sketch, 5 advanced features, lock-free `solidworks_get_window_context`, DSH 0.3 `deferNonCoreTools`, Codex TOML, and dual-layer symbolic sandbox) |
+| Current release | **v0.7.0** (`package.json`, 89 MCP tools + 3 host meta-tools; v0.8.0-MC2 adds SPADA `CADSpecVerifier`, `AssemblyGraphIR` executor `solidworks_execute_assembly_graph`, Win32 overlapped pipe timeout, and MC-1 P1/P2 polish) |
 | DSH plugin catalogue | Entry currently serves **v0.3.2** (PR #16343 merged 2026-11-17); v0.6.0 update PR pending release approval |
 | Real SolidWorks verification | Windows 11 x64 + SolidWorks 2026 SP4.1: v0.6.0 real hardware verification + v0.3.2 full-matrix baseline in [docs/verification.md](docs/verification.md) |
 | Other SolidWorks versions (unverified) | **Not verified** — claimed compatibility only, no version gate in code |
-| Automated tests | `npm run test:all`: 211 assertions across 20 suites, plus 56 Python suites; see [docs/verification.md](docs/verification.md) |
+| Automated tests | `npm run test:all`: 213 assertions across 20 suites, plus 57 Python suites; see [docs/verification.md](docs/verification.md) |
 | Drawings / DFM / FEA / motion | Registered tools that have not been exercised on real hardware to the same depth as part modelling |
 | Mock-only coverage | The fake-COM layer covers policy, schema and error paths, not real SolidWorks behaviour |
 

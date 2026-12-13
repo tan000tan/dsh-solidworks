@@ -6,15 +6,34 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def _get_isolated_user32():
+    """返回独立的 user32 WinDLL 实例（use_last_error=True 并显式声明 argtypes/restype）。"""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    if hasattr(user32, "IsHungAppWindow"):
+        user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+        user32.IsHungAppWindow.restype = wintypes.BOOL
+    return user32
+
+
 def get_instance_window_title(pid: int) -> str:
     """获取指定 PID 的主窗口标题，未找到或失败返回空字符串。"""
     if os.name != "nt":
         return ""
-    
-    user32 = ctypes.windll.user32
+
+    user32 = _get_isolated_user32()
     found_title = []
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
 
     def enum_proc(hwnd, lparam):
         if not user32.IsWindowVisible(hwnd):
@@ -41,11 +60,13 @@ def is_instance_responding(pid: int) -> bool:
     """检测指定 PID 的主窗口是否处于响应状态（避免与假死/模态弹窗挂起的实例死锁）。"""
     if os.name != "nt":
         return True
-    
-    user32 = ctypes.windll.user32
+
+    user32 = _get_isolated_user32()
     is_hung = False
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
 
     def enum_proc(hwnd, lparam):
         nonlocal is_hung
@@ -81,15 +102,19 @@ def list_solidworks_instances():
             ("name", wintypes.WCHAR * 260)
         ]
 
-    api = ctypes.windll.kernel32
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     api.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     api.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    api.Process32FirstW.restype = wintypes.BOOL
     api.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    api.Process32NextW.restype = wintypes.BOOL
     api.CloseHandle.argtypes = [wintypes.HANDLE]
+    api.CloseHandle.restype = wintypes.BOOL
     api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     api.OpenProcess.restype = wintypes.HANDLE
     api.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    api.QueryFullProcessImageNameW.restype = wintypes.BOOL
 
     snapshot = api.CreateToolhelp32Snapshot(2, 0)
     if snapshot == ctypes.c_void_p(-1).value:
@@ -147,7 +172,11 @@ def solidworks_processes():
     instances = list_solidworks_instances()
     if not instances and os.name == "nt":
         # Check snapshot failure vs 0 processes
-        api = ctypes.windll.kernel32
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        api.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        api.CloseHandle.restype = wintypes.BOOL
         snapshot = api.CreateToolhelp32Snapshot(2, 0)
         if snapshot == ctypes.c_void_p(-1).value:
             return None

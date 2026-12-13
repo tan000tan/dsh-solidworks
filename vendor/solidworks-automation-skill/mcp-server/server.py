@@ -1773,6 +1773,18 @@ class FeatureGraphExecuteInput(BaseInput):
 
     review_output_dir: Optional[str] = Field(default=None, description="Optional allowed directory for visual review artifacts.")
 
+    verification_spec: Optional[Dict[str, Any]] = Field(default=None, description="Optional SPADA deterministic geometry verification spec.")
+
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class AssemblyGraphExecuteInput(BaseInput):
+    """Input for executing an Assembly Graph IR in live SolidWorks."""
+
+    assembly: Dict[str, Any] = Field(..., description="Assembly Graph IR dictionary (components + mates + optional verification_spec).")
+    output_assembly_path: Optional[str] = Field(default=None, description="Optional target file path to save the assembly (.SLDASM).")
+    collect_metrics: bool = Field(default=True, description="Whether to collect assembly mass properties and bounding box.")
+    close_on_finish: bool = Field(default=False, description="Whether to close the generated assembly document upon completion.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -2996,60 +3008,10 @@ def _component_summary(component) -> Dict[str, Any]:
 
 
 def _set_component_fixed(asm_model, component, fixed: bool = True) -> bool:
+    """Fix or float an assembly component (delegates to sw_assembly.set_component_fixed)."""
+    from scripts.sw_assembly import set_component_fixed
 
-    """Fix or float an assembly component through the active selection."""
-
-    asm_model.ClearSelection2(True)
-
-    selected = False
-
-    try:
-
-        selected = bool(component.Select4(False, create_empty_dispatch_variant(), False))
-
-    except Exception:
-
-        selected = False
-
-    if not selected:
-
-        selected = bool(
-
-            asm_model.Extension.SelectByID2(
-
-                get_com_member(component, "Name2"),
-
-                "COMPONENT",
-
-                0,
-
-                0,
-
-                0,
-
-                False,
-
-                0,
-
-                create_empty_dispatch_variant(),
-
-                0,
-
-            )
-
-        )
-
-    if not selected:
-
-        raise RuntimeError(f"Failed to select component: {get_com_member(component, 'Name2')}")
-
-    member_name = "FixComponent" if fixed else "UnfixComponent"
-
-    result = get_com_member(asm_model, member_name)
-
-    asm_model.ClearSelection2(True)
-
-    return bool(result) if result is not None else True
+    return set_component_fixed(asm_model, component, fixed=fixed)
 
 
 
@@ -4846,6 +4808,7 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                 review_output_dir=review_dir,
                 active_model_getter=_get_active_model,
                 rollback_fn=_rollback_failed_round,
+                verification_spec=params.verification_spec,
             )
 
         result = executor.execute(
@@ -4865,6 +4828,12 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
         )
 
         out = result.to_dict()
+        if params.verification_spec:
+            from scripts.sw_self_heal import verify_cad_spec
+            spec_ver = verify_cad_spec(out, params.verification_spec)
+            out["spec_verification"] = spec_ver
+            if not spec_ver.get("passed"):
+                out["status"] = "verification_failed"
         if review_dir and out.get("success"):
             out["review_output_dir"] = review_dir
             try:
@@ -4880,6 +4849,36 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
 
 
     return _run_locked(op, params.response_format, load_automation=True)
+
+
+@mcp.tool(
+    name="solidworks_execute_assembly_graph",
+    title="Execute Assembly Graph IR",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+def solidworks_execute_assembly_graph_tool(params: AssemblyGraphExecuteInput) -> str:
+    """Execute a declarative Assembly Graph IR (components, inline parts, entity mates, interference & spec checks)."""
+    from scripts.path_security import validate_nested_tool_paths
+
+    validate_nested_tool_paths(params)
+
+    def op():
+        from scripts.cad_graph_executor import AssemblyGraphExecutor
+
+        executor = AssemblyGraphExecutor()
+        return executor.execute(
+            assembly_input=params.assembly,
+            output_assembly_path=params.output_assembly_path,
+            collect_metrics=params.collect_metrics,
+            close_on_finish=params.close_on_finish,
+        )
+
+    return _run_locked(op, params.response_format, load_automation=True, use_lock=True)
 
 
 
