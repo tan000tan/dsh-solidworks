@@ -2,6 +2,7 @@
 SolidWorks 工程图操作工具
 """
 import math
+import os
 import re
 from fractions import Fraction
 from pathlib import Path
@@ -340,7 +341,85 @@ def estimate_dimension_text_box(display_dimension, *, padding_m=None) -> dict:
     }
 
 
-def select_drawing_template(candidates, *, paper_size="A3", require_gbt=True) -> dict:
+def discover_system_sheet_format_candidates(drawing_model=None) -> list[str]:
+    """@brief 自动扫描 SolidWorks 标准系统只读图框模板（*.slddrt）作为回退候选。"""
+    discovered: list[str] = []
+    seen: set[str] = set()
+
+    def _add_path(p: Path) -> None:
+        try:
+            if p.is_file() and p.suffix.casefold() == ".slddrt":
+                key = str(p.resolve()).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    discovered.append(str(p.resolve()))
+        except OSError:
+            pass
+
+    def _scan_dir_for_slddrt(base_dir: Path) -> None:
+        try:
+            if base_dir.is_dir():
+                for item in sorted(base_dir.glob("*.slddrt")):
+                    _add_path(item)
+        except OSError:
+            pass
+
+    sw_app = None
+    if drawing_model is not None:
+        try:
+            get_app = getattr(drawing_model, "GetApplication", None)
+            sw_app = get_app() if callable(get_app) else get_app
+        except Exception:
+            sw_app = None
+
+    if sw_app is not None:
+        try:
+            pref_val = sw_app.GetUserPreferenceStringValue(10)
+            if isinstance(pref_val, str) and pref_val.strip():
+                for raw_dir in pref_val.split(";"):
+                    d = Path(raw_dir.strip())
+                    _scan_dir_for_slddrt(d)
+                    _scan_dir_for_slddrt(d / "sheetformat")
+                    _scan_dir_for_slddrt(d.parent / "sheetformat")
+        except Exception:
+            pass
+        try:
+            exe_val = sw_app.GetExecutablePath() if callable(getattr(sw_app, "GetExecutablePath", None)) else None
+            if isinstance(exe_val, str) and exe_val.strip():
+                sw_root = Path(exe_val).resolve().parent
+                for sf_dir in sw_root.glob("lang/*/sheetformat"):
+                    _scan_dir_for_slddrt(sf_dir)
+        except Exception:
+            pass
+
+    for env_key in ("ProgramData", "PROGRAMDATA"):
+        pd_val = os.environ.get(env_key)
+        if pd_val:
+            pd_sw = Path(pd_val) / "SOLIDWORKS"
+            try:
+                if pd_sw.is_dir():
+                    for sf_dir in sorted(pd_sw.glob("*/lang/*/sheetformat")):
+                        _scan_dir_for_slddrt(sf_dir)
+            except OSError:
+                pass
+            break
+
+    for env_key in ("ProgramW6432", "ProgramFiles"):
+        pf_val = os.environ.get(env_key)
+        if pf_val:
+            pf_corp = Path(pf_val) / "SOLIDWORKS Corp"
+            try:
+                if pf_corp.is_dir():
+                    for sf_dir in sorted(pf_corp.glob("*/lang/*/sheetformat")):
+                        _scan_dir_for_slddrt(sf_dir)
+            except OSError:
+                pass
+            break
+
+    return discovered
+
+
+def select_drawing_template(candidates, *, paper_size="A3", require_gbt=True, drawing_model=None) -> dict:
     """@brief 从本机候选中选择图幅匹配且具有 GB/T 标识的图框模板。
 
     仅把文件名和扩展名作为候选证据，不把命名匹配宣称为模板内容已合规。
@@ -348,8 +427,11 @@ def select_drawing_template(candidates, *, paper_size="A3", require_gbt=True) ->
     paper_size = str(paper_size).upper()
     if paper_size not in PAPER_SIZES:
         raise ValueError(f"不支持的图幅: {paper_size}")
+    resolved_candidates = list(candidates or [])
+    if not resolved_candidates:
+        resolved_candidates = discover_system_sheet_format_candidates(drawing_model=drawing_model)
     inspected = []
-    for raw_path in candidates or []:
+    for raw_path in resolved_candidates:
         path = Path(raw_path).expanduser().resolve()
         name = path.stem.casefold()
         compact_name = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", name)
@@ -1885,13 +1967,26 @@ def validate_generic_drawing_generation(spec) -> dict:
             "views": unsupported_views,
             "message": "通用生成器尚不能创建请求的辅助、轴测、剖视或局部视图。",
         })
-    configured_views = [name for name in ("front", "top", "right") if views.get(name)]
+    _unsupported_view_keys = {
+        "positionMm", "position", "orientation", "customScale", "scale",
+        "offsetMm", "offset", "rotationDeg", "rotation", "displayStyle",
+        "xMm", "yMm", "centerMm",
+    }
+    configured_views = []
+    for name in ("front", "top", "right"):
+        v_cfg = views.get(name)
+        if v_cfg is None:
+            continue
+        if not isinstance(v_cfg, dict):
+            configured_views.append(name)
+        elif any(k in _unsupported_view_keys and v_cfg[k] is not None for k in v_cfg):
+            configured_views.append(name)
     if configured_views:
         issues.append({
             "code": "DRAWING_VIEW_OPTIONS_UNSUPPORTED",
             "path": "views",
             "views": configured_views,
-            "message": "通用生成器尚不能执行标准视图对象内的名称、方向或位置选项。",
+            "message": "通用生成器尚不能执行标准视图对象内的自定义位置、方向、比例或旋转选项。",
         })
     if spec.get("requiredDimensions"):
         issues.append({
@@ -1948,7 +2043,7 @@ def generate_drawing_from_spec(drawing_model, spec, source_model_path, template_
     paper_size = str(spec.get("paperSize", "A3")).upper()
     projection = str(spec.get("projection", "first_angle")).lower()
     model_size_mm = spec.get("modelSizeMm")
-    if not isinstance(model_size_mm, (list, tuple)) or len(model_size_mm) != 3:
+    if model_size_mm is None:
         return {
             "status": "blocked",
             "stage": "planning",
@@ -1956,7 +2051,21 @@ def generate_drawing_from_spec(drawing_model, spec, source_model_path, template_
             "message": "DrawingSpec 必须提供 modelSizeMm，避免凭空推断工程图比例和视图布局。",
             "manual_review_required": True,
         }
+    if (
+        not isinstance(model_size_mm, (list, tuple))
+        or len(model_size_mm) != 3
+        or any(isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0 for v in model_size_mm)
+    ):
+        return {
+            "status": "blocked",
+            "stage": "planning",
+            "error_code": "DRAWING_MODEL_SIZE_INVALID",
+            "message": "DrawingSpec.modelSizeMm 类型或格式无效，期望 3 元正数数组 [length, width, height]（单位 mm）。",
+            "manual_review_required": True,
+        }
     candidates = list(template_candidates or spec.get("templateCandidates") or [])
+    if not candidates:
+        candidates = discover_system_sheet_format_candidates(drawing_model=drawing_model)
     sheet_setup = setup_current_sheet(
         drawing_model,
         candidates,

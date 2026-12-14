@@ -2936,7 +2936,7 @@ def _active_model_required(doc_path: Optional[str] = None, title: Optional[str] 
 
     docs = get_com_member(sw, "GetDocuments", default=None)
 
-    if isinstance(docs, (list, tuple)) and len(docs) > 0:
+    if isinstance(docs, (list, tuple)):
 
         target_path_raw = get_com_member(target, "GetPathName", default=None)
 
@@ -8227,12 +8227,24 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
         if capability.get("status") != "pass":
             return capability
         model_size_mm = spec.get("modelSizeMm")
-        if not isinstance(model_size_mm, (list, tuple)) or len(model_size_mm) != 3:
+        if model_size_mm is None:
             return {
                 "status": "blocked",
                 "stage": "planning",
                 "error_code": "DRAWING_MODEL_SIZE_MISSING",
                 "message": "DrawingSpec 必须提供 modelSizeMm，避免凭空推断工程图比例和视图布局。",
+                "manual_review_required": True,
+            }
+        if (
+            not isinstance(model_size_mm, (list, tuple))
+            or len(model_size_mm) != 3
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0 for v in model_size_mm)
+        ):
+            return {
+                "status": "blocked",
+                "stage": "planning",
+                "error_code": "DRAWING_MODEL_SIZE_INVALID",
+                "message": "DrawingSpec.modelSizeMm 类型或格式无效，期望 3 元正数数组 [length, width, height]（单位 mm）。",
                 "manual_review_required": True,
             }
 

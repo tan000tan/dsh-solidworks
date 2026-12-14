@@ -513,7 +513,8 @@ class CADGraphExecutor:
                     rec.error_type = "DependencyFailedError"
                     rec.error_message = f"前置依赖节点未就绪: {unmet_deps}"
                     skipped_node_ids.add(node.id)
-                    result.skipped_nodes.append(node.id)
+                    if node.id not in result.skipped_nodes:
+                        result.skipped_nodes.append(node.id)
                     continue
 
                 # 5. 执行当前节点
@@ -523,12 +524,15 @@ class CADGraphExecutor:
                 result.executed_count += 1
 
                 pre_feats = _snapshot_feature_names(model)
+                self._last_dispatch_diagnostics = {}
                 try:
                     cad_entity_name = self._dispatch_feature(
                         model=model,
                         node=node,
                         node_entity_map=node_entity_map,
                     )
+                    if getattr(self, "_last_dispatch_diagnostics", None):
+                        result.diagnostics.update(self._last_dispatch_diagnostics)
                     rec.end_time = time.time()
                     rec.duration_ms = (rec.end_time - rec.start_time) * 1000.0
                     rec.status = NodeStatus.SUCCEEDED
@@ -566,7 +570,8 @@ class CADGraphExecutor:
                     for down_id in downstream_affected:
                         if down_id != node.id and down_id not in failed_node_ids and down_id not in skipped_node_ids:
                             skipped_node_ids.add(down_id)
-                            result.skipped_nodes.append(down_id)
+                            if down_id not in result.skipped_nodes:
+                                result.skipped_nodes.append(down_id)
                             if down_id in ir_graph.nodes:
                                 ir_graph.nodes[down_id].status = NodeStatus.SKIPPED
                             if down_id not in result.node_records:
@@ -699,6 +704,7 @@ class CADGraphExecutor:
         node: FeatureNode,
         node_entity_map: Dict[str, str],
         *args,
+        diagnostics: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Optional[str]:
         """
@@ -754,6 +760,15 @@ class CADGraphExecutor:
         # 1. 2D 草图 (SKETCH_2D)
         # -------------------------------------------------------------
         if ftype == FeatureType.SKETCH_2D:
+            if args.get("offset_mm") is not None or args.get("offset_m") is not None:
+                raise ValueError("SKETCH_2D 不支持直接指定 offset_mm/offset_m，请先通过 REFERENCE_PLANE 创建偏移基准面再引用。")
+
+            def _req_dim_m(d: Dict[str, Any], key_m: str, key_mm: str, ctx: str) -> float:
+                val = _dim_m(d, key_m, key_mm, default=None)
+                if val is None:
+                    raise ValueError(f"SKETCH_2D {ctx} 缺少必需尺寸/坐标 {key_m}/{key_mm}")
+                return float(val)
+
             plane_name = args.get("plane", "Front Plane")
             start_sketch(model, plane_name=plane_name)
             if node.name:
@@ -771,11 +786,11 @@ class CADGraphExecutor:
             if "centerline" in args and isinstance(args["centerline"], dict):
                 cl = args["centerline"]
                 model.SketchManager.CreateCenterLine(
-                    float(cl.get("x1_m", 0.0)),
-                    float(cl.get("y1_m", 0.0)),
+                    float(_dim_m(cl, "x1_m", "x1_mm", default=0.0)),
+                    float(_dim_m(cl, "y1_m", "y1_mm", default=0.0)),
                     0.0,
-                    float(cl.get("x2_m", 0.0)),
-                    float(cl.get("y2_m", 0.0)),
+                    float(_dim_m(cl, "x2_m", "x2_mm", default=0.0)),
+                    float(_dim_m(cl, "y2_m", "y2_mm", default=0.0)),
                     0.0,
                 )
 
@@ -793,70 +808,76 @@ class CADGraphExecutor:
             def _draw_entity(etype: str, eargs: Dict[str, Any]) -> Any:
                 nonlocal rect_lines, circle_obj
                 if etype == "rectangle":
-                    w = float(eargs["width_m"])
-                    h = float(eargs["height_m"])
-                    cx_v = float(eargs.get("cx_m", 0.0))
-                    cy_v = float(eargs.get("cy_m", 0.0))
+                    w = _req_dim_m(eargs, "width_m", "width_mm", "rectangle")
+                    h = _req_dim_m(eargs, "height_m", "height_mm", "rectangle")
+                    cx_v = float(_dim_m(eargs, "cx_m", "cx_mm", default=0.0))
+                    cy_v = float(_dim_m(eargs, "cy_m", "cy_mm", default=0.0))
                     return sketch_rectangle(model, cx_v, cy_v, w, h)
                 elif etype == "corner_rectangle":
-                    x1_v = float(eargs["x1_m"])
-                    y1_v = float(eargs["y1_m"])
-                    x2_v = float(eargs["x2_m"])
-                    y2_v = float(eargs["y2_m"])
+                    x1_v = _req_dim_m(eargs, "x1_m", "x1_mm", "corner_rectangle")
+                    y1_v = _req_dim_m(eargs, "y1_m", "y1_mm", "corner_rectangle")
+                    x2_v = _req_dim_m(eargs, "x2_m", "x2_mm", "corner_rectangle")
+                    y2_v = _req_dim_m(eargs, "y2_m", "y2_mm", "corner_rectangle")
                     res = sketch_corner_rectangle(model, x1_v, y1_v, x2_v, y2_v)
                     rect_lines = res
                     return res
                 elif etype == "circle":
-                    r_v = float(eargs["radius_m"])
-                    cx_v = float(eargs.get("cx_m", 0.0))
-                    cy_v = float(eargs.get("cy_m", 0.0))
-                    res = sketch_circle(model, cx_v, cy_v, r_v)
+                    r_v = _dim_m(eargs, "radius_m", "radius_mm", default=None)
+                    if r_v is None:
+                        dia_v = _dim_m(eargs, "diameter_m", "diameter_mm", default=None)
+                        if dia_v is not None:
+                            r_v = float(dia_v) / 2.0
+                    if r_v is None:
+                        raise ValueError("SKETCH_2D circle 缺少必需尺寸 radius_m/radius_mm")
+                    cx_v = float(_dim_m(eargs, "cx_m", "cx_mm", default=0.0))
+                    cy_v = float(_dim_m(eargs, "cy_m", "cy_mm", default=0.0))
+                    res = sketch_circle(model, cx_v, cy_v, float(r_v))
                     circle_obj = res
                     return res
                 elif etype == "line":
                     return sketch_line(
                         model,
-                        float(eargs["x1_m"]),
-                        float(eargs["y1_m"]),
-                        float(eargs["x2_m"]),
-                        float(eargs["y2_m"]),
+                        _req_dim_m(eargs, "x1_m", "x1_mm", "line"),
+                        _req_dim_m(eargs, "y1_m", "y1_mm", "line"),
+                        _req_dim_m(eargs, "x2_m", "x2_mm", "line"),
+                        _req_dim_m(eargs, "y2_m", "y2_mm", "line"),
                     )
                 elif etype == "centerline":
                     return model.SketchManager.CreateCenterLine(
-                        float(eargs.get("x1_m", 0.0)),
-                        float(eargs.get("y1_m", 0.0)),
+                        float(_dim_m(eargs, "x1_m", "x1_mm", default=0.0)),
+                        float(_dim_m(eargs, "y1_m", "y1_mm", default=0.0)),
                         0.0,
-                        float(eargs.get("x2_m", 0.0)),
-                        float(eargs.get("y2_m", 0.0)),
+                        float(_dim_m(eargs, "x2_m", "x2_mm", default=0.0)),
+                        float(_dim_m(eargs, "y2_m", "y2_mm", default=0.0)),
                         0.0,
                     )
                 elif etype == "arc":
                     return sketch_arc(
                         model,
-                        float(eargs["cx_m"]),
-                        float(eargs["cy_m"]),
-                        float(eargs["x1_m"]),
-                        float(eargs["y1_m"]),
-                        float(eargs["x2_m"]),
-                        float(eargs["y2_m"]),
+                        float(_dim_m(eargs, "cx_m", "cx_mm", default=0.0)),
+                        float(_dim_m(eargs, "cy_m", "cy_mm", default=0.0)),
+                        _req_dim_m(eargs, "x1_m", "x1_mm", "arc"),
+                        _req_dim_m(eargs, "y1_m", "y1_mm", "arc"),
+                        _req_dim_m(eargs, "x2_m", "x2_mm", "arc"),
+                        _req_dim_m(eargs, "y2_m", "y2_mm", "arc"),
                         int(eargs.get("direction", 1)),
                     )
                 elif etype == "polygon":
                     return sketch_polygon(
                         model,
-                        float(eargs.get("cx_m", 0.0)),
-                        float(eargs.get("cy_m", 0.0)),
-                        float(eargs["radius_m"]),
+                        float(_dim_m(eargs, "cx_m", "cx_mm", default=0.0)),
+                        float(_dim_m(eargs, "cy_m", "cy_mm", default=0.0)),
+                        _req_dim_m(eargs, "radius_m", "radius_mm", "polygon"),
                         int(eargs.get("sides", 6)),
                     )
                 elif etype == "slot":
                     return sketch_slot(
                         model,
-                        float(eargs["x1_m"]),
-                        float(eargs["y1_m"]),
-                        float(eargs["x2_m"]),
-                        float(eargs["y2_m"]),
-                        float(eargs["radius_m"]),
+                        _req_dim_m(eargs, "x1_m", "x1_mm", "slot"),
+                        _req_dim_m(eargs, "y1_m", "y1_mm", "slot"),
+                        _req_dim_m(eargs, "x2_m", "x2_mm", "slot"),
+                        _req_dim_m(eargs, "y2_m", "y2_mm", "slot"),
+                        _req_dim_m(eargs, "radius_m", "radius_mm", "slot"),
                     )
                 elif etype == "spline":
                     return sketch_spline(model, eargs.get("points", []))
@@ -901,24 +922,24 @@ class CADGraphExecutor:
                 for sf in sketch_fillets:
                     if not isinstance(sf, dict):
                         continue
-                    r_val = sf.get("radius_m")
-                    if r_val is None and sf.get("radius_mm") is not None:
-                        r_val = float(sf["radius_mm"]) / 1000.0
+                    r_val = _dim_m(sf, "radius_m", "radius_mm", default=None)
                     if r_val is None:
                         raise ValueError(f"sketch_fillets 项缺少 radius_m/radius_mm: {sf!r}")
                     r_m = float(r_val)
                     if r_m <= 0.0:
                         raise ValueError(f"sketch_fillets 半径必须大于 0: {r_m}")
-                    if "x_m" in sf and "y_m" in sf:
+                    fx_m = _dim_m(sf, "x_m", "x_mm", default=None)
+                    fy_m = _dim_m(sf, "y_m", "y_mm", default=None)
+                    if fx_m is not None and fy_m is not None:
                         try:
                             model.ClearSelection2(True)
                             sel_ok = bool(
                                 model.Extension.SelectByID2(
-                                    "", "SKETCHPOINT", float(sf["x_m"]), float(sf["y_m"]), 0.0, False, 0, _callout_variant(), 0
+                                    "", "SKETCHPOINT", float(fx_m), float(fy_m), 0.0, False, 0, _callout_variant(), 0
                                 )
                             )
                             if not sel_ok:
-                                logger.warning(f"sketch_fillets 选点未命中草图点: ({sf['x_m']}, {sf['y_m']})")
+                                logger.warning(f"sketch_fillets 选点未命中草图点: ({fx_m}, {fy_m})")
                         except Exception as sel_err:
                             logger.warning(f"sketch_fillets 选点异常: {sel_err}")
                     model.SketchManager.CreateFillet(r_m, 1)
@@ -931,10 +952,10 @@ class CADGraphExecutor:
                     except Exception:
                         from sw_part import _empty_callout
                     if shape == "corner_rectangle" and rect_lines:
-                        x1 = float(args["x1_m"])
-                        y1 = float(args["y1_m"])
-                        x2 = float(args["x2_m"])
-                        y2 = float(args["y2_m"])
+                        x1 = _req_dim_m(args, "x1_m", "x1_mm", "add_dimensions")
+                        y1 = _req_dim_m(args, "y1_m", "y1_mm", "add_dimensions")
+                        x2 = _req_dim_m(args, "x2_m", "x2_mm", "add_dimensions")
+                        y2 = _req_dim_m(args, "y2_m", "y2_mm", "add_dimensions")
                         model.ClearSelection2(True)
                         rect_lines[0].Select4(False, _empty_callout())
                         model.AddDimension2((x1 + x2) / 2.0, y1 - 0.015, 0)
@@ -942,9 +963,9 @@ class CADGraphExecutor:
                         rect_lines[1].Select4(False, _empty_callout())
                         model.AddDimension2(x2 + 0.015, (y1 + y2) / 2.0, 0)
                     elif shape == "circle" and circle_obj:
-                        r = float(args["radius_m"])
-                        cx = float(args.get("cx_m", 0.0))
-                        cy = float(args.get("cy_m", 0.0))
+                        r = _req_dim_m(args, "radius_m", "radius_mm", "add_dimensions")
+                        cx = float(_dim_m(args, "cx_m", "cx_mm", default=0.0))
+                        cy = float(_dim_m(args, "cy_m", "cy_mm", default=0.0))
                         model.ClearSelection2(True)
                         circle_obj.Select4(False, _empty_callout())
                         model.AddDimension2(cx + r * 1.5, cy + r * 1.5, 0)
@@ -1038,9 +1059,33 @@ class CADGraphExecutor:
         # 5. 圆角 (FILLET)
         # -------------------------------------------------------------
         elif ftype == FeatureType.FILLET:
-            radius_m = float(args["radius_m"])
+            radius_m = _dim_m(args, "radius_m", "radius_mm")
+            if radius_m is None:
+                raise ValueError(f"FILLET 节点缺少 radius_m/radius_mm: [{node.id}:{node.name}]")
             edges = args.get("edges", None)
-            feat = fillet(model, radius_m, edges=edges)
+            edge_sem = args.get("edge_semantics")
+            if isinstance(edge_sem, dict) and edge_sem:
+                try:
+                    from .sw_brep import select_edge_by_semantics
+                except ImportError:
+                    from sw_brep import select_edge_by_semantics
+                sel_kwargs = dict(edge_sem)
+                sel_kwargs.setdefault("clear_first", True)
+                res_sel = select_edge_by_semantics(model, **sel_kwargs)
+                if int(res_sel.get("selected_count", 0)) < 1:
+                    raise RuntimeError(
+                        f"FILLET 节点 [{node.id}:{node.name}] 未找到匹配 edge_semantics={edge_sem!r} 的边"
+                    )
+            elif not edges:
+                try:
+                    sm = getattr(model, "SelectionManager", None)
+                    sel_cnt = int(sm.GetSelectedObjectCount2(-1)) if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)) else 0
+                except Exception:
+                    sel_cnt = 0
+                if sel_cnt <= 0:
+                    raise ValueError(f"FILLET 节点缺少 edge_semantics/edges 且当前无已选边: [{node.id}:{node.name}]")
+
+            feat = fillet(model, float(radius_m), edges=edges)
             if feat is False or feat is None:
                 raise RuntimeError(f"SolidWorks 倒圆角特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
             if feat and node.name:
@@ -1176,16 +1221,86 @@ class CADGraphExecutor:
         # 9. 异型孔向导 (HOLE_WIZARD)
         # -------------------------------------------------------------
         elif ftype == FeatureType.HOLE_WIZARD:
-            hole_type = int(args.get("hole_type", 0))
-            standard = int(args.get("standard", 1))
-            fastener_type = int(args.get("fastener_type", 0))
+            try:
+                from .sw_manufacturing import create_hole_wizard_native
+            except ImportError:
+                from sw_manufacturing import create_hole_wizard_native
+
+            raw_ht = args.get("hole_type", "counterbore")
+            int_to_type = {0: "counterbore", 1: "countersink", 2: "simple", 3: "tap"}
+            hole_type = (
+                int_to_type.get(raw_ht, "counterbore")
+                if isinstance(raw_ht, int)
+                else str(raw_ht or "counterbore")
+            )
+            standard = int(args.get("standard", 8))
+            fastener_type = int(args.get("fastener_type", 139))
             size = str(args.get("size", "M6"))
-            depth_m = float(args.get("depth_m", 0.02))
-            x = float(args.get("x_m", 0.0))
-            y = float(args.get("y_m", 0.0))
-            z = float(args.get("z_m", 0.0))
-            hole_wizard(model, hole_type, standard, fastener_type, size, depth_m, x, y, z)
-            return node.name or "HoleWizard1"
+            depth_m = _dim_m(args, "depth_m", "depth_mm")
+            if depth_m is None:
+                depth_m = float(args["depth"]) if args.get("depth") is not None else 0.02
+            hole_dia_m = _dim_m(args, "hole_dia_m", "hole_dia_mm")
+            if hole_dia_m is None:
+                hole_dia_m = _dim_m(args, "diameter_m", "diameter_mm")
+            if hole_dia_m is None:
+                hole_dia_m = float(args["diameter"]) if args.get("diameter") is not None else 0.0066
+            cb_dia_m = float(_dim_m(args, "counterbore_dia_m", "counterbore_dia_mm", default=0.011))
+            cb_depth_m = float(_dim_m(args, "counterbore_depth_m", "counterbore_depth_mm", default=0.006))
+
+            x = float(_dim_m(args, "x_m", "x_mm", default=0.0))
+            y = float(_dim_m(args, "y_m", "y_mm", default=0.0))
+            z = float(_dim_m(args, "z_m", "z_mm", default=0.0))
+            positions = args.get("positions")
+            if isinstance(positions, list) and positions:
+                pos0 = positions[0]
+                if isinstance(pos0, dict):
+                    x = float(_dim_m(pos0, "x_m", "x_mm", default=x))
+                    y = float(_dim_m(pos0, "y_m", "y_mm", default=y))
+                    z = float(_dim_m(pos0, "z_m", "z_mm", default=z))
+                elif isinstance(pos0, (list, tuple)) and len(pos0) >= 2:
+                    x = float(pos0[0])
+                    y = float(pos0[1])
+                    z = float(pos0[2]) if len(pos0) >= 3 else z
+
+            face_sem = args.get("face_semantics")
+            if isinstance(face_sem, dict) and face_sem:
+                try:
+                    from .sw_brep import select_face_by_semantics
+                except ImportError:
+                    from sw_brep import select_face_by_semantics
+                sem_kwargs = dict(face_sem)
+                sem_kwargs.setdefault("clear_first", True)
+                if select_face_by_semantics(model, **sem_kwargs) is None:
+                    raise RuntimeError(
+                        f"HOLE_WIZARD 节点 [{node.id}:{node.name}] 未找到匹配 face_semantics={face_sem!r} 的面"
+                    )
+
+            feat = create_hole_wizard_native(
+                model,
+                hole_type=hole_type,
+                standard=standard,
+                fastener_type=fastener_type,
+                size=size,
+                depth_m=float(depth_m),
+                x_m=x,
+                y_m=y,
+                z_m=z,
+                counterbore_dia_m=cb_dia_m,
+                counterbore_depth_m=cb_depth_m,
+                hole_dia_m=float(hole_dia_m),
+            )
+            if feat is False or feat is None:
+                raise RuntimeError(f"SolidWorks 异型孔向导特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+            feat_name = getattr(feat, "Name", None) or get_com_member(feat, "Name", default=None)
+            if not feat_name or not str(feat_name).strip():
+                raise RuntimeError(f"SolidWorks 异型孔向导特征未返回有效特征名: [{node.id}:{node.name}]")
+            if node.name:
+                try:
+                    feat.Name = node.name
+                    feat_name = getattr(feat, "Name", None) or node.name
+                except Exception:
+                    pass
+            return str(feat_name)
 
         # -------------------------------------------------------------
         # 10. 偏移基准面 (REFERENCE_PLANE)
@@ -1384,6 +1499,13 @@ class CADGraphExecutor:
                 feat = shell(model, float(thickness_m), faces_to_remove=None, outward=outward)
             else:
                 faces_to_remove = args.get("faces_to_remove")
+                if not faces_to_remove:
+                    logger.warning(
+                        f"SHELL 节点 [{node.id}:{node.name}] 未提供 face_semantics 或 faces_to_remove，将按封闭抽壳模式执行"
+                    )
+                    target_diag = diagnostics if isinstance(diagnostics, dict) else getattr(self, "_last_dispatch_diagnostics", None)
+                    if isinstance(target_diag, dict):
+                        target_diag["closed_shell_mode"] = True
                 feat = shell(model, float(thickness_m), faces_to_remove=faces_to_remove, outward=outward)
             if feat is False or feat is None:
                 raise RuntimeError(f"SolidWorks 抽壳特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
@@ -1710,6 +1832,7 @@ class AssemblyGraphExecutor:
         spec_verification: Optional[Dict[str, Any]] = None
         saved_file_path: Optional[str] = None
         rolled_back = False
+        diagnostics: Dict[str, Any] = {}
         out_payload: Optional[Dict[str, Any]] = None
 
         try:
@@ -1800,7 +1923,14 @@ class AssemblyGraphExecutor:
                     raise RuntimeError(f"插入组件 '{comp.id}' ({part_file}) 失败: add_component 返回 None")
 
                 if rem_doc is not None:
-                    close_document_verified(sw, model=rem_doc, fallback_title=rem_title)
+                    close_res = close_document_verified(sw, model=rem_doc, fallback_title=rem_title)
+                    if not close_res.get("closed") or not close_res.get("verified"):
+                        logger.warning(
+                            f"内联组件 '{comp.id}' 关闭未完全验证: {close_res}"
+                        )
+                        diagnostics.setdefault("inline_close_warnings", []).append(
+                            {"component_id": comp.id, **close_res}
+                        )
                     open_inline_docs = [(d, t) for d, t in open_inline_docs if d is not rem_doc]
 
                 comp_map[comp.id] = comp_obj
@@ -1867,7 +1997,6 @@ class AssemblyGraphExecutor:
                 )
 
             # 6. 可选度量采集与 SPADA 几何验收
-            diagnostics: Dict[str, Any] = {}
             if collect_metrics:
                 try:
                     mass_properties = collect_mass_properties(asm_model)
@@ -1915,6 +2044,8 @@ class AssemblyGraphExecutor:
             }
             if spec_verification is not None:
                 out_payload["spec_verification"] = spec_verification
+            if diagnostics:
+                out_payload["diagnostics"] = diagnostics
             return out_payload
 
         except Exception as exc:

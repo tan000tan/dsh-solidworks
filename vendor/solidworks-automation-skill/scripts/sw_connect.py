@@ -2115,11 +2115,15 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
                     continue
                 if active_title and dt and dt.lower() == active_title:
                     continue
-                if not is_document_owned(doc):
+                try:
+                    if not is_document_owned(doc):
+                        continue
+                except Exception:
                     continue
                 if not dp:
                     continue
-                if bool(get_com_member(doc, "GetSaveFlag", default=True)):
+                save_flag = get_com_member(doc, "GetSaveFlag", default=None)
+                if save_flag is None or bool(save_flag):
                     continue
                 reclaimable.append(doc)
 
@@ -2871,7 +2875,7 @@ def close_document_verified(sw, model=None, fallback_title=""):
 
     docs = get_com_member(sw, "GetDocuments", default=None)
     if docs is None or not isinstance(docs, (list, tuple)):
-        return {"attempted": True, "closed": True, "verified": True, "title_used": title_used}
+        return {"attempted": True, "closed": True, "verified": False, "title_used": title_used}
 
     live_path_norm = _canonical_doc_path(live_path)[0] if live_path else None
 
@@ -2905,7 +2909,9 @@ def close_document_verified(sw, model=None, fallback_title=""):
         except Exception:
             pass
         docs_after = get_com_member(sw, "GetDocuments", default=None)
-        if docs_after is None or not isinstance(docs_after, (list, tuple)) or not _is_still_open(docs_after):
+        if docs_after is None or not isinstance(docs_after, (list, tuple)):
+            return {"attempted": True, "closed": True, "verified": False, "title_used": cand}
+        if not _is_still_open(docs_after):
             return {"attempted": True, "closed": True, "verified": True, "title_used": cand}
 
     return {"attempted": True, "closed": False, "verified": False, "title_used": title_used}

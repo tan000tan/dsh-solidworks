@@ -850,5 +850,381 @@ class TestBatch1P0AndFalseGreenFixes(unittest.TestCase):
             self.assertEqual(res.diagnostics.get("save_error"), "save_document returned False")
 
 
+class TestBatch2M0ToM4Hotfix(unittest.TestCase):
+    def test_m0_budget_reclaim_closedoc_verified_inline_warn_and_empty_getdocuments(self):
+        import sw_connect
+        import server as sw_server
+
+        # 1. GetSaveFlag 返回 None / is_document_owned 抛错均安全跳过不关窗
+        fake_sw = mock.MagicMock()
+        doc_none_save = mock.MagicMock()
+        doc_none_save.GetTitle.return_value = "DocNoneSave.SLDPRT"
+        doc_none_save.GetPathName.return_value = "C:\\sandbox\\DocNoneSave.SLDPRT"
+        doc_none_save.GetSaveFlag.return_value = None
+
+        doc_owned_err = mock.MagicMock()
+        doc_owned_err.GetTitle.return_value = "DocOwnedErr.SLDPRT"
+        doc_owned_err.GetPathName.return_value = "C:\\sandbox\\DocOwnedErr.SLDPRT"
+        doc_owned_err.GetSaveFlag.return_value = False
+
+        fake_sw.GetDocuments.return_value = [doc_none_save, doc_owned_err]
+        fake_sw.ActiveDoc = None
+
+        def _owned_side_effect(d):
+            if d is doc_owned_err:
+                raise RuntimeError("owned check failed")
+            return True
+
+        with mock.patch.dict(os.environ, {"SW_MAX_DOCUMENTS": "2"}), \
+             mock.patch.object(sw_connect, "find_template", return_value="C:\\sandbox\\part.prtdot"), \
+             mock.patch.object(sw_connect, "is_document_owned", side_effect=_owned_side_effect), \
+             mock.patch.object(sw_connect, "close_document_verified") as m_close:
+            with self.assertRaises(sw_connect.SolidWorksConnectionError):
+                sw_connect.new_document(fake_sw, "part")
+            m_close.assert_not_called()
+
+        # 2. GetDocuments() 返回 None 时 verified=False
+        sw_none_docs = mock.MagicMock()
+        sw_none_docs.GetDocuments.return_value = None
+        doc_t = mock.MagicMock()
+        doc_t.GetTitle.return_value = "TempPart"
+        doc_t.GetPathName.return_value = ""
+        close_res = sw_connect.close_document_verified(sw_none_docs, model=doc_t)
+        self.assertTrue(close_res["attempted"])
+        self.assertTrue(close_res["closed"])
+        self.assertFalse(close_res["verified"])
+
+        # 3. 内联件关窗未验证时写入 diagnostics.inline_close_warnings
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b2_asm_") as td:
+            asm_out = str(Path(td) / "asm.SLDASM")
+            asm_ir = {
+                "assembly_id": "asm_warn",
+                "components": [
+                    {
+                        "id": "c1",
+                        "inline_graph": _minimal_valid_graph(),
+                        "save_path": str(Path(td) / "c1.SLDPRT"),
+                    }
+                ],
+                "mates": [],
+            }
+            fake_asm_doc = mock.MagicMock()
+            fake_asm_doc.GetTitle.return_value = "Asm1"
+            fake_part_doc = mock.MagicMock()
+            fake_part_doc.GetTitle.return_value = "c1.SLDPRT"
+            fake_comp = mock.MagicMock()
+            fake_comp.Name2 = "c1-1"
+            fake_comp.GetBox.return_value = [0, 0, 0, 0.04, 0.02, 0.01]
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(cad_graph_executor, "new_document", return_value=fake_asm_doc), \
+                 mock.patch.object(cad_graph_executor, "save_document", return_value=True), \
+                 mock.patch.object(cad_graph_executor, "activate_document"), \
+                 mock.patch.object(cad_graph_executor, "close_document_verified", return_value={"attempted": True, "closed": True, "verified": False, "title_used": "c1.SLDPRT"}), \
+                 mock.patch.object(cad_graph_executor.CADGraphExecutor, "execute", return_value=mock.MagicMock(success=True, succeeded_nodes=["sk1", "boss1"], created_document={"title": "c1.SLDPRT"})), \
+                 mock.patch.object(cad_graph_executor.CADGraphExecutor, "last_model_doc", create=True, new_callable=mock.PropertyMock, return_value=fake_part_doc), \
+                 mock.patch.object(sw_assembly, "add_component", return_value=fake_comp), \
+                 mock.patch.object(sw_assembly, "set_component_fixed"), \
+                 mock.patch("sw_measure.inspect_interference", return_value={"interference_count": 0}):
+                ex = cad_graph_executor.AssemblyGraphExecutor(sta_worker=_SameThreadWorker(), sw_app=mock.MagicMock())
+                asm_res = ex.execute(asm_ir, output_assembly_path=asm_out, collect_metrics=False)
+            self.assertIn("inline_close_warnings", asm_res.get("diagnostics", {}))
+            self.assertEqual(asm_res["diagnostics"]["inline_close_warnings"][0]["component_id"], "c1")
+
+        # 4. ActiveDoc 非空但 GetDocuments()==[] 触发过期快照拦截
+        sw_stale = mock.MagicMock()
+        stale_doc = mock.MagicMock()
+        stale_doc.GetTitle.return_value = "Ghost.SLDPRT"
+        stale_doc.GetPathName.return_value = ""
+        sw_stale.ActiveDoc = stale_doc
+        sw_stale.GetDocuments.return_value = []
+        with mock.patch.object(sw_server, "_backend_connect", return_value=(sw_stale, stale_doc)):
+            with self.assertRaises(RuntimeError) as ctx:
+                sw_server._active_model_required(must_be_owned=False)
+        self.assertIn("stale", str(ctx.exception).lower())
+
+    def test_m1_brep_late_binding_fillet_rebuild_and_edge_semantics(self):
+        import sw_brep
+        import sw_part
+        from feature_graph_ir import FeatureNode, FeatureType
+
+        # 1. sw_brep 在 face.Normal 与 edge.GetLength 为 None 时恢复法向与边长，且不输出 [0,0,0]
+        face_plane = mock.MagicMock()
+        face_plane.Normal = None
+        face_plane.GetArea.return_value = 0.001
+        surf_plane = mock.MagicMock()
+        surf_plane.IsPlane.return_value = True
+        surf_plane.IsCylinder.return_value = False
+        surf_plane.PlaneParams = [0, 0, 0, 0, 0, 2.0]
+        face_plane.GetSurface.return_value = surf_plane
+
+        face_zero = mock.MagicMock()
+        face_zero.Normal = [0.0, 0.0, 0.0]
+        face_zero.GetArea.return_value = 0.001
+        surf_other = mock.MagicMock()
+        surf_other.IsPlane.return_value = False
+        surf_other.IsCylinder.return_value = False
+        face_zero.GetSurface.return_value = surf_other
+
+        edge_circle = mock.MagicMock()
+        edge_circle.GetLength = None
+        curve_circle = mock.MagicMock()
+        curve_circle.IsCircle.return_value = True
+        curve_circle.CircleParams = [0, 0, 0, 0, 0, 1, 0.01]
+        curve_circle.GetEndParams.return_value = None
+        edge_circle.GetCurve.return_value = curve_circle
+        edge_circle.GetCurveParams2.return_value = []
+        edge_circle.GetStartVertex.return_value = None
+        edge_circle.GetEndVertex.return_value = None
+        edge_circle.GetTwoAdjacentFaces2.return_value = []
+
+        edge_line_l3 = mock.MagicMock()
+        edge_line_l3.GetLength = None
+        curve_l3 = mock.MagicMock()
+        curve_l3.IsCircle.return_value = False
+        curve_l3.CircleParams = None
+        curve_l3.GetEndParams.return_value = [0.0, 1.0]
+        curve_l3.GetLength3.return_value = 0.025
+        edge_line_l3.GetCurve.return_value = curve_l3
+        edge_line_l3.GetCurveParams2.return_value = []
+        edge_line_l3.GetTwoAdjacentFaces2.return_value = []
+
+        edge_vtx = mock.MagicMock()
+        edge_vtx.GetLength = None
+        edge_vtx.GetCurve.return_value = None
+        edge_vtx.GetCurveParams2.return_value = []
+        v1 = mock.MagicMock()
+        v1.GetPoint.return_value = [0.0, 0.0, 0.0]
+        v2 = mock.MagicMock()
+        v2.GetPoint.return_value = [0.03, 0.04, 0.0]
+        edge_vtx.GetStartVertex.return_value = v1
+        edge_vtx.GetEndVertex.return_value = v2
+        edge_vtx.GetTwoAdjacentFaces2.return_value = []
+
+        body = mock.MagicMock()
+        body.GetFaces.return_value = [face_plane, face_zero]
+        body.GetEdges.return_value = [edge_circle, edge_line_l3, edge_vtx]
+        model_brep = mock.MagicMock()
+        model_brep.GetBodies2.return_value = [body]
+
+        graph = sw_brep.extract_brep_graph(model_brep)
+        self.assertEqual(graph["faces"][0]["normal"], [0.0, 0.0, 1.0])
+        self.assertIsNone(graph["faces"][1]["normal"])
+        self.assertTrue(graph["edges"][0]["is_circle"])
+        self.assertAlmostEqual(graph["edges"][0]["length_mm"], 62.831853, places=3)
+        self.assertAlmostEqual(graph["edges"][1]["length_mm"], 25.0, places=3)
+        self.assertAlmostEqual(graph["edges"][2]["length_mm"], 50.0, places=3)
+        self.assertEqual(graph["degraded_edge_count"], 0)
+
+        # 2. sw_part.fillet 返回 None 时经 EditRebuild3 + FeatureByPositionReverse(0) 成功回读
+        model_fillet = mock.MagicMock()
+        model_fillet.SelectionManager.GetSelectedObjectCount2.return_value = 1
+        model_fillet.FeatureManager.FeatureFillet.return_value = None
+        recovered_feat = mock.MagicMock()
+        recovered_feat.GetTypeName2.return_value = "Fillet"
+        model_fillet.FeatureByPositionReverse.return_value = recovered_feat
+        feat_out = sw_part.fillet(model_fillet, 0.002)
+        self.assertIs(feat_out, recovered_feat)
+        model_fillet.EditRebuild3.assert_called_once()
+
+        # 3. FILLET 节点支持 edge_semantics 与 radius_mm
+        ex = cad_graph_executor.CADGraphExecutor(sta_worker=_SameThreadWorker(), sw_app=mock.MagicMock())
+        fillet_node = FeatureNode(
+            id="f1",
+            type=FeatureType.FILLET,
+            name="Fillet1",
+            parameters={"radius_mm": 3.0, "edge_semantics": {"axis": "z", "max_edges": 2}},
+        )
+        fake_fillet_feat = mock.MagicMock()
+        fake_fillet_feat.Name = "Fillet1"
+        with mock.patch("sw_brep.select_edge_by_semantics", return_value={"selected_count": 2}) as m_sel, \
+             mock.patch.object(cad_graph_executor, "fillet", return_value=fake_fillet_feat) as m_fillet:
+            out_name = ex._dispatch_feature(mock.MagicMock(), fillet_node, {})
+        self.assertEqual(out_name, "Fillet1")
+        m_sel.assert_called_once()
+        self.assertAlmostEqual(m_fillet.call_args.args[1], 0.003, places=6)
+
+    def test_m2_hole_wizard_sketch2d_normalization_and_shell_diagnostics(self):
+        from feature_graph_ir import FeatureNode, FeatureType
+
+        ex = cad_graph_executor.CADGraphExecutor(sta_worker=_SameThreadWorker(), sw_app=mock.MagicMock())
+
+        # 1. HOLE_WIZARD 调用 create_hole_wizard_native 并在失败时抛 RuntimeError
+        hw_node = FeatureNode(
+            id="hw1",
+            type=FeatureType.HOLE_WIZARD,
+            name="CBore1",
+            parameters={"hole_type": "counterbore", "diameter_mm": 6.6, "depth_mm": 15.0, "positions": [{"x_mm": 10.0, "y_mm": 20.0}]},
+        )
+        fake_hw_feat = mock.MagicMock()
+        fake_hw_feat.Name = "CBore1"
+        with mock.patch("sw_manufacturing.create_hole_wizard_native", return_value=fake_hw_feat) as m_hw:
+            res_hw = ex._dispatch_feature(mock.MagicMock(), hw_node, {})
+        self.assertEqual(res_hw, "CBore1")
+        self.assertAlmostEqual(m_hw.call_args.kwargs["depth_m"], 0.015, places=6)
+        self.assertAlmostEqual(m_hw.call_args.kwargs["x_m"], 0.010, places=6)
+        self.assertAlmostEqual(m_hw.call_args.kwargs["y_m"], 0.020, places=6)
+
+        with mock.patch("sw_manufacturing.create_hole_wizard_native", return_value=None):
+            with self.assertRaises(RuntimeError):
+                ex._dispatch_feature(mock.MagicMock(), hw_node, {})
+
+        # 2. SKETCH_2D 传 cx_mm/width_mm 不再静默归零、误传 offset_mm 抛 ValueError
+        sk_bad = FeatureNode(
+            id="sk_bad",
+            type=FeatureType.SKETCH_2D,
+            name="SkBad",
+            parameters={"offset_mm": 10.0, "shape": "rectangle", "width_mm": 20.0, "height_mm": 10.0},
+        )
+        with self.assertRaises(ValueError):
+            ex._dispatch_feature(mock.MagicMock(), sk_bad, {})
+
+        sk_mm = FeatureNode(
+            id="sk_mm",
+            type=FeatureType.SKETCH_2D,
+            name="SkMM",
+            parameters={"shape": "rectangle", "cx_mm": 15.0, "cy_mm": 25.0, "width_mm": 40.0, "height_mm": 20.0},
+        )
+        with mock.patch.object(cad_graph_executor, "start_sketch"), \
+             mock.patch.object(cad_graph_executor, "end_sketch"), \
+             mock.patch.object(cad_graph_executor, "current_sketch_name", return_value="SkMM"), \
+             mock.patch.object(cad_graph_executor, "sketch_rectangle") as m_rect:
+            ex._dispatch_feature(mock.MagicMock(), sk_mm, {})
+        self.assertAlmostEqual(m_rect.call_args.args[1], 0.015, places=6)
+        self.assertAlmostEqual(m_rect.call_args.args[2], 0.025, places=6)
+        self.assertAlmostEqual(m_rect.call_args.args[3], 0.040, places=6)
+        self.assertAlmostEqual(m_rect.call_args.args[4], 0.020, places=6)
+
+        # 3. SHELL 无开口面写入 closed_shell_mode=True
+        sh_node = FeatureNode(
+            id="sh1",
+            type=FeatureType.SHELL,
+            name="Shell1",
+            parameters={"thickness_mm": 2.0},
+        )
+        diag = {}
+        fake_sh = mock.MagicMock()
+        fake_sh.Name = "Shell1"
+        with mock.patch.object(cad_graph_executor, "shell", return_value=fake_sh):
+            ex._dispatch_feature(mock.MagicMock(), sh_node, {}, diagnostics=diag)
+        self.assertTrue(diag.get("closed_shell_mode"))
+
+    def test_m3_self_heal_ir_order_skipped_dedup_and_execution_normalize(self):
+        from feature_graph_ir import FeatureGraphIR
+        from scripts.core.execution import normalize_tool_payload
+
+        # 1. default_graph_adjust_fn 对 list 节点和字符串半径真实生效，SelfHealLoop 记录 adjustment_applied
+        graph_list = {
+            "nodes": [
+                {"id": "f1", "type": "fillet", "parameters": {"radius_mm": "5.0"}},
+                {"id": "hw1", "type": "hole_wizard", "parameters": {"diameter_mm": "10.0"}},
+            ]
+        }
+        adj = sw_self_heal.default_graph_adjust_fn(graph_list, 1, "fillet radius too large")
+        self.assertEqual(adj["nodes"][0]["parameters"]["radius_mm"], 3.0)
+        self.assertTrue(adj["metadata"]["self_heal_adjustments"][0]["adjustment_applied"])
+
+        call_cnt = {"n": 0}
+        def _exec_fn(p):
+            call_cnt["n"] += 1
+            if call_cnt["n"] == 1:
+                return {"ok": False, "volume_mm3": 0.0, "error": "fillet failed"}
+            return {"ok": True, "volume_mm3": 100.0}
+
+        loop = sw_self_heal.SelfHealingCadLoop(max_rounds=2)
+        heal_res = loop.run_with_healing(
+            initial_params=graph_list,
+            execute_fn=_exec_fn,
+            rollback_fn=lambda: None,
+            adjust_fn=sw_self_heal.default_graph_adjust_fn,
+        )
+        self.assertEqual(heal_res["status"], "healed")
+        self.assertTrue(heal_res["history"][0]["adjustment_applied"])
+        self.assertEqual(heal_res["history"][0]["adjusted_params"]["nodes"][0]["parameters"]["radius_mm"], 3.0)
+
+        # 2. feature_graph_ir 同级独立节点保持声明序
+        ir = FeatureGraphIR.model_validate({
+            "graph_id": "g_decl",
+            "target_part_name": "PartDecl",
+            "nodes": {
+                "z_first": {"id": "z_first", "type": "sketch_2d", "name": "Z"},
+                "a_second": {"id": "a_second", "type": "sketch_2d", "name": "A"},
+                "m_third": {"id": "m_third", "type": "extrude_boss", "name": "M", "depends_on": ["z_first"]},
+            },
+        })
+        ordered_ids = [n.id for n in ir.topological_sort()]
+        self.assertEqual(ordered_ids, ["z_first", "a_second", "m_third"])
+
+        # 3. skipped_nodes 零重复
+        ex = cad_graph_executor.CADGraphExecutor(sta_worker=_SameThreadWorker(), sw_app=mock.MagicMock(), auto_rollback_on_failure=False)
+        dup_graph = {
+            "graph_id": "g_skip_dedup",
+            "target_part_name": "PartSkip",
+            "nodes": {
+                "n1": {"type": "sketch_2d", "name": "N1", "parameters": {"shape": "rectangle", "width_m": 0.02, "height_m": 0.02}},
+                "n2": {"type": "extrude_boss", "name": "N2", "depends_on": ["n1"], "parameters": {"depth_m": 0.01}},
+                "n3": {"type": "fillet", "name": "N3", "depends_on": ["n2"], "parameters": {"radius_m": 0.001}},
+            },
+        }
+        fake_sw = mock.MagicMock()
+        fake_model = mock.MagicMock()
+        fake_model.GetTitle.return_value = "P1"
+        fake_model.FirstFeature.return_value = None
+        with mock.patch.object(cad_graph_executor, "connect_solidworks", return_value=(fake_sw, False)), \
+             mock.patch.object(cad_graph_executor, "new_document", return_value=fake_model), \
+             mock.patch.object(cad_graph_executor.CADGraphExecutor, "_dispatch_feature", side_effect=RuntimeError("boom")):
+            res_dup = ex.execute(dup_graph, collect_metrics=False, close_on_finish=False)
+        self.assertEqual(len(res_dup.skipped_nodes), len(set(res_dup.skipped_nodes)))
+
+        # 4. normalize_tool_payload({"success": False}) 不再输出 "必要执行步骤失败: success"
+        norm = normalize_tool_payload({"success": False})
+        self.assertFalse(norm["success"])
+        self.assertNotIn("必要执行步骤失败: success", norm.get("message", ""))
+        self.assertEqual(norm["failed_fields"], [])
+
+    def test_m4_drawing_bom_modelsize_views_and_template_discovery(self):
+        drw_scripts_dir = str(VENDOR_DIR / "subskills" / "solidworks-engineering-drawing" / "scripts")
+        if drw_scripts_dir not in sys.path:
+            sys.path.insert(0, drw_scripts_dir)
+        import drawing_spec
+        import drawing_workflow
+
+        # 1. drawing_spec 正确解析带 UTF-8 BOM 的 JSON
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b2_drw_") as td:
+            bom_json = Path(td) / "spec_bom.json"
+            payload = {
+                "schemaVersion": "1.0",
+                "sourceModel": str(Path(td) / "part.SLDPRT"),
+                "documentType": "part",
+                "standard": "GB_T",
+                "projection": "first_angle",
+                "paperSize": "A3",
+                "modelSizeMm": [100, 60, 20],
+                "views": {"front": {"name": "front"}, "top": {}, "right": {}},
+                "outputs": {"slddrw": True, "pdf": True, "report": True},
+            }
+            bom_json.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+            loaded = drawing_spec.load_drawing_spec(bom_json)
+            self.assertEqual(loaded["paperSize"], "A3")
+
+            # 2. views: {"front": {"name": "front"}} 不再触发 DRAWING_VIEW_OPTIONS_UNSUPPORTED
+            cap = drawing_workflow.validate_generic_drawing_generation(payload)
+            self.assertEqual(cap["status"], "pass")
+
+            # 3. modelSizeMm 传字典返回 DRAWING_MODEL_SIZE_INVALID
+            bad_spec = dict(payload, modelSizeMm={"length": 100, "width": 60, "height": 20})
+            gen_bad = drawing_workflow.generate_drawing_from_spec(mock.MagicMock(), bad_spec, payload["sourceModel"])
+            self.assertEqual(gen_bad["status"], "blocked")
+            self.assertEqual(gen_bad["error_code"], "DRAWING_MODEL_SIZE_INVALID")
+
+            # 4. select_drawing_template 在 templateCandidates 为空时可命中自动发现的系统 *.slddrt
+            fake_tpl = Path(td) / "GB_T_A3.slddrt"
+            fake_tpl.write_text("dummy", encoding="utf-8")
+            with mock.patch.object(drawing_workflow, "discover_system_sheet_format_candidates", return_value=[str(fake_tpl)]):
+                tpl_res = drawing_workflow.select_drawing_template([], paper_size="A3", require_gbt=True)
+            self.assertEqual(tpl_res["status"], "pass")
+            self.assertEqual(tpl_res["selected"], str(fake_tpl.resolve()))
+
+
 if __name__ == "__main__":
     unittest.main()

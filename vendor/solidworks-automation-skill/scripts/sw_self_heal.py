@@ -300,7 +300,10 @@ class SelfHealingCadLoop:
                 err_msg = str(res.get("error") or "geometry_invalid")
             else:
                 err_msg = str((review_res or {}).get("error") or (review_res or {}).get("summary") or "visual_review_failed")
-            params = adjust_fn(params, round_idx, err_msg)
+            adjusted_params = adjust_fn(params, round_idx, err_msg)
+            entry["adjustment_applied"] = adjusted_params != params
+            entry["adjusted_params"] = copy.deepcopy(adjusted_params)
+            params = adjusted_params
 
         return {"status": "failed", "rounds": self.max_rounds, "history": history}
 
@@ -312,7 +315,13 @@ def default_graph_adjust_fn(
 ) -> Dict[str, Any]:
     """确定性保守调参策略：识别 SPADA 断言码（体积超限/不足等）与圆角/倒角/筋厚/孔径并安全收敛。"""
     updated = copy.deepcopy(graph_dict)
-    nodes = updated.get("nodes") or {}
+    raw_nodes = updated.get("nodes")
+    if isinstance(raw_nodes, dict):
+        node_list = [n for n in raw_nodes.values() if isinstance(n, dict)]
+    elif isinstance(raw_nodes, list):
+        node_list = [n for n in raw_nodes if isinstance(n, dict)]
+    else:
+        node_list = []
     err_low = str(error_msg or "").lower()
 
     scale_fillet = 0.6
@@ -322,8 +331,14 @@ def default_graph_adjust_fn(
 
     def _scale_param(params: Dict[str, Any], key: str, factor: float) -> bool:
         val = params.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-            params[key] = round(float(val) * factor, 6)
+        if isinstance(val, bool) or val is None:
+            return False
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return False
+        if num > 0:
+            params[key] = round(num * factor, 6)
             return True
         return False
 
@@ -331,7 +346,7 @@ def default_graph_adjust_fn(
 
     # 1. SPADA 体积/几何断言码驱动调参
     if "volume_below_min" in err_low or "volume_missing" in err_low:
-        for node in nodes.values() if isinstance(nodes, dict) else []:
+        for node in node_list:
             ntype = str(node.get("type", "")).lower()
             params = node.get("parameters")
             if not isinstance(params, dict):
@@ -346,7 +361,7 @@ def default_graph_adjust_fn(
                         adjusted_any = True
 
     if "volume_above_max" in err_low:
-        for node in nodes.values() if isinstance(nodes, dict) else []:
+        for node in node_list:
             ntype = str(node.get("type", "")).lower()
             params = node.get("parameters")
             if not isinstance(params, dict):
@@ -361,7 +376,7 @@ def default_graph_adjust_fn(
                         adjusted_any = True
 
     # 2. 原有圆角/倒角/筋厚/孔径局部收敛策略
-    for node in nodes.values() if isinstance(nodes, dict) else []:
+    for node in node_list:
         ntype = str(node.get("type", "")).lower()
         params = node.get("parameters")
         if not isinstance(params, dict):
@@ -379,27 +394,33 @@ def default_graph_adjust_fn(
                 if _scale_param(params, k, scale_rib):
                     adjusted_any = True
         elif ntype in ("hole_wizard", "extrude_cut") and ("hole" in err_low or "孔" in err_low):
-            for k in ("hole_dia_m", "hole_dia_mm", "radius_m", "radius_mm"):
+            for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm", "radius_m", "radius_mm"):
                 if _scale_param(params, k, scale_hole):
                     adjusted_any = True
 
     if not adjusted_any:
-        # 兜底：若存在圆角/倒角节点但错误信息泛化，尝试保守缩减圆角/倒角半径
-        for node in nodes.values() if isinstance(nodes, dict) else []:
+        # 兜底：若存在圆角/倒角/孔节点但错误信息泛化，尝试保守缩减特征尺寸
+        for node in node_list:
             ntype = str(node.get("type", "")).lower()
             params = node.get("parameters")
             if not isinstance(params, dict):
                 continue
             if ntype == "fillet":
                 for k in ("radius_m", "radius_mm"):
-                    _scale_param(params, k, scale_fillet)
+                    if _scale_param(params, k, scale_fillet):
+                        adjusted_any = True
             elif ntype == "chamfer":
                 for k in ("distance_m", "distance_mm"):
-                    _scale_param(params, k, scale_chamfer)
+                    if _scale_param(params, k, scale_chamfer):
+                        adjusted_any = True
+            elif ntype == "hole_wizard":
+                for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm"):
+                    if _scale_param(params, k, scale_hole):
+                        adjusted_any = True
 
     meta = dict(updated.get("metadata") or {})
     adjustments = list(meta.get("self_heal_adjustments") or [])
-    adjustments.append({"round": round_idx, "error": str(error_msg)})
+    adjustments.append({"round": round_idx, "error": str(error_msg), "adjustment_applied": adjusted_any})
     meta["self_heal_adjustments"] = adjustments
     updated["metadata"] = meta
     return updated
