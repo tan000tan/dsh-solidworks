@@ -1,4 +1,4 @@
-[![Release](https://img.shields.io/badge/version-0.8.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
+[![Release](https://img.shields.io/badge/version-0.8.1-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-green.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg)](docs/INSTALL.zh.md)
 [![SolidWorks: 2026 tested](https://img.shields.io/badge/SolidWorks-2026%20tested-brightgreen.svg)](docs/verification.zh.md)

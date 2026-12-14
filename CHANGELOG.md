@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-14
+
+Hotfix & unattended-automation release keeping the **89 MCP tools + 3 host meta-tools** (92 declared tools: 26 read, 35 write, 28 high) contract unchanged, hardening controlled unattended execution, closing 5 P0 blockers and 4 false-green paths, and fixing B-Rep / feature / assembly transform / 2D PDF drawing edge cases.
+
+### Added
+- **Controlled Unattended Mode (`autoApproveHighInAllowedRoots`, `lib/policy.js`, `lib/index.js`, `AGENTS.md`)**:
+  - Added opt-in boolean setting `autoApproveHighInAllowedRoots` (strict `=== true`, default `false`) with 6 hard safety invariants, frozen `AUTO_APPROVE_NEVER_TOOLS` / `AUTO_APPROVE_PATHLESS_ALLOWED_TOOLS` sets, custom-tier exclusion, and dedicated `event: 'auto_approved_in_allowed_roots'` / `channel: 'policy-auto-approve'` audit logging without altering `approvalMode = 'balanced'`.
+
+### Fixed
+- **5 P0 Blockers Resolved**:
+  - `P0-1` (`sw_assembly.py`, `cad_graph_executor.py`): Replaced inline component handling with an open-inline → activate-assembly → `add_component` → immediate-close pipeline (peak open docs `<= 2`), adding `raise_on_failure=False` and `activate=True` fallback.
+  - `P0-2` (`cad_graph_executor.py`): Added `_extract_component_envelope_mm` to populate `envelope_in_asm_mm` for transformed/rotated assembly components.
+  - `P0-3` (`sw_connect.py`): Added automatic safe reclamation of owned, saved, clean, inactive documents in `new_document` before triggering `SW_DOCUMENT_BUDGET`.
+  - `P0-4` (`sw_connect.py`, `cad_graph_executor.py`, `sw_self_heal.py`, `server.py`): Added unified `close_document_verified` helper writing `diagnostics["close_verified"]`, live `asm_model` / `GetTitle()` closing after `SaveAs3` rename, `sw_app` fallback, and `rollback_occurred` double-close guard.
+  - `P0-5` (`server.py`): `_active_model_required` now reads live `ActiveDoc` verified against `GetDocuments()` to prevent snapshot drift; `solidworks_list_edges` and `solidworks_extract_brep_graph` now return `document: {title, path}`.
+- **4 False-Green Paths Eliminated**:
+  - `sw_review.py:inspect_bmp_preview`: Rejects all-black and low-sample-variance blank previews while fixing light-gray background false-red (`true_dark_pixel_ratio`).
+  - `sw_self_heal.py:verify_cad_spec`: Rejects empty `verification_spec`, unknown assertion keys, and zero-assertion specs (`NO_ASSERTIONS_EXECUTED`).
+  - `cad_graph_executor.py`: Prevents setting `saved_file_path` when `save_document` returns `False`.
+  - `sw_review.py`, `sw_self_heal.py`, `server.py`: Fixed `empty_model_envelope` detection and switched review pass/fail gating to `report["evaluation"]["status"]`.
+- **B-Rep, Feature, Transform & 2D Drawing Fixes**:
+  - `cad_graph_executor.py`: Guarded fillet/chamfer fallback with pre/post tail feature diff, hardened late-binding `Transform2` COM write/readback for rotated assembly components, prevented rollback deletion of pre-existing `output_part_path`, and enforced non-ASCII path fail-fast (`NON_ASCII_PATH_UNSUPPORTED`) and `overwrite_existing` contract fidelity.
+  - `sw_edge_select.py` / `sw_brep.py`: Fixed `list_edges` edge length and circular `diameter_mm` calculation with safe `GetCurveParams2` / radius fallback.
+  - `sw_drawing.py` / `server.py`: Unblocked 2D drawing PDF generation (`DRAWING_MODEL_SIZE_INVALID`), preserved `SaveAs3` renamed ownership to prevent `DEF-SEC-01`, and added `finally` active-doc restoration / multi-doc visibility check.
+  - `sw_self_heal.py`: Fixed `adjustment_applied` flag tracking during self-healing rounds.
+  - `docs/live-proof/case1_bracket_flat.dxf`: Sanitized 6-byte ASCII placeholder preserving exact `20827` B size and updated `manifest.json` SHA-256.
+
+### Live Verification & Known Limitations (`v0.8.2` Backlog)
+- **R3 Real-Hardware Acceptance (SolidWorks 2026 SP4.1 + DSH `0.3.0-rc.1`)**: **6/7 passed** (`R3-1` rotated assembly transform & zero `inline_close_warnings`, `R3-3` empty `verification_spec` gate, `R3-4` visual review, `R3-5` `list_edges` edge length/diameter with caveats, `R3-6` 2D PDF drawing with zero `DEF-SEC-01`, `R3-7` unattended auto-approve & zero `SW_DOCUMENT_BUDGET`).
+- **`v0.8.2` Backlog**:
+  - `R3-2` (`self_heal` real-success path): SolidWorks 2026 accepted oversized fillets (`r=30`/`120` on 40×40×20) without failing, `geom_ok` only checked `volume > 0`, and `default_graph_adjust_fn` prioritized increasing `extrude_boss.depth_mm` before shrinking fillet radius.
+  - `list_edges` circular-edge `mid_point_mm`/`direction`/`convexity` null-endpoint guard and straight-edge `convexity` normal convergence.
+  - Assembly BOM CSV empty `part_number` handling for inline parts.
+
 ## [0.8.0] - 2026-12-13
 
 Upgrades the registry to **89 MCP tools + 3 host meta-tools** (92 declared tools: 26 read, 35 write, 28 high) with DSH `0.3.0-rc.1` native adaptation, SPADA deterministic geometry TDD verification, declarative Assembly Graph IR, Win32 overlapped named-pipe timeout protection, in-memory context budget trimming, and SolidWorks 2026 SP4.1 D4 flagship live proof.
