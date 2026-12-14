@@ -133,7 +133,7 @@ def _add_component4(asm_model, component_path, config_name, x, y, z):
     )
 
 
-def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
+def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None, raise_on_failure: bool = False):
     """
     向装配体添加零部件
 
@@ -143,6 +143,7 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
         x, y, z: 放置位置（米）
         config_name: 配置名称，空字符串使用默认配置
         sw: 可选 SolidWorks 应用对象；用于 AddComponent 失败后自动打开零件并切回装配体。
+        raise_on_failure: 为 True 时在添加失败时抛出携带完整诊断的 RuntimeError。
 
     返回:
         IComponent2 对象
@@ -193,6 +194,27 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
                     errors.append("ActivateDoc: 无法重新激活装配体")
             except Exception as exc:
                 errors.append(f"open_then_AddComponent5: {exc}")
+
+            if component is None:
+                try:
+                    opened_act = open_document(sw, component_path, read_only=False, silent=True, activate=True)
+                    if opened_act is None:
+                        errors.append("OpenDoc6(activate=True): 返回 None")
+                    elif _activate_model_document(sw, asm_model):
+                        component = _add_component5(
+                            asm_model,
+                            component_path,
+                            config_name,
+                            x,
+                            y,
+                            z,
+                        )
+                        if component is None:
+                            errors.append("open_activate_then_AddComponent5: 返回 None")
+                    else:
+                        errors.append("ActivateDoc(after_activate=True): 无法重新激活装配体")
+                except Exception as exc:
+                    errors.append(f"open_activate_then_AddComponent5: {exc}")
         else:
             errors.append("GetActiveObject(SldWorks.Application): 返回 None")
 
@@ -203,6 +225,8 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
         if not str(component_path).isascii():
             detail = f"{detail}；NON_ASCII_PATH_UNSUPPORTED: SolidWorks COM AddComponent5/4 不支持非 ASCII 路径，请改用纯 ASCII 目录"
         print(f"添加组件失败: {component_path} ({detail})")
+        if raise_on_failure:
+            raise RuntimeError(f"添加组件失败: {component_path} ({detail})")
     return component
 
 

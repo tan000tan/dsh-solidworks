@@ -23,7 +23,7 @@
 | L2 MCP 服务（握手、工具列表、Schema、错误处理） | PASS | §3，`npm run test:all` |
 | L3 DSH 宿主（bundle 加载、工具发布、只读门禁） | 加载与门禁 PASS；GUI 审批未走 | §3，`tests/cordis_activation_test.mjs`、`tests/r5-…` |
 | L4 真实 SolidWorks | v0.3.2 全量基线：71/71 个工具都被触达（**33 个 `verified`（其中 7 个只是 partial）**、13 个 `failed`、24 个 `blocked`、1 个 `known-limitation`、14 条缺陷）；v0.5.0 定向复测：D-01、D-02、D-03a/D-03b、D-04、D-05、D-06、D-07、D-08、D-10、D-11、D-12 在 SW 2026 SP4.1 实机 PASS；D-09、D-13、`solidworks_revolve` 延后至 v0.5.0 | §4、§4.4 |
-| 离线自动化套件 | PASS —— 20 个顶层套件，221 项断言；58 个 Python 套件，446 个用例 | §3 |
+| 离线自动化套件 | PASS —— 20 个顶层套件，221 项断言；58 个 Python 套件，451 个用例 | §3 |
 | Other SolidWorks versions (unverified) | **未验证** | §5 |
 
 ## 2. L1 —— 环境

@@ -24,7 +24,7 @@ Verification levels used below: **L1** environment, **L2** MCP server, **L3** DS
 | L2 MCP server (handshake, tool list, schema, errors) | PASS | §3, `npm run test:all` |
 | L3 DSH host (bundle load, tool publication, read-only gate) | PASS for load and gating; GUI approval not exercised | §3, `tests/cordis_activation_test.mjs`, `tests/r5-…` |
 | L4 real SolidWorks | v0.3.2 full baseline: 71/71 tools reached (**33 `verified` (7 partial)**, 13 `failed`, 24 `blocked`, 1 `known-limitation`, 14 defects); v0.5.0 targeted re-test: D-01, D-02, D-03a/D-03b, D-04, D-05, D-06, D-07, D-08, D-10, D-11, D-12 PASS on SW 2026 SP4.1; D-09, D-13, `solidworks_revolve` deferred to v0.5.0 | §4, §4.4 |
-| Offline automated suites | PASS — 20 top-level suites, 221 assertions; 58 Python suites, 446 cases | §3 |
+| Offline automated suites | PASS — 20 top-level suites, 221 assertions; 58 Python suites, 451 cases | §3 |
 | Other SolidWorks versions (unverified) | **not verified** | §5 |
 
 ## 2. L1 — environment

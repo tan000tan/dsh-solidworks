@@ -118,7 +118,7 @@ npm run doctor
 | DSH 插件目录 | 投稿清单已对齐 **v0.8.0**（`docs/submission/tan000tan__dsh-solidworks.yml`）；线上目录随最新 PR 合入同步 |
 | 真机验证 | Windows 11 x64 + SolidWorks 2026 SP4.1：含 v0.8.0 D4 旗舰套件、D1–D3 实机证据与 v0.3.2 全量基线，见 [docs/verification.zh.md](docs/verification.zh.md) |
 | Other SolidWorks versions (unverified) | **未验证**——仅为标称兼容，代码中无版本门控 |
-| 自动化测试 | `npm run test:all`：221 项断言，覆盖 20 个套件，另有 58 个 Python 套件（446 个用例）；具体见 [docs/verification.zh.md](docs/verification.zh.md) |
+| 自动化测试 | `npm run test:all`：221 项断言，覆盖 20 个套件，另有 58 个 Python 套件（451 个用例）；具体见 [docs/verification.zh.md](docs/verification.zh.md) |
 | 工程图 / DFM / FEA / 运动 | 已注册工具，但真机验证深度不如零件与装配建模 |
 | Mock 覆盖 | fake-COM 层只覆盖策略、schema 与错误路径，不代表真实 SolidWorks 行为 |
 

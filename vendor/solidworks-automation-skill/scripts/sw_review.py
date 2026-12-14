@@ -522,7 +522,11 @@ def inspect_bmp_preview(path, sample_limit=200000):
         else:
             info["unique_sample_values"] = len(set(samples))
             info["dark_pixel_ratio"] = dark / total if total else 0.0
-            info["likely_blank"] = info["dark_pixel_ratio"] < 0.0005
+            info["likely_blank"] = (
+                info["dark_pixel_ratio"] < 0.0005
+                or info["dark_pixel_ratio"] > 0.97
+                or info["unique_sample_values"] < 8
+            )
     except Exception as exc:
         info["error"] = str(exc)
     return info

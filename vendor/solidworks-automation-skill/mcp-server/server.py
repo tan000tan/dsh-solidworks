@@ -2916,13 +2916,75 @@ def _active_model_required(doc_path: Optional[str] = None, title: Optional[str] 
 
     if target is None:
 
-        target = getattr(sw, "ActiveDoc", None) or model
+        if hasattr(sw, "ActiveDoc"):
+
+            target = getattr(sw, "ActiveDoc", None)
+
+        else:
+
+            target = model
 
 
 
     if target is None:
 
         raise RuntimeError("No active SolidWorks document. Use solidworks_open_document or solidworks_new_document first.")
+
+
+
+    from scripts.sw_connect import get_com_member
+
+    docs = get_com_member(sw, "GetDocuments", default=None)
+
+    if isinstance(docs, (list, tuple)) and len(docs) > 0:
+
+        target_path_raw = get_com_member(target, "GetPathName", default=None)
+
+        target_path = target_path_raw.strip() if isinstance(target_path_raw, str) and target_path_raw.strip() else ""
+
+        target_title_raw = get_com_member(target, "GetTitle", default=None)
+
+        target_title = target_title_raw.strip() if isinstance(target_title_raw, str) and target_title_raw.strip() else ""
+
+        target_norm = os.path.normcase(os.path.abspath(target_path)) if target_path else ""
+
+        still_open = False
+
+        for d in docs:
+
+            if d is target:
+
+                still_open = True
+
+                break
+
+            dp_raw = get_com_member(d, "GetPathName", default=None)
+
+            dp = dp_raw.strip() if isinstance(dp_raw, str) and dp_raw.strip() else ""
+
+            dt_raw = get_com_member(d, "GetTitle", default=None)
+
+            dt = dt_raw.strip() if isinstance(dt_raw, str) and dt_raw.strip() else ""
+
+            if target_norm and dp and os.path.normcase(os.path.abspath(dp)) == target_norm:
+
+                still_open = True
+
+                break
+
+            if target_title and dt and dt.lower() == target_title.lower():
+
+                still_open = True
+
+                break
+
+        if not still_open:
+
+            raise RuntimeError(
+
+                f"Active document snapshot is stale: '{target_title or target_path or 'unknown'}' is no longer open in GetDocuments()."
+
+            )
 
 
 
@@ -4904,23 +4966,18 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                 if bool(created_doc_info.get("is_newly_created")) and not bool(out.get("rollback_occurred")):
                     target_model = getattr(executor, "last_model_doc", None)
                     sw_app = getattr(executor, "_sw_app", None) or getattr(executor, "_last_sw_app", None)
-                    doc_title = ""
+                    fallback_title = created_doc_info.get("title")
+                    fallback_title = fallback_title.strip() if isinstance(fallback_title, str) and fallback_title.strip() else ""
                     try:
-                        if target_model is not None and callable(getattr(target_model, "GetTitle", None)):
-                            raw_title = target_model.GetTitle()
-                            if isinstance(raw_title, str) and raw_title.strip():
-                                doc_title = raw_title.strip()
-                        if not doc_title:
-                            fallback_title = created_doc_info.get("title")
-                            if isinstance(fallback_title, str) and fallback_title.strip():
-                                doc_title = fallback_title.strip()
                         if sw_app is None:
                             try:
                                 sw_app, _ = _active_model_required()
                             except Exception:
                                 sw_app = None
-                        if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
-                            sw_app.CloseDoc(doc_title)
+                        if sw_app is not None and (target_model is not None or fallback_title):
+                            from scripts.sw_connect import close_document_verified
+                            close_info = close_document_verified(sw_app, model=target_model, fallback_title=fallback_title)
+                            out.setdefault("diagnostics", {})["close_verified"] = close_info
                     except Exception:
                         pass
                     if hasattr(executor, "last_model_doc"):
@@ -5340,6 +5397,17 @@ def _run_feature_with_edges(params, edge_spec, create_feature):
 
 
 
+def _read_doc_identity(model: Any) -> Dict[str, str]:
+    """Read document title and path strictly as strings so MagicMock objects never leak into JSON."""
+    from scripts.sw_connect import get_com_member
+    raw_title = get_com_member(model, "GetTitle", default=None) if model is not None else None
+    raw_path = get_com_member(model, "GetPathName", default=None) if model is not None else None
+    return {
+        "title": raw_title.strip() if isinstance(raw_title, str) else "",
+        "path": raw_path.strip() if isinstance(raw_path, str) else "",
+    }
+
+
 def _encoded_json_bytes(payload: Dict[str, Any]) -> int:
     """Measure UTF-8 byte length using the exact _result() indent=2 JSON serialization."""
     return len(json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
@@ -5486,6 +5554,8 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
 
                 "status": "error",
 
+                "document": _read_doc_identity(model),
+
                 "edge_count": 0,
 
                 "edges": [],
@@ -5561,6 +5631,8 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
         payload = {
 
             "status": "ok",
+
+            "document": _read_doc_identity(model),
 
             "total_edge_count": len(descriptors),
 
@@ -6719,6 +6791,8 @@ def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
             config_name=params.config_name,
 
             sw=sw,
+
+            raise_on_failure=True,
 
         )
 
@@ -9460,6 +9534,8 @@ def solidworks_extract_brep_graph_tool(
             raise ValueError("max_inline_bytes must be >= 0")
         _sw, model = _active_model_required()
         raw = extract_brep_graph(model, body_index=body_index)
+        if isinstance(raw, dict):
+            raw["document"] = _read_doc_identity(model)
         return _trim_brep_graph_payload(raw, int(max_inline_bytes))
     return _run_locked(op, response_format)
 

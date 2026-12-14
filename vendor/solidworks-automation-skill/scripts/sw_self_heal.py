@@ -19,6 +19,17 @@ def _format_spec_failure_error(spec_res: Dict[str, Any]) -> str:
     return str(spec_res.get("error") or "geometry_spec_failed")
 
 
+_KNOWN_SPEC_KEYS = frozenset({
+    "min_volume_mm3",
+    "max_volume_mm3",
+    "expected_bbox_mm",
+    "bbox_tolerance_mm",
+    "expected_solid_bodies",
+    "max_interference_count",
+    "required_features",
+})
+
+
 def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
     """
     SPADA 确定性几何 TDD 验收器（纯确定性函数，无 LLM/随机性）。
@@ -53,6 +64,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
     interference_count = interf.get("interference_count")
 
     failed_assertions: List[Dict[str, Any]] = []
+    checked_assertions = 0
 
     def _fail(code: str, message: str, expected: Any, actual: Any) -> None:
         failed_assertions.append({
@@ -62,9 +74,19 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
             "actual": actual,
         })
 
+    unknown_keys = sorted(str(k) for k in spec_data.keys() if k not in _KNOWN_SPEC_KEYS)
+    if unknown_keys:
+        _fail(
+            "UNKNOWN_SPEC_KEYS",
+            f"验收规范包含未识别的键: {unknown_keys}",
+            sorted(_KNOWN_SPEC_KEYS),
+            unknown_keys,
+        )
+
     min_vol = spec_data.get("min_volume_mm3")
     max_vol = spec_data.get("max_volume_mm3")
     if min_vol is not None or max_vol is not None:
+        checked_assertions += 1
         if vol_mm3 is None:
             _fail(
                 "VOLUME_MISSING",
@@ -90,6 +112,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     expected_bbox = spec_data.get("expected_bbox_mm")
     if expected_bbox is not None:
+        checked_assertions += 1
         tol = float(spec_data.get("bbox_tolerance_mm", 0.5))
         if not isinstance(expected_bbox, (list, tuple)) or len(expected_bbox) != 3:
             _fail("BBOX_MISMATCH", f"期望包围盒格式无效: {expected_bbox!r}", expected_bbox, bbox_size)
@@ -117,6 +140,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     expected_bodies = spec_data.get("expected_solid_bodies")
     if expected_bodies is not None:
+        checked_assertions += 1
         try:
             act_bodies = int(solid_body_count) if solid_body_count is not None else None
         except (TypeError, ValueError):
@@ -131,6 +155,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     max_interf = spec_data.get("max_interference_count")
     if max_interf is not None:
+        checked_assertions += 1
         try:
             act_interf = int(interference_count) if interference_count is not None else None
         except (TypeError, ValueError):
@@ -145,6 +170,8 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     req_features = spec_data.get("required_features")
     if req_features is not None:
+        if len(list(req_features)) > 0:
+            checked_assertions += 1
         present = {str(x) for x in created_features if x} | {str(x) for x in succeeded_nodes if x}
         for req_item in req_features:
             req_name = str(req_item)
@@ -155,6 +182,14 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
                     req_name,
                     sorted(present),
                 )
+
+    if checked_assertions == 0:
+        _fail(
+            "NO_ASSERTIONS_EXECUTED",
+            "验收规范未触发任何有效几何断言",
+            "至少包含一项有效验收指标",
+            sorted(str(k) for k in spec_data.keys()),
+        )
 
     return {
         "passed": len(failed_assertions) == 0,
@@ -657,10 +692,15 @@ def execute_graph_with_self_healing(
             if bool(created_doc_info.get("is_newly_created")) and not bool(last_exec_dict.get("rollback_occurred")):
                 target_model = last_active_model if last_active_model is not None else _resolve_active_model()
                 sw_app = _resolve_sw_app(executor)
-                doc_title = _resolve_doc_title_for_close(target_model, created_doc_info)
-                if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
+                fallback_t = created_doc_info.get("title") if isinstance(created_doc_info.get("title"), str) else ""
+                if sw_app is not None and (target_model is not None or fallback_t):
                     try:
-                        sw_app.CloseDoc(doc_title)
+                        try:
+                            from .sw_connect import close_document_verified
+                        except ImportError:
+                            from sw_connect import close_document_verified
+                        close_info = close_document_verified(sw_app, model=target_model, fallback_title=fallback_t)
+                        last_exec_dict.setdefault("diagnostics", {})["close_verified"] = close_info
                     except Exception:
                         pass
             last_active_model = None

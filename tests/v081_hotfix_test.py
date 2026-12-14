@@ -536,5 +536,319 @@ class TestM4ReviewFalseGreenAndDxfSanitization(unittest.TestCase):
             mock_save.assert_called_once_with(fake_asm_model, str(out_asm_path))
 
 
+class TestBatch1P0AndFalseGreenFixes(unittest.TestCase):
+    """Batch 1 5 条 P0 断点 + 4 条假绿清零离线回归测试。"""
+
+    def test_close_document_verified_live_title_retry_and_residual(self):
+        import sw_connect
+
+        # 1. SaveAs3 改名后实时 GetTitle() 直接关闭并回证成功
+        doc1 = mock.MagicMock()
+        doc1.GetTitle.return_value = "RenamedPart.SLDPRT"
+        doc1.GetPathName.return_value = "C:\\sandbox\\RenamedPart.SLDPRT"
+        sw1 = mock.MagicMock()
+        sw1.GetDocuments.return_value = []
+        res1 = sw_connect.close_document_verified(sw1, model=doc1, fallback_title="OldTitle")
+        self.assertTrue(res1["attempted"])
+        self.assertTrue(res1["closed"])
+        self.assertTrue(res1["verified"])
+        self.assertEqual(res1["title_used"], "RenamedPart.SLDPRT")
+        sw1.CloseDoc.assert_called_once_with("RenamedPart.SLDPRT")
+
+        # 2. 首次 CloseDoc 后 GetDocuments 仍残留，用 GetPathName 重试成功
+        doc2 = mock.MagicMock()
+        doc2.GetTitle.return_value = "Part2"
+        doc2.GetPathName.return_value = "C:\\sandbox\\Part2.SLDPRT"
+        sw2 = mock.MagicMock()
+        sw2.GetDocuments.side_effect = [[doc2], []]
+        res2 = sw_connect.close_document_verified(sw2, model=doc2)
+        self.assertTrue(res2["closed"])
+        self.assertTrue(res2["verified"])
+        self.assertEqual(res2["title_used"], "C:\\sandbox\\Part2.SLDPRT")
+        self.assertEqual(sw2.CloseDoc.call_count, 2)
+
+        # 3. 所有候选试完仍残留 -> verified=False, closed=False
+        doc3 = mock.MagicMock()
+        doc3.GetTitle.return_value = "StuckPart"
+        doc3.GetPathName.return_value = "C:\\sandbox\\StuckPart.SLDPRT"
+        sw3 = mock.MagicMock()
+        sw3.GetDocuments.return_value = [doc3]
+        res3 = sw_connect.close_document_verified(sw3, model=doc3)
+        self.assertTrue(res3["attempted"])
+        self.assertFalse(res3["closed"])
+        self.assertFalse(res3["verified"])
+
+    def test_new_document_budget_safe_auto_reclaim(self):
+        import sw_connect
+
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b1_budget_") as td:
+            root = Path(td)
+            reclaim_path = str(root / "owned_saved.SLDPRT")
+            unsaved_path = str(root / "owned_unsaved.SLDPRT")
+            active_path = str(root / "active_owned.SLDPRT")
+            foreign_path = str(root / "foreign.SLDPRT")
+
+            def _mk_doc(title, path, dirty):
+                d = mock.MagicMock()
+                d.GetTitle.return_value = title
+                d.GetPathName.return_value = path
+                d.GetSaveFlag.return_value = dirty
+                return d
+
+            active_doc = _mk_doc("Active.SLDPRT", active_path, False)
+            reclaimable_doc = _mk_doc("OwnedSaved.SLDPRT", reclaim_path, False)
+            unsaved_doc = _mk_doc("OwnedDirty.SLDPRT", unsaved_path, True)
+            unnamed_doc = _mk_doc("Part1", "", False)
+            foreign_doc = _mk_doc("UserDoc.SLDPRT", foreign_path, False)
+            filler_docs = [_mk_doc(f"Filler{i}.SLDPRT", "", True) for i in range(3)]
+            new_doc = _mk_doc("NewPart", "", False)
+
+            open_docs = [active_doc, reclaimable_doc, unsaved_doc, unnamed_doc, foreign_doc] + filler_docs
+
+            def _fake_close(title):
+                open_docs[:] = [
+                    d for d in open_docs
+                    if d.GetTitle() != title and d.GetPathName() != title
+                ]
+
+            sw = mock.MagicMock()
+            sw.ActiveDoc = active_doc
+            sw.GetDocuments.side_effect = lambda: list(open_docs)
+            sw.CloseDoc.side_effect = _fake_close
+            sw.NewDocument.side_effect = lambda *a: (open_docs.append(new_doc), new_doc)[1]
+
+            def _fake_owned(doc_or_title, *_a, **_kw):
+                return doc_or_title is not foreign_doc
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([str(root)]), "SW_MAX_DOCUMENTS": "8"}), \
+                 mock.patch.object(sw_connect, "find_template", return_value=str(root / "part.prtdot")), \
+                 mock.patch.object(sw_connect, "is_document_owned", side_effect=_fake_owned):
+                created = sw_connect.new_document(sw, "part")
+
+            self.assertIs(created, new_doc)
+            sw.CloseDoc.assert_called_once_with("OwnedSaved.SLDPRT")
+            self.assertIn(unsaved_doc, open_docs)
+            self.assertIn(foreign_doc, open_docs)
+            self.assertIn(active_doc, open_docs)
+
+            # 若全部不可回收（无 owned+saved+non-active），仍抛出 SW_DOCUMENT_BUDGET
+            open_docs_full = [active_doc, unsaved_doc, foreign_doc] + [_mk_doc(f"F{i}", "", True) for i in range(5)]
+            sw_full = mock.MagicMock()
+            sw_full.ActiveDoc = active_doc
+            sw_full.GetDocuments.side_effect = lambda: list(open_docs_full)
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([str(root)]), "SW_MAX_DOCUMENTS": "8"}), \
+                 mock.patch.object(sw_connect, "find_template", return_value=str(root / "part.prtdot")), \
+                 mock.patch.object(sw_connect, "is_document_owned", side_effect=_fake_owned):
+                with self.assertRaises(sw_connect.SolidWorksConnectionError) as ctx:
+                    sw_connect.new_document(sw_full, "part")
+                self.assertIn("SW_DOCUMENT_BUDGET", str(ctx.exception))
+
+    def test_add_component_raise_on_failure_and_inline_pipeline_order(self):
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b1_asm_") as tmp:
+            part_p = Path(tmp) / "p1.SLDPRT"
+            part_p.write_bytes(b"stub")
+            fake_asm = mock.MagicMock()
+            fake_asm.AddComponent5.return_value = None
+            fake_asm.AddComponent4.return_value = None
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([tmp])}), \
+                 mock.patch.object(sw_assembly, "_active_solidworks_app", return_value=None):
+                # 默认 False 保持兼容返回 None
+                self.assertIsNone(sw_assembly.add_component(fake_asm, str(part_p), sw=None))
+                # raise_on_failure=True 抛带 detail 的 RuntimeError
+                with self.assertRaises(RuntimeError) as ctx:
+                    sw_assembly.add_component(fake_asm, str(part_p), sw=None, raise_on_failure=True)
+                self.assertIn("添加组件失败", str(ctx.exception))
+
+            # AssemblyGraphExecutor 流水线：先建装配体 -> 内联件保持打开 -> 激活装配体 -> 插入 -> 立即关闭；
+            # 若插入阶段失败，回滚顺序严格保持 CloseDoc(asm) -> CloseDoc(剩余内联件) -> DeleteFile
+            events = []
+            fake_sw = mock.MagicMock()
+            fake_sw.CloseDoc.side_effect = lambda t: events.append(("CloseDoc", t))
+            fake_asm_doc = mock.MagicMock()
+            fake_asm_doc.GetTitle.return_value = "AsmPipeline.SLDASM"
+            inline_doc = mock.MagicMock()
+            inline_doc.GetTitle.return_value = "InlinePin.SLDPRT"
+            out_asm = Path(tmp) / "out.SLDASM"
+            inline_file = Path(tmp) / "_asm_parts" / "pin.SLDPRT"
+
+            part_exec_mock = mock.MagicMock()
+            part_exec_mock.last_model_doc = inline_doc
+
+            def _fake_part_exec(**kw):
+                events.append(("part_execute", kw.get("close_on_finish")))
+                Path(kw["output_part_path"]).parent.mkdir(parents=True, exist_ok=True)
+                Path(kw["output_part_path"]).write_bytes(b"INLINE")
+                res = mock.MagicMock()
+                res.success = True
+                res.succeeded_nodes = ["sk"]
+                res.failed_nodes = []
+                res.diagnostics = {}
+                res.created_document = {"title": "InlinePin.SLDPRT", "is_newly_created": True}
+                return res
+
+            part_exec_mock.execute.side_effect = _fake_part_exec
+            orig_remove = os.remove
+
+            asm_dict = {
+                "assembly_id": "asm_p01",
+                "components": [
+                    {
+                        "id": "pin",
+                        "inline_graph": {"nodes": {"sk": {"type": "sketch_2d", "name": "Sk1", "parameters": {}}}},
+                    }
+                ],
+                "mates": [],
+            }
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([tmp])}), \
+                 mock.patch.object(cad_graph_executor, "get_sta_worker", return_value=None), \
+                 mock.patch.object(cad_graph_executor, "new_document", side_effect=lambda *_a: (events.append(("new_asm",)), fake_asm_doc)[1]), \
+                 mock.patch.object(cad_graph_executor, "activate_document", side_effect=lambda _sw, m: events.append(("activate", m.GetTitle())) or True), \
+                 mock.patch.object(cad_graph_executor, "CADGraphExecutor", return_value=part_exec_mock), \
+                 mock.patch("sw_assembly.add_component", side_effect=RuntimeError("insert_boom")), \
+                 mock.patch("os.remove", side_effect=lambda p: (events.append(("DeleteFile", str(p))), orig_remove(p))[1]):
+                asm_exec = cad_graph_executor.AssemblyGraphExecutor(sw_app=fake_sw, sta_worker=None)
+                res_fail = asm_exec.execute(asm_dict, output_assembly_path=str(out_asm))
+
+            self.assertFalse(res_fail["success"])
+            self.assertEqual(
+                events,
+                [
+                    ("new_asm",),
+                    ("part_execute", False),
+                    ("activate", "AsmPipeline.SLDASM"),
+                    ("CloseDoc", "AsmPipeline.SLDASM"),
+                    ("CloseDoc", "InlinePin.SLDPRT"),
+                    ("DeleteFile", str(inline_file)),
+                ],
+            )
+
+    def test_active_model_required_no_stale_fallback_and_geometry_doc_identity(self):
+        import server as sw_server
+
+        # 1. ActiveDoc=None 时绝不回退旧快照 model
+        stale_model = mock.MagicMock()
+        stale_model.GetTitle.return_value = "StalePart.SLDPRT"
+        sw_none_active = mock.MagicMock()
+        sw_none_active.ActiveDoc = None
+        sw_none_active.GetDocuments.return_value = []
+        with mock.patch.object(sw_server, "_load_automation_modules"), \
+             mock.patch.object(sw_server, "_backend_connect", return_value=(sw_none_active, stale_model)):
+            with self.assertRaises(RuntimeError):
+                sw_server._active_model_required(must_be_owned=False)
+
+        # 2. GetDocuments 不包含 ActiveDoc 时视为过期快照抛 RuntimeError
+        sw_stale_docs = mock.MagicMock()
+        sw_stale_docs.ActiveDoc = stale_model
+        other_doc = mock.MagicMock()
+        other_doc.GetTitle.return_value = "Other.SLDPRT"
+        other_doc.GetPathName.return_value = "C:\\sandbox\\Other.SLDPRT"
+        sw_stale_docs.GetDocuments.return_value = [other_doc]
+        stale_model.GetPathName.return_value = "C:\\sandbox\\StalePart.SLDPRT"
+        with mock.patch.object(sw_server, "_load_automation_modules"), \
+             mock.patch.object(sw_server, "_backend_connect", return_value=(sw_stale_docs, stale_model)):
+            with self.assertRaises(RuntimeError):
+                sw_server._active_model_required(must_be_owned=False)
+
+        # 3. solidworks_list_edges 与 solidworks_extract_brep_graph_tool 返回合法 document 且无 MagicMock 污染
+        mock_model = mock.MagicMock()
+        mock_model.GetTitle.return_value = "LivePart.SLDPRT"
+        mock_model.GetPathName.return_value = "C:\\sandbox\\LivePart.SLDPRT"
+        with mock.patch.object(sw_server, "_active_part_required", return_value=(mock.MagicMock(), mock_model)), \
+             mock.patch.object(sw_server, "_active_model_required", return_value=(mock.MagicMock(), mock_model)), \
+             mock.patch.object(sw_server, "iter_model_edges", create=True, return_value=([{"index": 0, "length_mm": 10.0, "mid_point_mm": [0, 0, 0], "direction": [1, 0, 0], "is_circle": False, "convexity": "convex", "errors": []}], [])), \
+             mock.patch.object(sw_server, "filter_edges", create=True, side_effect=lambda ds, **kw: (ds, [])), \
+             mock.patch("sw_brep.extract_brep_graph", return_value={"faces": [{"face_id": 1, "surface_type": "plane"}], "edges": [], "adjacency": []}), \
+             mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **kw: json.dumps(op(), ensure_ascii=False)):
+            edges_res = json.loads(sw_server.solidworks_list_edges(sw_server.SolidWorksEdgeInspectionInput()))
+            brep_res = json.loads(sw_server.solidworks_extract_brep_graph_tool())
+
+        self.assertEqual(edges_res["document"], {"title": "LivePart.SLDPRT", "path": "C:\\sandbox\\LivePart.SLDPRT"})
+        self.assertEqual(brep_res["document"], {"title": "LivePart.SLDPRT", "path": "C:\\sandbox\\LivePart.SLDPRT"})
+
+        # MagicMock 缺失字符串返回值时，安全降级为空字符串而非 repr(MagicMock)
+        dirty_model = mock.MagicMock()
+        ident = sw_server._read_doc_identity(dirty_model)
+        self.assertEqual(ident, {"title": "", "path": ""})
+
+    def test_extract_component_envelope_mm_and_false_green_fixes(self):
+        # 1. _extract_component_envelope_mm 正常换算毫米与异常降级 None
+        comp_ok = mock.MagicMock()
+        comp_ok.GetBox.return_value = [0.0, -0.01, 0.0, 0.05, 0.02, 0.03]
+        env = cad_graph_executor._extract_component_envelope_mm(comp_ok)
+        self.assertEqual(env["min_mm"], [0.0, -10.0, 0.0])
+        self.assertEqual(env["max_mm"], [50.0, 20.0, 30.0])
+        self.assertEqual(env["size_mm"], [50.0, 30.0, 30.0])
+
+        comp_extreme = mock.MagicMock()
+        comp_extreme.GetBox.return_value = [0.0, 0.0, 0.0, 1e9, 0.0, 0.0]
+        self.assertIsNone(cad_graph_executor._extract_component_envelope_mm(comp_extreme))
+        self.assertIsNone(cad_graph_executor._extract_component_envelope_mm(mock.MagicMock()))
+
+        # 2. sw_review 全黑图与低采样值判 likely_blank=True
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b1_bmp_") as td:
+            bmp_black = Path(td) / "black.bmp"
+            # 构造最小 10x10 24-bit BI_RGB BMP，全部像素 (0,0,0) -> dark_pixel_ratio=1.0 > 0.97 且 unique_sample_values=1 < 8
+            w, h = 10, 10
+            row_stride = ((w * 24 + 31) // 32) * 4
+            pixel_bytes = b"\x00" * (row_stride * h)
+            file_size = 54 + len(pixel_bytes)
+            header = (
+                b"BM"
+                + file_size.to_bytes(4, "little")
+                + (0).to_bytes(4, "little")
+                + (54).to_bytes(4, "little")
+                + (40).to_bytes(4, "little")
+                + w.to_bytes(4, "little")
+                + h.to_bytes(4, "little", signed=True)
+                + (1).to_bytes(2, "little")
+                + (24).to_bytes(2, "little")
+                + (0).to_bytes(4, "little")
+                + len(pixel_bytes).to_bytes(4, "little")
+                + (2835).to_bytes(4, "little") * 2
+                + (0).to_bytes(8, "little")
+            )
+            bmp_black.write_bytes(header + pixel_bytes)
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}):
+                bmp_info = sw_review.inspect_bmp_preview(str(bmp_black))
+            self.assertGreater(bmp_info["dark_pixel_ratio"], 0.97)
+            self.assertTrue(bmp_info["likely_blank"])
+
+        # 3. verify_cad_spec 空规范 / 未知键 / 仅 bbox_tolerance_mm 判 passed=False
+        r_empty = sw_self_heal.verify_cad_spec({"mass_properties": {"volume_mm3": 100.0}}, {})
+        self.assertFalse(r_empty["passed"])
+        self.assertEqual(r_empty["failed_assertions"][0]["code"], "NO_ASSERTIONS_EXECUTED")
+
+        r_unknown = sw_self_heal.verify_cad_spec(
+            {"mass_properties": {"volume_mm3": 100.0}},
+            {"min_volume_mm3": 10.0, "bogus_key": 123},
+        )
+        self.assertFalse(r_unknown["passed"])
+        self.assertEqual(r_unknown["failed_assertions"][0]["code"], "UNKNOWN_SPEC_KEYS")
+
+        r_tol_only = sw_self_heal.verify_cad_spec({}, {"bbox_tolerance_mm": 0.5})
+        self.assertFalse(r_tol_only["passed"])
+        self.assertEqual(r_tol_only["failed_assertions"][0]["code"], "NO_ASSERTIONS_EXECUTED")
+
+        # 4. CADGraphExecutor save_document 返回 False 时不回填 saved_file_path
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b1_save_") as td:
+            out_part = str(Path(td) / "unsaved.SLDPRT")
+            fake_sw = mock.MagicMock()
+            fake_model = mock.MagicMock()
+            fake_model.GetTitle.return_value = "PartSaveFalse"
+            fake_model.EditRebuild3.return_value = True
+            fake_model.FirstFeature.return_value = None
+            fake_model.GetBodies2.return_value = []
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(cad_graph_executor, "connect_solidworks", return_value=(fake_sw, False)), \
+                 mock.patch.object(cad_graph_executor, "new_document", return_value=fake_model), \
+                 mock.patch.object(cad_graph_executor, "save_document", return_value=False), \
+                 mock.patch.object(cad_graph_executor.CADGraphExecutor, "_dispatch_feature", return_value="Sketch1"):
+                ex = cad_graph_executor.CADGraphExecutor(sta_worker=_SameThreadWorker(), sw_app=fake_sw)
+                res = ex.execute(_minimal_valid_graph(), output_part_path=out_part, collect_metrics=False, close_on_finish=False)
+            self.assertIsNone(res.saved_file_path)
+            self.assertEqual(res.diagnostics.get("save_error"), "save_document returned False")
+
+
 if __name__ == "__main__":
     unittest.main()

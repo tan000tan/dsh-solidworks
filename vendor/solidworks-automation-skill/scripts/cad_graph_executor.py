@@ -41,6 +41,8 @@ try:
         compile_assembly_graph_from_dict,
     )
     from .sw_connect import (
+        activate_document,
+        close_document_verified,
         connect_solidworks,
         get_com_member,
         new_document,
@@ -102,6 +104,8 @@ except ImportError:
         compile_assembly_graph_from_dict,
     )
     from sw_connect import (
+        activate_document,
+        close_document_verified,
         connect_solidworks,
         get_com_member,
         new_document,
@@ -639,8 +643,12 @@ class CADGraphExecutor:
                 # 落盘保存
                 if output_part_path:
                     try:
-                        save_document(model, output_part_path)
-                        result.saved_file_path = output_part_path
+                        saved = save_document(model, output_part_path)
+                        if saved is False:
+                            logger.warning("保存文档失败: save_document returned False")
+                            result.diagnostics["save_error"] = "save_document returned False"
+                        else:
+                            result.saved_file_path = output_part_path
                     except Exception as save_err:
                         logger.warning(f"保存文档失败: {save_err}")
                         result.diagnostics["save_error"] = str(save_err)
@@ -678,9 +686,8 @@ class CADGraphExecutor:
                                 already_closed = True
                                 break
                     if not already_closed:
-                        doc_title = get_com_member(model, "GetTitle")
-                        if doc_title:
-                            get_com_member(sw, "CloseDoc", doc_title)
+                        close_info = close_document_verified(sw, model=model)
+                        result.diagnostics["close_verified"] = close_info
                     self.last_model_doc = None
                 except Exception as close_err:
                     # 清理异常只记录诊断，绝不覆盖建模原始错误
@@ -1510,6 +1517,40 @@ class _AssemblyVerificationError(RuntimeError):
         self.spec_verification = spec_verification
 
 
+def _extract_component_envelope_mm(comp_obj: Any) -> Optional[Dict[str, List[float]]]:
+    """安全提取装配体组件在装配体坐标系下的包围盒（毫米），异常或极端值安全降级为 None。"""
+    if comp_obj is None:
+        return None
+    try:
+        try:
+            from . import sw_assembly
+        except ImportError:
+            import sw_assembly
+        sw_assembly.resolve_component(comp_obj)
+    except Exception:
+        pass
+    try:
+        raw = get_com_member(comp_obj, "GetBox", False, False, default=None)
+    except Exception:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) < 6:
+        return None
+    try:
+        vals = [float(raw[i]) for i in range(6)]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and abs(v) <= 1e6 for v in vals):
+        return None
+    min_mm = [round(vals[0] * 1000.0, 4), round(vals[1] * 1000.0, 4), round(vals[2] * 1000.0, 4)]
+    max_mm = [round(vals[3] * 1000.0, 4), round(vals[4] * 1000.0, 4), round(vals[5] * 1000.0, 4)]
+    size_mm = [
+        round(abs(max_mm[0] - min_mm[0]), 4),
+        round(abs(max_mm[1] - min_mm[1]), 4),
+        round(abs(max_mm[2] - min_mm[2]), 4),
+    ]
+    return {"min_mm": min_mm, "max_mm": max_mm, "size_mm": size_mm}
+
+
 class AssemblyGraphExecutor:
     """
     装配体级 IR 执行引擎：
@@ -1669,6 +1710,7 @@ class AssemblyGraphExecutor:
         spec_verification: Optional[Dict[str, Any]] = None
         saved_file_path: Optional[str] = None
         rolled_back = False
+        out_payload: Optional[Dict[str, Any]] = None
 
         try:
             if sw is None:
@@ -1676,68 +1718,71 @@ class AssemblyGraphExecutor:
                 if sw is None:
                     raise RuntimeError("无法连接到本地 SolidWorks COM 实例")
 
-            # 1. 解析外部路径并受控构建内联子零件（单件构建完立即 close_on_finish=True 控预算）
-            for comp in ir_asm.components:
-                if comp.part_path is not None and str(comp.part_path).strip():
-                    resolved_part_paths[comp.id] = require_allowed_path(
-                        str(comp.part_path), label="part_path"
-                    )
-                    continue
-
-                target_part = self._resolve_inline_part_path(comp, output_assembly_path)
-                if getattr(comp, "save_path", None) and os.path.exists(target_part) and not overwrite_existing:
-                    raise FileExistsError(
-                        f"组件 '{comp.id}' 的显式 save_path 已存在且 overwrite_existing=False: {target_part}"
-                    )
-                Path(target_part).parent.mkdir(parents=True, exist_ok=True)
-                existed_before = os.path.exists(target_part)
-
-                same_thread_worker = type("_SameThreadWorker", (), {"execute": staticmethod(lambda fn: fn())})()
-                part_exec = CADGraphExecutor(
-                    sta_worker=same_thread_worker,
-                    sw_app=sw,
-                    enable_task_context=True,
-                    auto_rollback_on_failure=True,
-                )
-                part_res = part_exec.execute(
-                    graph_input=comp.inline_graph,
-                    output_part_path=target_part,
-                    model_doc=None,
-                    collect_metrics=collect_metrics,
-                    close_on_finish=True,
-                    preflight_dfm=True,
-                    apply_equations=True,
-                )
-                if not existed_before and os.path.exists(target_part):
-                    inline_created_files.append(target_part)
-
-                rem_doc = getattr(part_exec, "last_model_doc", None)
-                if rem_doc is not None:
-                    created_info = getattr(part_res, "created_document", None) or {}
-                    rem_title = str(created_info.get("title") or get_com_member(rem_doc, "GetTitle", default="") or "")
-                    open_inline_docs.append((rem_doc, rem_title))
-
-                if not part_res.success:
-                    diag = getattr(part_res, "diagnostics", {}) or {}
-                    raise RuntimeError(
-                        f"内联子零件 '{comp.id}' 构建失败: {diag.get('primary_failure') or part_res.failed_nodes}"
-                    )
-                resolved_part_paths[comp.id] = target_part
-                inline_results[comp.id] = {
-                    "part_path": target_part,
-                    "succeeded_nodes": list(getattr(part_res, "succeeded_nodes", None) or []),
-                }
-
-            # 2. 创建装配体文档
+            # 1. 先创建装配体文档（确保后续内联件“建完即插即关”时峰值打开文档 <= 2）
             asm_model = new_document(sw, "assembly")
             if asm_model is None:
                 raise RuntimeError("无法创建 SolidWorks 装配体文档")
             asm_doc_title = str(get_com_member(asm_model, "GetTitle", default="") or "")
 
-            # 3. 逐一插入零部件，建立精确 comp_map 并显式固定/浮动与可选变换
+            # 2. 逐组件执行：内联件保持打开 -> 激活装配体 -> 插入 -> 立即实证关闭内联件；并建立精确 comp_map
             comp_map: Dict[str, Any] = {}
             for comp in ir_asm.components:
-                part_file = resolved_part_paths[comp.id]
+                rem_doc = None
+                rem_title = ""
+                if comp.part_path is not None and str(comp.part_path).strip():
+                    part_file = require_allowed_path(
+                        str(comp.part_path), label="part_path"
+                    )
+                    resolved_part_paths[comp.id] = part_file
+                else:
+                    target_part = self._resolve_inline_part_path(comp, output_assembly_path)
+                    if getattr(comp, "save_path", None) and os.path.exists(target_part) and not overwrite_existing:
+                        raise FileExistsError(
+                            f"组件 '{comp.id}' 的显式 save_path 已存在且 overwrite_existing=False: {target_part}"
+                        )
+                    Path(target_part).parent.mkdir(parents=True, exist_ok=True)
+                    existed_before = os.path.exists(target_part)
+
+                    same_thread_worker = type("_SameThreadWorker", (), {"execute": staticmethod(lambda fn: fn())})()
+                    part_exec = CADGraphExecutor(
+                        sta_worker=same_thread_worker,
+                        sw_app=sw,
+                        enable_task_context=True,
+                        auto_rollback_on_failure=True,
+                    )
+                    part_res = part_exec.execute(
+                        graph_input=comp.inline_graph,
+                        output_part_path=target_part,
+                        model_doc=None,
+                        collect_metrics=collect_metrics,
+                        close_on_finish=False,
+                        preflight_dfm=True,
+                        apply_equations=True,
+                    )
+                    if not existed_before and os.path.exists(target_part):
+                        inline_created_files.append(target_part)
+
+                    rem_doc = getattr(part_exec, "last_model_doc", None)
+                    if rem_doc is not None:
+                        created_info = getattr(part_res, "created_document", None) or {}
+                        rem_title = str(created_info.get("title") or get_com_member(rem_doc, "GetTitle", default="") or "")
+                        open_inline_docs.append((rem_doc, rem_title))
+
+                    if not part_res.success:
+                        diag = getattr(part_res, "diagnostics", {}) or {}
+                        raise RuntimeError(
+                            f"内联子零件 '{comp.id}' 构建失败: {diag.get('primary_failure') or part_res.failed_nodes}"
+                        )
+                    part_file = target_part
+                    resolved_part_paths[comp.id] = target_part
+                    inline_results[comp.id] = {
+                        "part_path": target_part,
+                        "succeeded_nodes": list(getattr(part_res, "succeeded_nodes", None) or []),
+                    }
+
+                if rem_doc is not None:
+                    activate_document(sw, asm_model)
+
                 x_m = float(comp.x_mm) / 1000.0
                 y_m = float(comp.y_mm) / 1000.0
                 z_m = float(comp.z_mm) / 1000.0
@@ -1749,9 +1794,14 @@ class AssemblyGraphExecutor:
                     z=z_m,
                     config_name=comp.config_name,
                     sw=sw,
+                    raise_on_failure=True,
                 )
                 if comp_obj is None:
                     raise RuntimeError(f"插入组件 '{comp.id}' ({part_file}) 失败: add_component 返回 None")
+
+                if rem_doc is not None:
+                    close_document_verified(sw, model=rem_doc, fallback_title=rem_title)
+                    open_inline_docs = [(d, t) for d, t in open_inline_docs if d is not rem_doc]
 
                 comp_map[comp.id] = comp_obj
                 if float(comp.angle_x_deg) != 0.0:
@@ -1775,6 +1825,7 @@ class AssemblyGraphExecutor:
                     "name": get_com_member(comp_obj, "Name2", default=comp.id),
                     "part_path": part_file,
                     "fixed": bool(comp.fixed),
+                    "envelope_in_asm_mm": _extract_component_envelope_mm(comp_obj),
                 }
 
             # 4. 添加实体映射配合
@@ -1849,7 +1900,7 @@ class AssemblyGraphExecutor:
                 save_document(asm_model, output_assembly_path)
                 saved_file_path = output_assembly_path
 
-            out_payload: Dict[str, Any] = {
+            out_payload = {
                 "success": True,
                 "status": "COMPLETED",
                 "assembly_id": ir_asm.assembly_id,
@@ -1872,10 +1923,10 @@ class AssemblyGraphExecutor:
             # 严格回滚顺序：① 关闭装配体文档 -> ② 关闭任何仍打开的内联子零件文档 -> ③ 仅删 inline_created_files
             if asm_model is not None and sw is not None:
                 try:
-                    t_asm = asm_doc_title or str(get_com_member(asm_model, "GetTitle", default="") or "")
-                    if t_asm:
-                        get_com_member(sw, "CloseDoc", t_asm)
-                        rollback_actions.append(f"close_assembly:{t_asm}")
+                    close_asm = close_document_verified(sw, model=asm_model, fallback_title=asm_doc_title)
+                    used_asm = close_asm.get("title_used") or asm_doc_title
+                    if close_asm.get("attempted"):
+                        rollback_actions.append(f"close_assembly:{used_asm}")
                 except Exception as rb_asm_err:
                     rollback_actions.append(f"close_assembly_error:{rb_asm_err}")
 
@@ -1883,10 +1934,10 @@ class AssemblyGraphExecutor:
                 if sw is None:
                     break
                 try:
-                    t_part = p_title or str(get_com_member(p_doc, "GetTitle", default="") or "")
-                    if t_part:
-                        get_com_member(sw, "CloseDoc", t_part)
-                        rollback_actions.append(f"close_inline_part:{t_part}")
+                    close_part = close_document_verified(sw, model=p_doc, fallback_title=p_title)
+                    used_part = close_part.get("title_used") or p_title
+                    if close_part.get("attempted"):
+                        rollback_actions.append(f"close_inline_part:{used_part}")
                 except Exception as rb_part_err:
                     rollback_actions.append(f"close_inline_part_error:{rb_part_err}")
 
@@ -1920,8 +1971,8 @@ class AssemblyGraphExecutor:
         finally:
             if close_on_finish and not rolled_back and asm_model is not None and sw is not None:
                 try:
-                    t_asm = asm_doc_title or str(get_com_member(asm_model, "GetTitle", default="") or "")
-                    if t_asm:
-                        get_com_member(sw, "CloseDoc", t_asm)
+                    close_info = close_document_verified(sw, model=asm_model, fallback_title=asm_doc_title)
+                    if isinstance(out_payload, dict):
+                        out_payload.setdefault("diagnostics", {})["close_verified"] = close_info
                 except Exception:
                     pass
