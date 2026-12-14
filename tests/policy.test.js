@@ -17,8 +17,10 @@ import {
   normalizePathArgs,
   isPathInside,
   realpathWithAncestorWalk,
+  AUTO_APPROVE_NEVER_TOOLS,
+  AUTO_APPROVE_PATHLESS_ALLOWED_TOOLS,
 } from '../lib/policy.js';
-import { CORE_EAGER_TOOLS } from '../lib/index.js';
+import { CORE_EAGER_TOOLS, DEFAULTS } from '../lib/index.js';
 
 test('every shipped tool has an explicit risk tier', () => {
   const names = Object.keys(RISK_TABLE);
@@ -607,4 +609,150 @@ test('v0.8.0-MC3: assembly inline_graph allows symbolic formulas and blocks trav
   const badRes = policy.evaluate('solidworks_execute_assembly_graph', asmBad, { sessionCwd: sandbox });
   assert.equal(badRes.allowed, false);
   assert.equal(badRes.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+});
+
+test('v0.8.1-M1: autoApproveHighInAllowedRoots enforces all 6 bounded sandbox constraints', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-m1-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-m1-out-'));
+  try {
+    const insidePath = path.join(sandbox, 'part.SLDPRT');
+    const outsidePath = path.join(outsideDir, 'escape.SLDPRT');
+    const protectedPath = path.join(sandbox, '.env');
+
+    // Default config & approvalMode remain safe
+    assert.equal(DEFAULTS.autoApproveHighInAllowedRoots, false);
+    const defaultPolicy = new Policy({ mode: 'full', allowedRoots: [sandbox] });
+    assert.equal(defaultPolicy.approvalMode, 'balanced');
+    // ① Default false still requires CONFIRMATION_REQUIRED
+    const defRes = defaultPolicy.evaluate('solidworks_save_document', { file_path: insidePath }, { sessionCwd: sandbox });
+    assert.equal(defRes.allowed, false);
+    assert.equal(defRes.code, 'CONFIRMATION_REQUIRED');
+
+    // ② full + autoApproveHighInAllowedRoots: true + non-empty allowedRoots + inside path -> auto-approved
+    const autoPolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      autoApproveHighInAllowedRoots: true,
+    });
+    assert.equal(autoPolicy.approvalMode, 'balanced');
+    const okSave = autoPolicy.evaluate('solidworks_save_document', { file_path: insidePath }, { sessionCwd: sandbox });
+    assert.equal(okSave.allowed, true);
+    assert.equal(okSave.granted, false);
+    assert.equal(okSave.autoApproved, true);
+    assert.equal(okSave.code, 'AUTO_APPROVED_IN_ALLOWED_ROOTS');
+
+    // ③ Outside path and PROTECTED_FILENAMES are still blocked
+    const outRes = autoPolicy.evaluate('solidworks_save_document', { file_path: outsidePath }, { sessionCwd: sandbox });
+    assert.equal(outRes.allowed, false);
+    assert.equal(outRes.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+    const protRes = autoPolicy.evaluate('solidworks_save_document', { file_path: protectedPath }, { sessionCwd: sandbox });
+    assert.equal(protRes.allowed, false);
+    assert.equal(protRes.code, 'PROTECTED_FILE_REFUSED');
+
+    // ④ Pathless solidworks_save_document & AUTO_APPROVE_NEVER_TOOLS still require CONFIRMATION_REQUIRED
+    const pathlessSave = autoPolicy.evaluate('solidworks_save_document', {}, { sessionCwd: sandbox });
+    assert.equal(pathlessSave.allowed, false);
+    assert.equal(pathlessSave.code, 'CONFIRMATION_REQUIRED');
+
+    for (const neverTool of ['solidworks_close_documents', 'solidworks_recover', 'solidworks_exclude_reviewed_bodies']) {
+      assert.equal(AUTO_APPROVE_NEVER_TOOLS.has(neverTool), true);
+      const neverRes = autoPolicy.evaluate(neverTool, { file_path: insidePath }, { sessionCwd: sandbox });
+      assert.equal(neverRes.allowed, false, `expected CONFIRMATION_REQUIRED for ${neverTool}`);
+      assert.equal(neverRes.code, 'CONFIRMATION_REQUIRED');
+    }
+    assert.equal(AUTO_APPROVE_NEVER_TOOLS.has('solidworks_setup_runtime'), true);
+    const setupPolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      allow: ['solidworks_setup_runtime'],
+      autoApproveHighInAllowedRoots: true,
+    });
+    const setupRes = setupPolicy.evaluate('solidworks_setup_runtime', { file_path: insidePath }, { sessionCwd: sandbox });
+    assert.equal(setupRes.allowed, false);
+    assert.equal(setupRes.code, 'CONFIRMATION_REQUIRED');
+
+    // Unknown / customTiers tool not in RISK_TABLE is not auto-approved
+    const customPolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      allow: ['custom_save_tool'],
+      customTiers: { custom_save_tool: HIGH },
+      autoApproveHighInAllowedRoots: true,
+    });
+    const customRes = customPolicy.evaluate('custom_save_tool', { file_path: insidePath }, { sessionCwd: sandbox });
+    assert.equal(customRes.allowed, false);
+    assert.equal(customRes.code, 'CONFIRMATION_REQUIRED');
+
+    // ⑤ Pathless allowlisted tools are auto-approved
+    for (const allowTool of ['solidworks_execute_feature_graph', 'solidworks_execute_assembly_graph', 'solidworks_modify_dimension_safe']) {
+      assert.equal(AUTO_APPROVE_PATHLESS_ALLOWED_TOOLS.has(allowTool), true);
+      const allowRes = autoPolicy.evaluate(allowTool, {}, { sessionCwd: sandbox });
+      assert.equal(allowRes.allowed, true, `expected auto-approve for pathless ${allowTool}`);
+      assert.equal(allowRes.autoApproved, true);
+      assert.equal(allowRes.code, 'AUTO_APPROVED_IN_ALLOWED_ROOTS');
+    }
+
+    // ⑥ Empty allowedRoots (even with sessionCwd) refuses auto-approval
+    const emptyRootsPolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [],
+      autoApproveHighInAllowedRoots: true,
+    });
+    const emptyRes = emptyRootsPolicy.evaluate('solidworks_save_document', { file_path: insidePath }, { sessionCwd: sandbox });
+    assert.equal(emptyRes.allowed, false);
+    assert.equal(emptyRes.code, 'CONFIRMATION_REQUIRED');
+
+    // Non-full mode refuses auto-approval even if tool is in allow list
+    const standardPolicy = new Policy({
+      mode: 'standard',
+      allowedRoots: [sandbox],
+      allow: ['solidworks_save_document'],
+      autoApproveHighInAllowedRoots: true,
+    });
+    const stdRes = standardPolicy.evaluate('solidworks_save_document', { file_path: insidePath }, { sessionCwd: sandbox });
+    assert.equal(stdRes.allowed, false);
+    assert.equal(stdRes.code, 'CONFIRMATION_REQUIRED');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.8.1-P1: strict boolean autoApproveHighInAllowedRoots & customTiers exclusion', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-p1-'));
+  try {
+    const insidePath = path.join(sandbox, 'part.SLDPRT');
+
+    // P1-1: string "false" (or any non-boolean truthy value) must NOT enable auto-approval
+    const stringFalsePolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      autoApproveHighInAllowedRoots: 'false',
+    });
+    const strRes = stringFalsePolicy.evaluate(
+      'solidworks_save_document',
+      { file_path: insidePath },
+      { sessionCwd: sandbox },
+    );
+    assert.equal(strRes.allowed, false);
+    assert.equal(strRes.code, 'CONFIRMATION_REQUIRED');
+
+    // P1-2: built-in tool escalated via customTiers must NOT be auto-approved
+    const escalatedBuiltinPolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      customTiers: { solidworks_health_check: HIGH },
+      autoApproveHighInAllowedRoots: true,
+    });
+    const escRes = escalatedBuiltinPolicy.evaluate(
+      'solidworks_health_check',
+      { file_path: insidePath },
+      { sessionCwd: sandbox },
+    );
+    assert.equal(escRes.allowed, false);
+    assert.equal(escRes.code, 'CONFIRMATION_REQUIRED');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
 });

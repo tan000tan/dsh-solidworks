@@ -2085,6 +2085,57 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
 
     budget = int(max_documents if max_documents is not None else os.environ.get("SW_MAX_DOCUMENTS", "8"))
 
+    if budget >= 1 and len(preexisting_titles) >= budget:
+        docs = get_com_member(sw, "GetDocuments", default=None)
+        if isinstance(docs, (list, tuple)):
+            raw_active = getattr(sw, "ActiveDoc", None)
+            if raw_active is not None and (not callable(raw_active) or hasattr(raw_active, "GetTitle") or hasattr(raw_active, "GetPathName")):
+                active_doc = raw_active
+            else:
+                active_doc = _read_active_document(sw)
+            active_title = ""
+            active_path_norm = None
+            if active_doc is not None:
+                raw_at = get_com_member(active_doc, "GetTitle", default=None)
+                if isinstance(raw_at, str) and raw_at.strip():
+                    active_title = raw_at.strip().lower()
+                raw_ap = get_com_member(active_doc, "GetPathName", default=None)
+                if isinstance(raw_ap, str) and raw_ap.strip():
+                    active_path_norm = _canonical_doc_path(raw_ap.strip())[0]
+
+            reclaimable = []
+            for doc in docs:
+                if doc is active_doc:
+                    continue
+                dt_raw = get_com_member(doc, "GetTitle", default=None)
+                dt = dt_raw.strip() if isinstance(dt_raw, str) else ""
+                dp_raw = get_com_member(doc, "GetPathName", default=None)
+                dp = dp_raw.strip() if isinstance(dp_raw, str) else ""
+                if active_path_norm and dp and _canonical_doc_path(dp)[0] == active_path_norm:
+                    continue
+                if active_title and dt and dt.lower() == active_title:
+                    continue
+                try:
+                    if not is_document_owned(doc):
+                        continue
+                except Exception:
+                    continue
+                if not dp:
+                    continue
+                save_flag = get_com_member(doc, "GetSaveFlag", default=None)
+                if save_flag is None or bool(save_flag):
+                    continue
+                reclaimable.append(doc)
+
+            current_count = len(preexisting_titles)
+            for doc in reclaimable:
+                if current_count < budget:
+                    break
+                close_res = close_document_verified(sw, model=doc)
+                if close_res.get("closed"):
+                    preexisting_titles = snapshot_open_documents(sw, strict=True)
+                    current_count = len(preexisting_titles)
+
     if budget < 1 or len(preexisting_titles) >= budget:
 
         raise SolidWorksConnectionError("SW_DOCUMENT_BUDGET", "new_document", f"打开文档数已达预算 {budget}；请保存并关闭本轮文档")
@@ -2791,6 +2842,110 @@ def close_document(sw, doc_or_title, force_discard=False, allowed_roots=None, sa
             raise
 
         return False
+
+
+
+
+
+def close_document_verified(sw, model=None, fallback_title="", allow_hidden_referenced=False):
+    """
+    统一实证关窗助手：优先使用实时 GetTitle/GetPathName 关闭，并通过 GetDocuments() 回证。
+
+    参数:
+        allow_hidden_referenced: 为 True 时，若文档仍出现在 GetDocuments() 但其 Visible
+            严格为 False（仅作为装配体隐藏子引用驻留内存），判定独立窗口已关闭。
+
+    返回:
+        dict: {"attempted": bool, "closed": bool, "verified": bool, "title_used": str}
+    """
+    if sw is None:
+        return {"attempted": False, "closed": False, "verified": False, "title_used": ""}
+
+    raw_title = get_com_member(model, "GetTitle", default=None) if model is not None else None
+    live_title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else ""
+    raw_path = get_com_member(model, "GetPathName", default=None) if model is not None else None
+    live_path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else ""
+    fb_title = fallback_title.strip() if isinstance(fallback_title, str) and fallback_title.strip() else ""
+
+    primary_title = live_title or fb_title
+    title_used = primary_title or live_path
+    if not title_used:
+        return {"attempted": False, "closed": False, "verified": False, "title_used": ""}
+
+    try:
+        get_com_member(sw, "CloseDoc", title_used)
+    except Exception:
+        pass
+
+    docs = get_com_member(sw, "GetDocuments", default=None)
+    if docs is None or not isinstance(docs, (list, tuple)):
+        return {"attempted": True, "closed": True, "verified": False, "title_used": title_used}
+
+    live_path_norm = _canonical_doc_path(live_path)[0] if live_path else None
+
+    def _find_open_docs(docs_seq) -> list:
+        matched: List[Any] = []
+        for d in docs_seq:
+            if model is not None and d is model:
+                matched.append(d)
+                continue
+            dt_raw = get_com_member(d, "GetTitle", default=None)
+            dt = dt_raw.strip() if isinstance(dt_raw, str) and dt_raw.strip() else ""
+            dp_raw = get_com_member(d, "GetPathName", default=None)
+            dp = dp_raw.strip() if isinstance(dp_raw, str) and dp_raw.strip() else ""
+            if live_path_norm and dp and _canonical_doc_path(dp)[0] == live_path_norm:
+                matched.append(d)
+                continue
+            if live_title and dt and dt.lower() == live_title.lower():
+                matched.append(d)
+                continue
+            if not live_title and primary_title and dt and dt.lower() == primary_title.lower():
+                matched.append(d)
+                continue
+        return matched
+
+    def _is_hidden_doc(d) -> bool:
+        vis = get_com_member(d, "Visible", default=None)
+        return vis is False or (isinstance(vis, int) and not isinstance(vis, bool) and vis == 0)
+
+    matched_docs = _find_open_docs(docs)
+    if not matched_docs:
+        return {"attempted": True, "closed": True, "verified": True, "title_used": title_used}
+    if allow_hidden_referenced and all(_is_hidden_doc(d) for d in matched_docs):
+        return {
+            "attempted": True,
+            "closed": True,
+            "verified": True,
+            "hidden_referenced": True,
+            "title_used": title_used,
+        }
+
+    candidates = []
+    if live_path:
+        candidates.extend([live_path, Path(live_path).name, Path(live_path).stem])
+    for cand in candidates:
+        if not cand or cand == title_used:
+            continue
+        try:
+            get_com_member(sw, "CloseDoc", cand)
+        except Exception:
+            pass
+        docs_after = get_com_member(sw, "GetDocuments", default=None)
+        if docs_after is None or not isinstance(docs_after, (list, tuple)):
+            return {"attempted": True, "closed": True, "verified": False, "title_used": cand}
+        matched_after = _find_open_docs(docs_after)
+        if not matched_after:
+            return {"attempted": True, "closed": True, "verified": True, "title_used": cand}
+        if allow_hidden_referenced and all(_is_hidden_doc(d) for d in matched_after):
+            return {
+                "attempted": True,
+                "closed": True,
+                "verified": True,
+                "hidden_referenced": True,
+                "title_used": cand,
+            }
+
+    return {"attempted": True, "closed": False, "verified": False, "title_used": title_used}
 
 
 

@@ -461,8 +461,8 @@ class TestM2AssemblyGraphIRAndExecutor(unittest.TestCase):
                 self.assertEqual(
                     events,
                     [
-                        ("CloseDoc", "Asm1.SLDASM"),
                         ("CloseDoc", "PinDoc.SLDPRT"),
+                        ("CloseDoc", "Asm1.SLDASM"),
                         ("DeleteFile", str(inline_part)),
                     ],
                 )

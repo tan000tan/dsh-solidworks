@@ -988,6 +988,43 @@ def revolve_cut(model, sketch_name, angle_rad, axis_sketch_name=None):
     return feat
 
 
+def _snapshot_tail_feature(model):
+    """记录特征树末尾特征对象与名称，供创建后差分校验。"""
+    try:
+        feat = model.FeatureByPositionReverse(0)
+    except Exception:
+        return None, ""
+    if feat is None:
+        return None, ""
+    try:
+        raw_name = get_com_member(feat, "Name")
+    except Exception:
+        raw_name = ""
+    feat_name = raw_name if isinstance(raw_name, str) else ""
+    return feat, feat_name
+
+
+def _is_new_tail_feature(before_feat, before_name, after_feat):
+    """判断特征树末尾对象是否为本次新建的特征，防止将旧特征误判为新特征。"""
+    if after_feat is None:
+        return False
+    if before_feat is not None and after_feat is before_feat:
+        return False
+    try:
+        raw_after_name = get_com_member(after_feat, "Name")
+    except Exception:
+        raw_after_name = ""
+    after_name = raw_after_name if isinstance(raw_after_name, str) else ""
+    if (
+        isinstance(before_name, str)
+        and isinstance(after_name, str)
+        and before_name.strip()
+        and before_name.strip() == after_name.strip()
+    ):
+        return False
+    return True
+
+
 def fillet(model, radius, edges=None):
     """
     倒圆角（恒定半径）。
@@ -1023,7 +1060,23 @@ def fillet(model, radius, edges=None):
             "圆角需要先选择边线。请用 select_edges() 按几何条件选边，"
             "或用 solidworks_list_edges 查看可用边线。"
         )
-    return model.FeatureManager.FeatureFillet(195, radius, 0, 0)
+    before_feat, before_name = _snapshot_tail_feature(model)
+    feat = model.FeatureManager.FeatureFillet(195, radius, 0, 0)
+    if feat is None:
+        try:
+            model.EditRebuild3()
+            candidate = model.FeatureByPositionReverse(0)
+            if (
+                candidate is not None
+                and any(t in str(get_com_member(candidate, "GetTypeName2") or "").lower() for t in ["fillet", "圆角"])
+                and _is_new_tail_feature(before_feat, before_name, candidate)
+            ):
+                feat = candidate
+            else:
+                feat = None
+        except Exception:
+            feat = None
+    return feat
 
 
 def chamfer(model, distance, angle_deg=45):
@@ -1038,17 +1091,24 @@ def chamfer(model, distance, angle_deg=45):
     if _get_selection_count(model) <= 0:
         raise ValueError("倒角需要先选择边线。")
     angle_rad = angle_deg * math.pi / 180.0
+    before_feat, before_name = _snapshot_tail_feature(model)
     feat = model.FeatureManager.InsertFeatureChamfer(
         4, 1, distance, angle_rad, 0, 0, 0, 0
     )
     if feat is None:
         try:
             model.EditRebuild3()
-            feat = model.FeatureByPositionReverse(0)
-            if feat and not any(t in str(get_com_member(feat, "GetTypeName2") or "").lower() for t in ["chamfer", "倒角"]):
+            candidate = model.FeatureByPositionReverse(0)
+            if (
+                candidate is not None
+                and any(t in str(get_com_member(candidate, "GetTypeName2") or "").lower() for t in ["chamfer", "倒角"])
+                and _is_new_tail_feature(before_feat, before_name, candidate)
+            ):
+                feat = candidate
+            else:
                 feat = None
         except Exception:
-            pass
+            feat = None
     return feat
 
 
@@ -1318,13 +1378,31 @@ def combine(model, body_names=None, operation="add"):
 
 
 def hole_wizard(model, hole_type, standard, fastener_type, size, depth, x, y, z):
-    """
-    异型孔向导（简化版）
-    注意：完整的异型孔向导参数复杂，建议参考 API 文档调整
-    """
-    # 异型孔向导需要通过 FeatureManager.HoleWizard5 调用
-    # 具体参数取决于孔类型，此处提供框架
-    pass
+    """异型孔向导：委派调用 sw_manufacturing.create_hole_wizard_native。"""
+    try:
+        from .sw_manufacturing import create_hole_wizard_native
+    except ImportError:
+        from sw_manufacturing import create_hole_wizard_native
+    int_to_type = {0: "counterbore", 1: "countersink", 2: "simple", 3: "tap"}
+    ht_str = (
+        int_to_type.get(hole_type, "counterbore")
+        if isinstance(hole_type, int)
+        else str(hole_type or "counterbore")
+    )
+    feat = create_hole_wizard_native(
+        model,
+        hole_type=ht_str,
+        standard=int(standard),
+        fastener_type=int(fastener_type),
+        size=str(size),
+        depth_m=float(depth),
+        x_m=float(x),
+        y_m=float(y),
+        z_m=float(z),
+    )
+    if feat is None or feat is False:
+        raise RuntimeError(f"异型孔向导 HoleWizard5 创建失败: size={size}, hole_type={ht_str}")
+    return feat
 
 
 def rib(model, sketch_name, thickness, direction=True):

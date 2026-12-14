@@ -36,6 +36,132 @@ def _face_persist_key(model: Any, face: Any) -> Optional[Tuple[str, Any]]:
     return None
 
 
+def _normalize_vec3(vec: Any) -> Optional[List[float]]:
+    """归一化三维向量，零向量或非法输入返回 None。"""
+    if not isinstance(vec, (list, tuple)) or len(vec) < 3:
+        return None
+    try:
+        vals = [float(vec[0]), float(vec[1]), float(vec[2])]
+    except (TypeError, ValueError):
+        return None
+    mag = math.sqrt(sum(v * v for v in vals))
+    if mag < 1e-12:
+        return None
+    return [round(v / mag, 6) for v in vals]
+
+
+def _extract_face_normal(face: Any, surf: Any = None) -> Optional[List[float]]:
+    """优先从平面参数 [3:6] 提取归一化法向，不可用时兜底 face.Normal；杜绝伪法向 [0,0,0]。"""
+    if surf is None:
+        surf = _safe_call(face, "GetSurface", default=None)
+    if surf is not None and bool(_safe_call(surf, "IsPlane", default=False)):
+        for attr in ("PlaneParams", "GetPlaneParams"):
+            params = _safe_call(surf, attr, default=None)
+            if isinstance(params, (list, tuple)) and len(params) >= 6:
+                norm = _normalize_vec3(params[3:6])
+                if norm is not None:
+                    return norm
+    raw_norm = _safe_call(face, "Normal", default=None)
+    return _normalize_vec3(raw_norm)
+
+
+def _extract_edge_geometry(edge: Any) -> Dict[str, Any]:
+    """分级提取边线圆边判定、直径与长度，兼容晚绑定 COM 缺失。"""
+    curve = _safe_call(edge, "GetCurve", default=None)
+    cp = list(_safe_call(edge, "GetCurveParams2", default=[]) or [])
+
+    is_circle_curve = _safe_call(curve, "IsCircle", default=None) if curve is not None else None
+    circle_params = _safe_call(curve, "CircleParams", default=None) if curve is not None else None
+
+    radius_m: Optional[float] = None
+    if isinstance(circle_params, (list, tuple)) and len(circle_params) >= 7:
+        try:
+            r_cand = abs(float(circle_params[6]))
+            if r_cand > 1e-9:
+                radius_m = r_cand
+        except (TypeError, ValueError):
+            pass
+    if radius_m is None and len(cp) > 6:
+        try:
+            r_cand = abs(float(cp[6]))
+            if r_cand > 1e-9:
+                radius_m = r_cand
+        except (TypeError, ValueError):
+            pass
+
+    if isinstance(is_circle_curve, bool):
+        is_circle = is_circle_curve
+    else:
+        is_circle = radius_m is not None
+
+    diameter_mm = round(radius_m * 2.0 * 1000.0, 6) if (is_circle and radius_m is not None) else None
+
+    length_mm: Optional[float] = None
+    len_m = _safe_call(edge, "GetLength", default=None)
+    if len_m is not None:
+        try:
+            len_val = float(len_m)
+            if len_val > 0.0:
+                length_mm = round(len_val * 1000.0, 6)
+        except (TypeError, ValueError):
+            pass
+
+    if length_mm is None and curve is not None:
+        start_param = end_param = None
+        end_params = _safe_call(curve, "GetEndParams", default=None)
+        if isinstance(end_params, (list, tuple)) and len(end_params) >= 2:
+            try:
+                start_param, end_param = float(end_params[0]), float(end_params[1])
+            except (TypeError, ValueError):
+                start_param = end_param = None
+        elif len(cp) >= 11:
+            try:
+                start_param, end_param = float(cp[9]), float(cp[10])
+            except (TypeError, ValueError):
+                start_param = end_param = None
+        if start_param is not None and end_param is not None:
+            l3 = _safe_call(curve, "GetLength3", start_param, end_param, default=None)
+            if l3 is not None:
+                try:
+                    l3_val = float(l3)
+                    if l3_val > 0.0:
+                        length_mm = round(l3_val * 1000.0, 6)
+                except (TypeError, ValueError):
+                    pass
+
+    start_pt = _safe_call(_safe_call(edge, "GetStartVertex", default=None), "GetPoint", default=None)
+    end_pt = _safe_call(_safe_call(edge, "GetEndVertex", default=None), "GetPoint", default=None)
+    has_pts = (
+        isinstance(start_pt, (list, tuple)) and len(start_pt) >= 3
+        and isinstance(end_pt, (list, tuple)) and len(end_pt) >= 3
+    )
+
+    if length_mm is None and is_circle and radius_m is not None:
+        is_closed = True
+        if has_pts:
+            try:
+                gap = math.sqrt(sum((float(end_pt[i]) - float(start_pt[i])) ** 2 for i in range(3)))
+                is_closed = gap < 1e-6
+            except (TypeError, ValueError):
+                pass
+        if is_closed:
+            length_mm = round(math.pi * (radius_m * 2.0) * 1000.0, 6)
+
+    if length_mm is None and has_pts:
+        try:
+            dist_m = math.sqrt(sum((float(end_pt[i]) - float(start_pt[i])) ** 2 for i in range(3)))
+            if dist_m > 0.0:
+                length_mm = round(dist_m * 1000.0, 6)
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "length_mm": length_mm,
+        "is_circle": is_circle,
+        "diameter_mm": diameter_mm,
+    }
+
+
 def _face_geom_fingerprint(face: Any, body_index: int) -> Tuple[Any, ...]:
     """提取面的三级几何指纹：(body_index, surface_type, round(area_mm2, 4), normal_tuple[, box6_tuple])。"""
     surf = _safe_call(face, "GetSurface", default=None)
@@ -43,12 +169,8 @@ def _face_geom_fingerprint(face: Any, body_index: int) -> Tuple[Any, ...]:
     is_cyl = bool(_safe_call(surf, "IsCylinder", default=False)) if surf is not None else False
     stype = "plane" if is_plane else ("cylinder" if is_cyl else "other")
     area_mm2 = round(float(_safe_call(face, "GetArea", default=0.0) or 0.0) * 1e6, 4)
-    normal = _safe_call(face, "Normal", default=None)
-    normal_tuple = (
-        tuple(round(float(v), 5) for v in normal[:3])
-        if isinstance(normal, (list, tuple)) and len(normal) >= 3
-        else None
-    )
+    normal_vec = _extract_face_normal(face, surf=surf)
+    normal_tuple = tuple(round(float(v), 5) for v in normal_vec[:3]) if normal_vec is not None else None
     box = _safe_call(face, "GetBox", default=None)
     if isinstance(box, (list, tuple)) and len(box) >= 6:
         try:
@@ -75,6 +197,7 @@ def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str
     edges_out: List[Dict[str, Any]] = []
     adjacency: List[Dict[str, int]] = []
     ambiguous_adjacency_count = 0
+    degraded_edge_count = 0
 
     for b_idx, body in enumerate(bodies):
         if body_index is not None and b_idx != body_index:
@@ -89,8 +212,7 @@ def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str
             is_plane = bool(_safe_call(surf, "IsPlane", default=False)) if surf is not None else False
             is_cyl = bool(_safe_call(surf, "IsCylinder", default=False)) if surf is not None else False
             area_m2 = float(_safe_call(face, "GetArea", default=0.0) or 0.0)
-            normal = _safe_call(face, "Normal", default=None)
-            normal_vec = [round(float(v), 6) for v in normal[:3]] if isinstance(normal, (list, tuple)) and len(normal) >= 3 else None
+            normal_vec = _extract_face_normal(face, surf=surf)
 
             fid = len(faces_out)
             face_id_by_pyid[id(face)] = fid
@@ -111,17 +233,20 @@ def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str
 
         raw_edges = list(_safe_call(body, "GetEdges", default=[]) or [])
         for e_idx, edge in enumerate(raw_edges):
-            cp = list(_safe_call(edge, "GetCurveParams2", default=[]) or [])
-            len_m = _safe_call(edge, "GetLength", default=None)
-            is_circle = bool(len(cp) > 6 and abs(float(cp[6])) > 1e-9)
+            edge_geom = _extract_edge_geometry(edge)
+            if edge_geom["length_mm"] is None:
+                degraded_edge_count += 1
             eid = len(edges_out)
-            edges_out.append({
+            edge_entry: Dict[str, Any] = {
                 "edge_id": eid,
                 "body_index": b_idx,
                 "edge_index": e_idx,
-                "length_mm": round(float(len_m) * 1000.0, 6) if len_m is not None else None,
-                "is_circle": is_circle,
-            })
+                "length_mm": edge_geom["length_mm"],
+                "is_circle": edge_geom["is_circle"],
+            }
+            if edge_geom["diameter_mm"] is not None:
+                edge_entry["diameter_mm"] = edge_geom["diameter_mm"]
+            edges_out.append(edge_entry)
             adj_faces = list(_safe_call(edge, "GetTwoAdjacentFaces2", default=[]) or [])
             for af in adj_faces:
                 # 1. 一级：id(face) 快路径
@@ -159,6 +284,7 @@ def extract_brep_graph(model: Any, body_index: Optional[int] = None) -> Dict[str
         "edges": edges_out,
         "adjacency": adjacency,
         "ambiguous_adjacency_count": ambiguous_adjacency_count,
+        "degraded_edge_count": degraded_edge_count,
     }
 
 
@@ -195,7 +321,7 @@ def select_face_by_semantics(
             if min_area_mm2 is not None and area_mm2 < float(min_area_mm2):
                 continue
 
-            normal = _safe_call(face, "Normal", default=None)
+            normal = _extract_face_normal(face, surf=surf)
             score = area_mm2 * 0.01
             if target_norm is not None:
                 if not normal or len(normal) < 3:
@@ -281,8 +407,8 @@ def select_edge_by_semantics(
                 norm_ok = target_norm is None
                 stype_ok = not surface_type
                 if target_norm is not None:
-                    fnorm = _safe_call(af, "Normal", default=None)
-                    if isinstance(fnorm, (list, tuple)) and len(fnorm) >= 3:
+                    fnorm = _extract_face_normal(af)
+                    if fnorm is not None:
                         dot = sum(float(fnorm[i]) * target_norm[i] for i in range(3))
                         if dot >= 0.7:
                             norm_ok = True

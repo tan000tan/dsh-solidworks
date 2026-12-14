@@ -19,6 +19,17 @@ def _format_spec_failure_error(spec_res: Dict[str, Any]) -> str:
     return str(spec_res.get("error") or "geometry_spec_failed")
 
 
+_KNOWN_SPEC_KEYS = frozenset({
+    "min_volume_mm3",
+    "max_volume_mm3",
+    "expected_bbox_mm",
+    "bbox_tolerance_mm",
+    "expected_solid_bodies",
+    "max_interference_count",
+    "required_features",
+})
+
+
 def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
     """
     SPADA 确定性几何 TDD 验收器（纯确定性函数，无 LLM/随机性）。
@@ -53,6 +64,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
     interference_count = interf.get("interference_count")
 
     failed_assertions: List[Dict[str, Any]] = []
+    checked_assertions = 0
 
     def _fail(code: str, message: str, expected: Any, actual: Any) -> None:
         failed_assertions.append({
@@ -62,9 +74,19 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
             "actual": actual,
         })
 
+    unknown_keys = sorted(str(k) for k in spec_data.keys() if k not in _KNOWN_SPEC_KEYS)
+    if unknown_keys:
+        _fail(
+            "UNKNOWN_SPEC_KEYS",
+            f"验收规范包含未识别的键: {unknown_keys}",
+            sorted(_KNOWN_SPEC_KEYS),
+            unknown_keys,
+        )
+
     min_vol = spec_data.get("min_volume_mm3")
     max_vol = spec_data.get("max_volume_mm3")
     if min_vol is not None or max_vol is not None:
+        checked_assertions += 1
         if vol_mm3 is None:
             _fail(
                 "VOLUME_MISSING",
@@ -90,6 +112,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     expected_bbox = spec_data.get("expected_bbox_mm")
     if expected_bbox is not None:
+        checked_assertions += 1
         tol = float(spec_data.get("bbox_tolerance_mm", 0.5))
         if not isinstance(expected_bbox, (list, tuple)) or len(expected_bbox) != 3:
             _fail("BBOX_MISMATCH", f"期望包围盒格式无效: {expected_bbox!r}", expected_bbox, bbox_size)
@@ -117,6 +140,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     expected_bodies = spec_data.get("expected_solid_bodies")
     if expected_bodies is not None:
+        checked_assertions += 1
         try:
             act_bodies = int(solid_body_count) if solid_body_count is not None else None
         except (TypeError, ValueError):
@@ -131,6 +155,7 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     max_interf = spec_data.get("max_interference_count")
     if max_interf is not None:
+        checked_assertions += 1
         try:
             act_interf = int(interference_count) if interference_count is not None else None
         except (TypeError, ValueError):
@@ -145,6 +170,8 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
 
     req_features = spec_data.get("required_features")
     if req_features is not None:
+        if len(list(req_features)) > 0:
+            checked_assertions += 1
         present = {str(x) for x in created_features if x} | {str(x) for x in succeeded_nodes if x}
         for req_item in req_features:
             req_name = str(req_item)
@@ -155,6 +182,14 @@ def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dic
                     req_name,
                     sorted(present),
                 )
+
+    if checked_assertions == 0:
+        _fail(
+            "NO_ASSERTIONS_EXECUTED",
+            "验收规范未触发任何有效几何断言",
+            "至少包含一项有效验收指标",
+            sorted(str(k) for k in spec_data.keys()),
+        )
 
     return {
         "passed": len(failed_assertions) == 0,
@@ -265,7 +300,27 @@ class SelfHealingCadLoop:
                 err_msg = str(res.get("error") or "geometry_invalid")
             else:
                 err_msg = str((review_res or {}).get("error") or (review_res or {}).get("summary") or "visual_review_failed")
-            params = adjust_fn(params, round_idx, err_msg)
+            prev_meta_len = 0
+            if isinstance(params, dict):
+                prev_meta = params.get("metadata")
+                if isinstance(prev_meta, dict) and isinstance(prev_meta.get("self_heal_adjustments"), list):
+                    prev_meta_len = len(prev_meta["self_heal_adjustments"])
+            adjusted_params = adjust_fn(params, round_idx, err_msg)
+            adjustment_applied = adjusted_params != params
+            if isinstance(adjusted_params, dict):
+                adj_meta = adjusted_params.get("metadata")
+                if isinstance(adj_meta, dict):
+                    adj_list = adj_meta.get("self_heal_adjustments")
+                    if (
+                        isinstance(adj_list, list)
+                        and len(adj_list) > prev_meta_len
+                        and isinstance(adj_list[-1], dict)
+                        and isinstance(adj_list[-1].get("adjustment_applied"), bool)
+                    ):
+                        adjustment_applied = adj_list[-1]["adjustment_applied"]
+            entry["adjustment_applied"] = adjustment_applied
+            entry["adjusted_params"] = copy.deepcopy(adjusted_params)
+            params = adjusted_params
 
         return {"status": "failed", "rounds": self.max_rounds, "history": history}
 
@@ -277,7 +332,13 @@ def default_graph_adjust_fn(
 ) -> Dict[str, Any]:
     """确定性保守调参策略：识别 SPADA 断言码（体积超限/不足等）与圆角/倒角/筋厚/孔径并安全收敛。"""
     updated = copy.deepcopy(graph_dict)
-    nodes = updated.get("nodes") or {}
+    raw_nodes = updated.get("nodes")
+    if isinstance(raw_nodes, dict):
+        node_list = [n for n in raw_nodes.values() if isinstance(n, dict)]
+    elif isinstance(raw_nodes, list):
+        node_list = [n for n in raw_nodes if isinstance(n, dict)]
+    else:
+        node_list = []
     err_low = str(error_msg or "").lower()
 
     scale_fillet = 0.6
@@ -287,8 +348,14 @@ def default_graph_adjust_fn(
 
     def _scale_param(params: Dict[str, Any], key: str, factor: float) -> bool:
         val = params.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-            params[key] = round(float(val) * factor, 6)
+        if isinstance(val, bool) or val is None:
+            return False
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return False
+        if num > 0:
+            params[key] = round(num * factor, 6)
             return True
         return False
 
@@ -296,7 +363,7 @@ def default_graph_adjust_fn(
 
     # 1. SPADA 体积/几何断言码驱动调参
     if "volume_below_min" in err_low or "volume_missing" in err_low:
-        for node in nodes.values() if isinstance(nodes, dict) else []:
+        for node in node_list:
             ntype = str(node.get("type", "")).lower()
             params = node.get("parameters")
             if not isinstance(params, dict):
@@ -311,7 +378,7 @@ def default_graph_adjust_fn(
                         adjusted_any = True
 
     if "volume_above_max" in err_low:
-        for node in nodes.values() if isinstance(nodes, dict) else []:
+        for node in node_list:
             ntype = str(node.get("type", "")).lower()
             params = node.get("parameters")
             if not isinstance(params, dict):
@@ -326,7 +393,7 @@ def default_graph_adjust_fn(
                         adjusted_any = True
 
     # 2. 原有圆角/倒角/筋厚/孔径局部收敛策略
-    for node in nodes.values() if isinstance(nodes, dict) else []:
+    for node in node_list:
         ntype = str(node.get("type", "")).lower()
         params = node.get("parameters")
         if not isinstance(params, dict):
@@ -344,27 +411,33 @@ def default_graph_adjust_fn(
                 if _scale_param(params, k, scale_rib):
                     adjusted_any = True
         elif ntype in ("hole_wizard", "extrude_cut") and ("hole" in err_low or "孔" in err_low):
-            for k in ("hole_dia_m", "hole_dia_mm", "radius_m", "radius_mm"):
+            for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm", "radius_m", "radius_mm"):
                 if _scale_param(params, k, scale_hole):
                     adjusted_any = True
 
     if not adjusted_any:
-        # 兜底：若存在圆角/倒角节点但错误信息泛化，尝试保守缩减圆角/倒角半径
-        for node in nodes.values() if isinstance(nodes, dict) else []:
+        # 兜底：若存在圆角/倒角/孔节点但错误信息泛化，尝试保守缩减特征尺寸
+        for node in node_list:
             ntype = str(node.get("type", "")).lower()
             params = node.get("parameters")
             if not isinstance(params, dict):
                 continue
             if ntype == "fillet":
                 for k in ("radius_m", "radius_mm"):
-                    _scale_param(params, k, scale_fillet)
+                    if _scale_param(params, k, scale_fillet):
+                        adjusted_any = True
             elif ntype == "chamfer":
                 for k in ("distance_m", "distance_mm"):
-                    _scale_param(params, k, scale_chamfer)
+                    if _scale_param(params, k, scale_chamfer):
+                        adjusted_any = True
+            elif ntype == "hole_wizard":
+                for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm"):
+                    if _scale_param(params, k, scale_hole):
+                        adjusted_any = True
 
     meta = dict(updated.get("metadata") or {})
     adjustments = list(meta.get("self_heal_adjustments") or [])
-    adjustments.append({"round": round_idx, "error": str(error_msg)})
+    adjustments.append({"round": round_idx, "error": str(error_msg), "adjustment_applied": adjusted_any})
     meta["self_heal_adjustments"] = adjustments
     updated["metadata"] = meta
     return updated
@@ -410,6 +483,36 @@ def _cleanup_residual_features(target_model: Any, feature_names: List[str]) -> i
     except Exception:
         pass
     return cleaned
+
+
+def _resolve_sw_app(executor: Any) -> Any:
+    """解析 SolidWorks 应用句柄：优先 _sw_app，其次 _last_sw_app，最后尝试附着已运行实例（绝不启动新进程）。"""
+    sw_app = getattr(executor, "_sw_app", None)
+    if sw_app is not None:
+        return sw_app
+    sw_app = getattr(executor, "_last_sw_app", None)
+    if sw_app is not None:
+        return sw_app
+    try:
+        import win32com.client
+        return win32com.client.GetActiveObject("SldWorks.Application")
+    except Exception:
+        return None
+
+
+def _resolve_doc_title_for_close(target_model: Any, created_doc_info: Dict[str, Any]) -> str:
+    """优先读取实时 GetTitle()（严格校验非空 str 防 MagicMock 污染），为空时回退 created_doc_info.title。"""
+    if target_model is not None and callable(getattr(target_model, "GetTitle", None)):
+        try:
+            raw_title = target_model.GetTitle()
+            if isinstance(raw_title, str) and raw_title.strip():
+                return raw_title.strip()
+        except Exception:
+            pass
+    fallback = (created_doc_info or {}).get("title")
+    if isinstance(fallback, str) and fallback.strip():
+        return fallback.strip()
+    return ""
 
 
 def execute_graph_with_self_healing(
@@ -556,17 +659,13 @@ def execute_graph_with_self_healing(
             is_newly_created = bool(created_doc_info.get("is_newly_created"))
             doc_closed = False
             if model_doc is None and is_newly_created:
-                sw_app = getattr(executor, "_sw_app", None)
-                doc_title = str(created_doc_info.get("title") or "")
-                if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
-                    try:
-                        doc_title = str(target_model.GetTitle() or "")
-                    except Exception:
-                        doc_title = ""
+                sw_app = _resolve_sw_app(executor)
+                doc_title = _resolve_doc_title_for_close(target_model, created_doc_info)
                 if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
                     try:
                         sw_app.CloseDoc(doc_title)
                         doc_closed = True
+                        last_exec_dict["rollback_occurred"] = True
                     except Exception:
                         doc_closed = False
 
@@ -591,7 +690,12 @@ def execute_graph_with_self_healing(
                 from sw_review import run_review
             basename = str(graph_dict.get("target_part_name") or graph_dict.get("graph_id") or "review")
             report, report_path = run_review(target_model, review_output_dir, basename=basename)
-            ok = str((report or {}).get("status", "ok")).lower() not in {"error", "fail", "failed"}
+            evaluation = (report or {}).get("evaluation")
+            if isinstance(evaluation, dict) and "status" in evaluation:
+                rev_status = str(evaluation.get("status") or "fail").lower()
+            else:
+                rev_status = str((report or {}).get("status", "fail")).lower()
+            ok = rev_status not in {"error", "fail", "failed"}
             return {"ok": ok, "report_path": str(report_path), "report": report}
 
         effective_review_fn = _run_sw_review
@@ -625,16 +729,16 @@ def execute_graph_with_self_healing(
             created_doc_info = last_exec_dict.get("created_document") or {}
             if bool(created_doc_info.get("is_newly_created")) and not bool(last_exec_dict.get("rollback_occurred")):
                 target_model = last_active_model if last_active_model is not None else _resolve_active_model()
-                sw_app = getattr(executor, "_sw_app", None)
-                doc_title = str(created_doc_info.get("title") or "")
-                if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
+                sw_app = _resolve_sw_app(executor)
+                fallback_t = created_doc_info.get("title") if isinstance(created_doc_info.get("title"), str) else ""
+                if sw_app is not None and (target_model is not None or fallback_t):
                     try:
-                        doc_title = str(target_model.GetTitle() or "")
-                    except Exception:
-                        doc_title = ""
-                if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
-                    try:
-                        sw_app.CloseDoc(doc_title)
+                        try:
+                            from .sw_connect import close_document_verified
+                        except ImportError:
+                            from sw_connect import close_document_verified
+                        close_info = close_document_verified(sw_app, model=target_model, fallback_title=fallback_t)
+                        last_exec_dict.setdefault("diagnostics", {})["close_verified"] = close_info
                     except Exception:
                         pass
             last_active_model = None

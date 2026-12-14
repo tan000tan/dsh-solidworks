@@ -126,15 +126,16 @@ class FeatureGraphIR(BaseModel):
                     )
 
         # 收集所有入度为 0 的节点 (没有前置依赖的起点)
-        # 为保证排序结果的一致确定性，按 ID 字典序稳定排序
-        queue = deque(sorted([node_id for node_id, deg in in_degree.items() if deg == 0]))
+        # 按用户声明顺序（all_nodes 插入序）稳定排序，保留建模意图时序
+        decl_order = {node_id: idx for idx, node_id in enumerate(all_nodes)}
+        queue = deque([node_id for node_id, deg in in_degree.items() if deg == 0])
         sorted_nodes: List[FeatureNode] = []
 
         while queue:
             current_id = queue.popleft()
             sorted_nodes.append(all_nodes[current_id])
 
-            for neighbor in sorted(adjacency[current_id]):
+            for neighbor in sorted(adjacency[current_id], key=lambda nid: decl_order[nid]):
                 in_degree[neighbor] -= 1
                 if in_degree[neighbor] == 0:
                     queue.append(neighbor)

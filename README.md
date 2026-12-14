@@ -1,4 +1,4 @@
-[![Release](https://img.shields.io/badge/version-0.8.0-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
+[![Release](https://img.shields.io/badge/version-0.8.1-blue.svg)](https://github.com/tan000tan/dsh-solidworks/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-green.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg)](INSTALL.md)
 [![SolidWorks: 2026 tested](https://img.shields.io/badge/SolidWorks-2026%20tested-brightgreen.svg)](docs/verification.md)
@@ -118,7 +118,7 @@ Full prerequisites, what setup creates, how to verify success, and how to uninst
 | DSH plugin catalogue | Submission manifest tracks **v0.8.0** (`docs/submission/tan000tan__dsh-solidworks.yml`); live catalogue reflects the latest merged PR |
 | Real SolidWorks verification | Windows 11 x64 + SolidWorks 2026 SP4.1: v0.8.0 D4 flagship suite + D1–D3 live proofs + v0.3.2 full-matrix baseline in [docs/verification.md](docs/verification.md) |
 | Other SolidWorks versions (unverified) | **Not verified** — claimed compatibility only, no version gate in code |
-| Automated tests | `npm run test:all`: 214 assertions across 20 suites, plus 57 Python suites (433 cases); see [docs/verification.md](docs/verification.md) |
+| Automated tests | `npm run test:all`: 221 assertions across 20 suites, plus 58 Python suites (469 cases); see [docs/verification.md](docs/verification.md) |
 | Drawings / DFM / FEA / motion | Registered tools that have not been exercised on real hardware to the same depth as part and assembly modelling |
 | Mock-only coverage | The fake-COM layer covers policy, schema and error paths, not real SolidWorks behaviour |
 

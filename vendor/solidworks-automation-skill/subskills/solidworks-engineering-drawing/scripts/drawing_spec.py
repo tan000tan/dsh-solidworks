@@ -35,7 +35,7 @@ def load_drawing_spec(source: str | Path | Mapping[str, Any]) -> dict[str, Any]:
     if path.suffix.lower() != ".json" or not path.is_file():
         raise ValueError(f"DrawingSpec 必须是现有 JSON 文件: {path}")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"DrawingSpec JSON 无效: {exc}") from exc
     if not isinstance(payload, dict):
@@ -52,12 +52,18 @@ def _schema_issues(spec: Mapping[str, Any]) -> list[dict[str, str]]:
     if Draft202012Validator is None:
         return [_issue("DRAWING_SPEC_SCHEMA_VALIDATOR_MISSING", "缺少 jsonschema 依赖，不能安全校验 DrawingSpec。")]
     try:
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8-sig"))
         validator = Draft202012Validator(schema)
         issues = []
         for error in sorted(validator.iter_errors(spec), key=lambda item: tuple(str(part) for part in item.absolute_path)):
             path = ".".join(str(part) for part in error.absolute_path)
-            issues.append(_issue("DRAWING_SPEC_SCHEMA_INVALID", error.message, path=path))
+            if path == "modelSizeMm" or path.startswith("modelSizeMm."):
+                code = "DRAWING_MODEL_SIZE_INVALID"
+            elif error.validator == "required" and "modelSizeMm" in str(error.message):
+                code = "DRAWING_MODEL_SIZE_MISSING"
+            else:
+                code = "DRAWING_SPEC_SCHEMA_INVALID"
+            issues.append(_issue(code, error.message, path=path))
         return issues
     except (OSError, json.JSONDecodeError) as exc:
         return [_issue("DRAWING_SPEC_SCHEMA_INVALID", f"无法读取 DrawingSpec Schema: {exc}")]

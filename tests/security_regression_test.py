@@ -200,6 +200,7 @@ class SecurityRegressionTest(unittest.TestCase):
         """SEC-10: 验证 _active_model_required 严禁对未登记所有权的活动文档进行操作"""
         from server import _active_model_required
         unowned_doc = MockSolidWorksDoc("user_confidential.sldprt", r"C:\ConfidentialCorporateData\user_confidential.sldprt")
+        self.mock_sw.docs.append(unowned_doc)
         self.mock_sw.ActiveDoc = unowned_doc
 
         with patch("server.connect_solidworks", return_value=(self.mock_sw, unowned_doc)):
@@ -212,6 +213,7 @@ class SecurityRegressionTest(unittest.TestCase):
         """SEC-11: 验证 MCP 变异工具（如修改尺寸）面对未授权 ActiveDoc 时严格拒绝执行"""
         from server import solidworks_modify_dimension_safe, SolidWorksSafeDimensionUpdateInput
         unowned_doc = MockSolidWorksDoc("user_confidential.sldprt", r"C:\ConfidentialCorporateData\user_confidential.sldprt")
+        self.mock_sw.docs.append(unowned_doc)
         self.mock_sw.ActiveDoc = unowned_doc
 
         with patch("server.connect_solidworks", return_value=(self.mock_sw, unowned_doc)):
@@ -227,6 +229,7 @@ class SecurityRegressionTest(unittest.TestCase):
         from server import _active_model_required
         owned_path = os.path.join(self.sandbox_dir, "owned_model.sldprt")
         owned_doc = MockSolidWorksDoc("owned_model.sldprt", owned_path)
+        self.mock_sw.docs.append(owned_doc)
         self.mock_sw.ActiveDoc = owned_doc
         register_owned_document(owned_doc)
         self.assertTrue(is_document_owned(owned_doc))

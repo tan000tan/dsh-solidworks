@@ -421,6 +421,72 @@ if (approvedExporter) {
     'v0.8.0-MC1: legacy host rejection of deferLoading retries cleanly without fatal registration error')
 }
 
+// (v0.8.1-P2) Host-level E2E: with mode='full', autoApproveHighInAllowedRoots=true,
+// and non-empty allowedRoots, a built-in HIGH tool targeting a path inside allowedRoots
+// must bypass ctx.approval.request (0 calls even if host always rejects) and record
+// event='auto_approved_in_allowed_roots' & channel='policy-auto-approve' to auditLog.
+{
+  const autoTmp = fs.mkdtempSync(join(os.tmpdir(), 'dsh-host-auto-'))
+  const auditLogPath = join(autoTmp, 'audit.jsonl')
+  try {
+    let approvalCalls = 0
+    const autoCtx = {
+      ...makeCtx(),
+      get: (key) => key === 'approval' ? {
+        request: async () => {
+          approvalCalls += 1
+          return 'rejected'
+        },
+      } : undefined,
+    }
+    await apply(autoCtx, {
+      mode: 'full',
+      autoApproveHighInAllowedRoots: true,
+      allowedRoots: [autoTmp],
+      auditLog: auditLogPath,
+      pythonPath,
+      toolTimeoutMs: 60000,
+      startTimeoutMs: 60000,
+    })
+    const saveTool = autoCtx.registered.get('solidworks_save_document')
+    check(saveTool !== undefined, 'v0.8.1-P2: solidworks_save_document is published in full mode')
+    if (saveTool) {
+      const targetPart = join(autoTmp, 'auto_part.SLDPRT')
+      const res = await saveTool.execute(
+        { path: targetPart },
+        {
+          session: { header: { id: 'auto-sess', cwd: autoTmp } },
+          agent: { session: { header: { id: 'auto-sess', cwd: autoTmp } } },
+        },
+      )
+      let payload = null
+      try { payload = JSON.parse(res?.text ?? '') } catch { /* non-JSON server error is fine */ }
+      check(approvalCalls === 0, `v0.8.1-P2: ctx.approval.request called 0 times (got ${approvalCalls})`)
+      check(
+        payload?.code !== 'APPROVAL_REJECTED' && payload?.code !== 'CONFIRMATION_REQUIRED' && payload?.status !== 'refused',
+        `v0.8.1-P2: HIGH tool inside allowedRoots executed without APPROVAL_REJECTED (text=${String(res?.text ?? '').slice(0, 120)})`,
+      )
+      const auditExists = fs.existsSync(auditLogPath)
+      check(auditExists, 'v0.8.1-P2: auditLog file was created on disk')
+      if (auditExists) {
+        const entries = fs.readFileSync(auditLogPath, 'utf8')
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map(line => JSON.parse(line))
+        const hit = entries.find(
+          e => e.event === 'auto_approved_in_allowed_roots'
+            && e.channel === 'policy-auto-approve'
+            && e.tool === 'solidworks_save_document',
+        )
+        check(hit !== undefined, 'v0.8.1-P2: auditLog recorded auto_approved_in_allowed_roots via policy-auto-approve')
+      }
+    }
+  } finally {
+    try { fs.rmSync(autoTmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILURE(S)`)
 // Exit 2 = this machine has no usable Python; exit 1 = a real regression.
 process.exit(failures.length === 0 ? 0 : environmentBlocked ? 2 : 1)

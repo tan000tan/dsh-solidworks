@@ -95,6 +95,23 @@ def _sanitize_step_file(step_path: Path, work_dir: Path) -> None:
         step_path.write_text(cleaned, encoding="utf-8")
 
 
+def _sanitize_dxf_file(dxf_path: Path) -> None:
+    """核查并二进制等长清洗 DXF 头部中的当前本机用户名，保持原始字节编码与 CRLF 换行不变。"""
+    if not dxf_path.is_file():
+        return
+    data = dxf_path.read_bytes()
+    username = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    if not username:
+        return
+    raw_user = username.encode("ascii", errors="ignore")
+    if not raw_user or raw_user not in data:
+        return
+    replacement = (b"Author"[: len(raw_user)]).ljust(len(raw_user), b"_")
+    cleaned = data.replace(raw_user, replacement)
+    if cleaned != data:
+        dxf_path.write_bytes(cleaned)
+
+
 def _export_iso_png(model, out_png: Path) -> int:
     """设置等轴测视角并导出高清 PNG 截图，返回字节数。"""
     try:
@@ -152,7 +169,8 @@ def run_d1_sheet_metal_bracket(sw, tpl_part: str, work_dir: Path) -> dict:
 
     dxf_path = LIVE_PROOF_DIR / "case1_bracket_flat.dxf"
     dxf_res = sheet_metal_flat_pattern_dxf(p, str(dxf_path))
-    trace.append({"tool": "solidworks_sheet_metal_flat_pattern", "tier": "high", "output": "case1_bracket_flat.dxf", "bytes": dxf_res["dxf_bytes"]})
+    _sanitize_dxf_file(dxf_path)
+    trace.append({"tool": "solidworks_sheet_metal_flat_pattern", "tier": "high", "output": "case1_bracket_flat.dxf", "bytes": dxf_path.stat().st_size if dxf_path.is_file() else dxf_res["dxf_bytes"]})
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {

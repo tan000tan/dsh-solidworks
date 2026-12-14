@@ -1797,7 +1797,7 @@ class AssemblyGraphExecuteInput(BaseInput):
     output_assembly_path: Optional[str] = Field(default=None, description="Optional target file path to save the assembly (.SLDASM).")
     collect_metrics: bool = Field(default=True, description="Whether to collect assembly mass properties and bounding box.")
     close_on_finish: bool = Field(default=False, description="Whether to close the generated assembly document upon completion.")
-    overwrite_existing: bool = Field(default=False, description="Allow overwriting existing files at explicit component save_path.")
+    overwrite_existing: Optional[bool] = Field(default=None, description="Allow overwriting existing files at explicit component save_path or output_assembly_path (None defers to IR assembly.overwrite_existing).")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -2916,13 +2916,75 @@ def _active_model_required(doc_path: Optional[str] = None, title: Optional[str] 
 
     if target is None:
 
-        target = getattr(sw, "ActiveDoc", None) or model
+        if hasattr(sw, "ActiveDoc"):
+
+            target = getattr(sw, "ActiveDoc", None)
+
+        else:
+
+            target = model
 
 
 
     if target is None:
 
         raise RuntimeError("No active SolidWorks document. Use solidworks_open_document or solidworks_new_document first.")
+
+
+
+    from scripts.sw_connect import get_com_member
+
+    docs = get_com_member(sw, "GetDocuments", default=None)
+
+    if isinstance(docs, (list, tuple)):
+
+        target_path_raw = get_com_member(target, "GetPathName", default=None)
+
+        target_path = target_path_raw.strip() if isinstance(target_path_raw, str) and target_path_raw.strip() else ""
+
+        target_title_raw = get_com_member(target, "GetTitle", default=None)
+
+        target_title = target_title_raw.strip() if isinstance(target_title_raw, str) and target_title_raw.strip() else ""
+
+        target_norm = os.path.normcase(os.path.abspath(target_path)) if target_path else ""
+
+        still_open = False
+
+        for d in docs:
+
+            if d is target:
+
+                still_open = True
+
+                break
+
+            dp_raw = get_com_member(d, "GetPathName", default=None)
+
+            dp = dp_raw.strip() if isinstance(dp_raw, str) and dp_raw.strip() else ""
+
+            dt_raw = get_com_member(d, "GetTitle", default=None)
+
+            dt = dt_raw.strip() if isinstance(dt_raw, str) and dt_raw.strip() else ""
+
+            if target_norm and dp and os.path.normcase(os.path.abspath(dp)) == target_norm:
+
+                still_open = True
+
+                break
+
+            if target_title and dt and dt.lower() == target_title.lower():
+
+                still_open = True
+
+                break
+
+        if not still_open:
+
+            raise RuntimeError(
+
+                f"Active document snapshot is stale: '{target_title or target_path or 'unknown'}' is no longer open in GetDocuments()."
+
+            )
 
 
 
@@ -4799,11 +4861,20 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                     doc_title = str(created_doc_info.get("title") or "")
                     try:
                         sw_app, active_doc = _active_model_required()
+                        close_target = target_model if target_model is not None else active_doc
                         if not doc_title and active_doc is not None and callable(getattr(active_doc, "GetTitle", None)):
                             doc_title = str(active_doc.GetTitle() or "")
-                        if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
-                            sw_app.CloseDoc(doc_title)
-                            return
+                        if sw_app is not None and (close_target is not None or doc_title):
+                            from scripts.sw_connect import close_document_verified
+                            close_res = close_document_verified(
+                                sw_app,
+                                model=close_target,
+                                fallback_title=doc_title,
+                            )
+                            if close_res.get("attempted"):
+                                if isinstance(exec_dict, dict):
+                                    exec_dict["rollback_occurred"] = True
+                                return
                     except Exception:
                         pass
                 created_features = list((exec_dict or {}).get("created_features") or [])
@@ -4846,14 +4917,14 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
             )
 
             out = result.to_dict()
-            if params.verification_spec:
+            if params.verification_spec is not None:
                 from scripts.sw_self_heal import verify_cad_spec
                 spec_ver = verify_cad_spec(out, params.verification_spec)
                 out["spec_verification"] = spec_ver
                 if not spec_ver.get("passed"):
                     out["status"] = "verification_failed"
 
-            spec_passed = (not params.verification_spec) or bool((out.get("spec_verification") or {}).get("passed"))
+            spec_passed = (params.verification_spec is None) or bool((out.get("spec_verification") or {}).get("passed"))
             if out.get("success") and spec_passed:
                 target_model = getattr(executor, "last_model_doc", None)
                 if target_model is None and (defer_save or review_dir):
@@ -4881,7 +4952,18 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                             _sw, target_model = _active_model_required()
                         basename = str(out.get("target_part_name") or out.get("graph_id") or "review")
                         report, report_path = run_review(target_model, review_dir, basename=basename)
-                        out["visual_review"] = {"status": "ok", "report_path": str(report_path), "report": report}
+                        evaluation = (report or {}).get("evaluation")
+                        if isinstance(evaluation, dict) and "status" in evaluation:
+                            eval_status = str(evaluation.get("status") or "").lower()
+                            if eval_status in {"fail", "failed", "error"}:
+                                visual_status = "failed"
+                            elif evaluation.get("manual_review_required"):
+                                visual_status = "review_required"
+                            else:
+                                visual_status = "ok"
+                        else:
+                            visual_status = str((report or {}).get("status", "ok"))
+                        out["visual_review"] = {"status": visual_status, "report_path": str(report_path), "report": report}
                     except Exception as rev_err:
                         out["visual_review"] = {"status": "error", "error": str(rev_err)}
             return out
@@ -4889,19 +4971,20 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
             if params.close_on_finish and keep_open_for_post and isinstance(out, dict):
                 created_doc_info = out.get("created_document") or {}
                 if bool(created_doc_info.get("is_newly_created")) and not bool(out.get("rollback_occurred")):
-                    doc_title = str(created_doc_info.get("title") or "")
                     target_model = getattr(executor, "last_model_doc", None)
-                    sw_app = getattr(executor, "_sw_app", None)
+                    sw_app = getattr(executor, "_sw_app", None) or getattr(executor, "_last_sw_app", None)
+                    fallback_title = created_doc_info.get("title")
+                    fallback_title = fallback_title.strip() if isinstance(fallback_title, str) and fallback_title.strip() else ""
                     try:
-                        if not doc_title and target_model is not None and callable(getattr(target_model, "GetTitle", None)):
-                            doc_title = str(target_model.GetTitle() or "")
                         if sw_app is None:
                             try:
                                 sw_app, _ = _active_model_required()
                             except Exception:
                                 sw_app = None
-                        if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
-                            sw_app.CloseDoc(doc_title)
+                        if sw_app is not None and (target_model is not None or fallback_title):
+                            from scripts.sw_connect import close_document_verified
+                            close_info = close_document_verified(sw_app, model=target_model, fallback_title=fallback_title)
+                            out.setdefault("diagnostics", {})["close_verified"] = close_info
                     except Exception:
                         pass
                     if hasattr(executor, "last_model_doc"):
@@ -5321,6 +5404,17 @@ def _run_feature_with_edges(params, edge_spec, create_feature):
 
 
 
+def _read_doc_identity(model: Any) -> Dict[str, str]:
+    """Read document title and path strictly as strings so MagicMock objects never leak into JSON."""
+    from scripts.sw_connect import get_com_member
+    raw_title = get_com_member(model, "GetTitle", default=None) if model is not None else None
+    raw_path = get_com_member(model, "GetPathName", default=None) if model is not None else None
+    return {
+        "title": raw_title.strip() if isinstance(raw_title, str) else "",
+        "path": raw_path.strip() if isinstance(raw_path, str) else "",
+    }
+
+
 def _encoded_json_bytes(payload: Dict[str, Any]) -> int:
     """Measure UTF-8 byte length using the exact _result() indent=2 JSON serialization."""
     return len(json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
@@ -5467,6 +5561,8 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
 
                 "status": "error",
 
+                "document": _read_doc_identity(model),
+
                 "edge_count": 0,
 
                 "edges": [],
@@ -5542,6 +5638,8 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
         payload = {
 
             "status": "ok",
+
+            "document": _read_doc_identity(model),
 
             "total_edge_count": len(descriptors),
 
@@ -6700,6 +6798,8 @@ def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
             config_name=params.config_name,
 
             sw=sw,
+
+            raise_on_failure=True,
 
         )
 
@@ -8090,7 +8190,7 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
 
 
     def op():
-        from scripts.sw_connect import close_document, validate_path_against_allowed_roots
+        from scripts.sw_connect import close_document, close_document_verified, validate_path_against_allowed_roots
         from scripts.sw_drawing import validate_generic_drawing_generation
 
         output_dir = _safe_mcp_path(params.output_dir)
@@ -8134,7 +8234,7 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
         if capability.get("status") != "pass":
             return capability
         model_size_mm = spec.get("modelSizeMm")
-        if not isinstance(model_size_mm, (list, tuple)) or len(model_size_mm) != 3:
+        if model_size_mm is None:
             return {
                 "status": "blocked",
                 "stage": "planning",
@@ -8142,9 +8242,21 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
                 "message": "DrawingSpec 必须提供 modelSizeMm，避免凭空推断工程图比例和视图布局。",
                 "manual_review_required": True,
             }
+        if (
+            not isinstance(model_size_mm, (list, tuple))
+            or len(model_size_mm) != 3
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0 for v in model_size_mm)
+        ):
+            return {
+                "status": "blocked",
+                "stage": "planning",
+                "error_code": "DRAWING_MODEL_SIZE_INVALID",
+                "message": "DrawingSpec.modelSizeMm 类型或格式无效，期望 3 元正数数组 [length, width, height]（单位 mm）。",
+                "manual_review_required": True,
+            }
 
         sw, _active = _backend_connect(wait_seconds=1, visible=True)
-        from scripts.sw_connect import register_owned_document
+        from scripts.sw_connect import close_document_verified, register_owned_document
 
         def _is_doc_already_open(target_path: str) -> bool:
             try:
@@ -8161,16 +8273,22 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
             source_model = open_document(sw, str(source_path), read_only=True, silent=True, raise_on_error=True)
             source_opened_by_us = (source_model is not None) and (not was_source_open)
             drawing_model = new_document(sw, "drawing")
+            if drawing_model is not None:
+                register_owned_document(drawing_model)
             generation = drawing_generate_from_spec(
                 drawing_model,
                 spec,
                 str(source_path),
                 template_candidates=spec.get("templateCandidates"),
             )
+            if drawing_model is not None:
+                register_owned_document(drawing_model)
             if generation.get("status") in {"blocked", "failed"}:
                 return generation
             if not save_document(drawing_model, str(drawing_path)):
                 raise RuntimeError(f"工程图保存失败: {drawing_path}")
+            if drawing_model is not None:
+                register_owned_document(drawing_model)
 
             pdf_ok = drawing_export_sheet_to_pdf(drawing_model, str(pdf_path), sw_app=sw)
             previews = drawing_save_review_previews(
@@ -8206,10 +8324,21 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
             return payload
         finally:
             if drawing_model is not None:
+                closed_ok = False
                 try:
-                    close_document(sw, drawing_model, force_discard=True)
+                    register_owned_document(drawing_model)
+                except Exception as exc:
+                    cleanup_errors.append(f"drawing_model.register: {exc}")
+                try:
+                    closed_ok = bool(close_document(sw, drawing_model, force_discard=True))
                 except Exception as exc:
                     cleanup_errors.append(f"drawing_model: {exc}")
+                    closed_ok = False
+                if not closed_ok:
+                    try:
+                        close_document_verified(sw, model=drawing_model)
+                    except Exception as exc:
+                        cleanup_errors.append(f"drawing_model.verified: {exc}")
             if source_model is not None and source_opened_by_us:
                 try:
                     register_owned_document(source_model)
@@ -9441,6 +9570,8 @@ def solidworks_extract_brep_graph_tool(
             raise ValueError("max_inline_bytes must be >= 0")
         _sw, model = _active_model_required()
         raw = extract_brep_graph(model, body_index=body_index)
+        if isinstance(raw, dict):
+            raw["document"] = _read_doc_identity(model)
         return _trim_brep_graph_payload(raw, int(max_inline_bytes))
     return _run_locked(op, response_format)
 

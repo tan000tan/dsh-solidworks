@@ -9,11 +9,11 @@ import os
 
 try:
     from .sw_preflight import import_com_dependencies
-    from .sw_connect import open_document, safe_get_com_member
+    from .sw_connect import get_com_member, open_document, safe_get_com_member
     from .sw_compat import safe_add_mate
 except ImportError:
     from sw_preflight import import_com_dependencies
-    from sw_connect import open_document, safe_get_com_member
+    from sw_connect import get_com_member, open_document, safe_get_com_member
     try:
         from sw_compat import safe_add_mate
     except ImportError:
@@ -133,7 +133,7 @@ def _add_component4(asm_model, component_path, config_name, x, y, z):
     )
 
 
-def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
+def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None, raise_on_failure: bool = False):
     """
     向装配体添加零部件
 
@@ -143,6 +143,7 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
         x, y, z: 放置位置（米）
         config_name: 配置名称，空字符串使用默认配置
         sw: 可选 SolidWorks 应用对象；用于 AddComponent 失败后自动打开零件并切回装配体。
+        raise_on_failure: 为 True 时在添加失败时抛出携带完整诊断的 RuntimeError。
 
     返回:
         IComponent2 对象
@@ -193,6 +194,27 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
                     errors.append("ActivateDoc: 无法重新激活装配体")
             except Exception as exc:
                 errors.append(f"open_then_AddComponent5: {exc}")
+
+            if component is None:
+                try:
+                    opened_act = open_document(sw, component_path, read_only=False, silent=True, activate=True)
+                    if opened_act is None:
+                        errors.append("OpenDoc6(activate=True): 返回 None")
+                    elif _activate_model_document(sw, asm_model):
+                        component = _add_component5(
+                            asm_model,
+                            component_path,
+                            config_name,
+                            x,
+                            y,
+                            z,
+                        )
+                        if component is None:
+                            errors.append("open_activate_then_AddComponent5: 返回 None")
+                    else:
+                        errors.append("ActivateDoc(after_activate=True): 无法重新激活装配体")
+                except Exception as exc:
+                    errors.append(f"open_activate_then_AddComponent5: {exc}")
         else:
             errors.append("GetActiveObject(SldWorks.Application): 返回 None")
 
@@ -200,7 +222,11 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
         print(f"已添加组件: {component_path}")
     else:
         detail = "；".join(errors) if errors else "AddComponent5/AddComponent4 均返回 None"
+        if not str(component_path).isascii():
+            detail = f"{detail}；NON_ASCII_PATH_UNSUPPORTED: SolidWorks COM AddComponent5/4 不支持非 ASCII 路径，请改用纯 ASCII 目录"
         print(f"添加组件失败: {component_path} ({detail})")
+        if raise_on_failure:
+            raise RuntimeError(f"添加组件失败: {component_path} ({detail})")
     return component
 
 
@@ -704,30 +730,95 @@ def build_transform_data_x(tx, ty, tz, angle_rad=0.0):
     )
 
 
-def apply_component_transform_x(component, tx, ty, tz, angle_rad=0.0):
+def _to_com_double_array(data):
+    """@brief 将 16 元变换矩阵转换为 COM VT_ARRAY|VT_R8 VARIANT，离线环境回退为 float 列表。"""
+    values = [float(v) for v in data]
+    if VARIANT is not None and pythoncom is not None:
+        try:
+            return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, values)
+        except Exception:
+            pass
+    return values
+
+
+def apply_component_transform_x(component, tx, ty, tz, angle_rad=0.0, sw=None):
     """
-    @brief 基于组件现有 Transform2 修改位姿并触发装配求解。
+    @brief 创建或修改组件 MathTransform 并触发装配求解，随后回读校验位姿。
     @param component IComponent2 对象。
     @param tx X 平移，单位米。
     @param ty Y 平移，单位米。
     @param tz Z 平移，单位米。
     @param angle_rad 绕 X 轴旋转角，单位弧度。
-    @return True 表示 SetTransformAndSolve2 或 Transform2 赋值成功。
+    @param sw 可选 ISldWorks 对象，优先通过 GetMathUtility().CreateTransform 构造新变换。
+    @return True 表示写入且回读校验通过；超差或写入失败返回 False。
     """
-    transform = component.Transform2
+    data = build_transform_data_x(tx, ty, tz, angle_rad)
+    arr_data = _to_com_double_array(data)
+
+    transform = None
+    if sw is not None:
+        math_util = get_com_member(sw, "GetMathUtility", default=None)
+        if math_util is not None:
+            try:
+                transform = math_util.CreateTransform(arr_data)
+            except Exception:
+                transform = None
+
     if transform is None:
-        raise RuntimeError("组件没有可用 Transform2")
-    transform.ArrayData = build_transform_data_x(tx, ty, tz, angle_rad)
+        transform = get_com_member(component, "Transform2", default=None)
+        if transform is None:
+            raise RuntimeError("组件没有可用 Transform2")
+        transform.ArrayData = arr_data
+
+    applied = False
     try:
         if component.SetTransformAndSolve2(transform):
-            return True
+            applied = True
     except Exception:
         pass
-    try:
-        component.Transform2 = transform
-        return True
-    except Exception:
-        return False
+    if not applied:
+        try:
+            component.Transform2 = transform
+            applied = True
+        except Exception:
+            return False
+
+    # 回读校验（兼容 MagicMock 属性设置与 pywin32 晚绑定属性/方法形态）
+    raw_xform = getattr(component, "Transform2", None)
+    raw_arr = getattr(raw_xform, "ArrayData", None) if raw_xform is not None else None
+    if isinstance(raw_arr, (list, tuple)):
+        readback = raw_arr
+    else:
+        after_transform = get_com_member(component, "Transform2", default=None)
+        if after_transform is None:
+            readback = None
+        else:
+            after_raw = getattr(after_transform, "ArrayData", None)
+            readback = (
+                after_raw
+                if isinstance(after_raw, (list, tuple))
+                else get_com_member(after_transform, "ArrayData", default=None)
+            )
+    if isinstance(readback, (list, tuple)) and len(readback) >= 12:
+        try:
+            rb_tx = float(readback[9])
+            rb_ty = float(readback[10])
+            rb_tz = float(readback[11])
+            rb_r4 = float(readback[4])
+            rb_r7 = float(readback[7])
+            exp_c = math.cos(angle_rad)
+            exp_s = math.sin(angle_rad)
+            if (
+                abs(rb_tx - float(tx)) > 1e-4
+                or abs(rb_ty - float(ty)) > 1e-4
+                or abs(rb_tz - float(tz)) > 1e-4
+                or abs(rb_r4 - exp_c) > 1e-3
+                or abs(rb_r7 - exp_s) > 1e-3
+            ):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def iter_feature_tree(model, include_subfeatures=True):
