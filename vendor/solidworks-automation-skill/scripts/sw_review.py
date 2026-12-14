@@ -473,6 +473,7 @@ def inspect_bmp_preview(path, sample_limit=200000):
         "height": None,
         "unique_sample_values": 0,
         "dark_pixel_ratio": 0.0,
+        "true_dark_pixel_ratio": 0.0,
         "likely_blank": True,
     })
     if not info["exists"] or info["size_bytes"] <= 0:
@@ -493,6 +494,7 @@ def inspect_bmp_preview(path, sample_limit=200000):
         channels = bits_per_pixel // 8 if bits_per_pixel in (24, 32) else 0
         samples = []
         dark = 0
+        true_dark = 0
         total = 0
         if pixel_offset > 0 and row_stride > 0 and channels:
             # BMP 高度为正时像素自底向上；负高度表示自顶向下。
@@ -510,10 +512,11 @@ def inspect_bmp_preview(path, sample_limit=200000):
                     pixel = data[start:start + channels]
                     if len(pixel) != channels:
                         continue
-                    # BGR(A) -> 亮度；低于 245 视为非白背景，机械线稿可稳定命中。
+                    # BGR(A) -> 亮度；低于 245 视为非白背景（抓全白图）；低于 40 视为真正暗像素（抓全黑图）。
                     luminance = (pixel[0] * 0.114) + (pixel[1] * 0.587) + (pixel[2] * 0.299)
                     samples.append(tuple(pixel[:3]))
                     dark += int(luminance < 245)
+                    true_dark += int(luminance < 40)
                     total += 1
         if not samples:
             sample = data[pixel_offset:pixel_offset + sample_limit] if len(data) > pixel_offset else data
@@ -522,9 +525,10 @@ def inspect_bmp_preview(path, sample_limit=200000):
         else:
             info["unique_sample_values"] = len(set(samples))
             info["dark_pixel_ratio"] = dark / total if total else 0.0
+            info["true_dark_pixel_ratio"] = true_dark / total if total else 0.0
             info["likely_blank"] = (
                 info["dark_pixel_ratio"] < 0.0005
-                or info["dark_pixel_ratio"] > 0.97
+                or info["true_dark_pixel_ratio"] > 0.97
                 or info["unique_sample_values"] < 8
             )
     except Exception as exc:

@@ -981,7 +981,9 @@ class CADGraphExecutor:
         # -------------------------------------------------------------
         elif ftype == FeatureType.EXTRUDE_BOSS:
             sk_name = resolve_parent_sketch()
-            depth_m = float(args["depth_m"])
+            depth_m = _dim_m(args, "depth_m", "depth_mm", default=None)
+            if depth_m is None:
+                raise ValueError("EXTRUDE_BOSS 缺少 depth_m/depth_mm")
             direction = bool(args.get("direction", True))
             merge = bool(args.get("merge", True))
             midplane = bool(args.get("midplane", False))
@@ -1005,7 +1007,7 @@ class CADGraphExecutor:
         # -------------------------------------------------------------
         elif ftype == FeatureType.EXTRUDE_CUT:
             sk_name = resolve_parent_sketch()
-            depth_m = float(args.get("depth_m", 0.01))
+            depth_m = _dim_m(args, "depth_m", "depth_mm", default=0.01)
             direction = bool(args.get("direction", False))
             flip = bool(args.get("flip", False))
             feat = extrude_cut(model, sk_name, depth_m, direction=direction, flip=flip)
@@ -1923,7 +1925,12 @@ class AssemblyGraphExecutor:
                     raise RuntimeError(f"插入组件 '{comp.id}' ({part_file}) 失败: add_component 返回 None")
 
                 if rem_doc is not None:
-                    close_res = close_document_verified(sw, model=rem_doc, fallback_title=rem_title)
+                    close_res = close_document_verified(
+                        sw,
+                        model=rem_doc,
+                        fallback_title=rem_title,
+                        allow_hidden_referenced=True,
+                    )
                     if not close_res.get("closed") or not close_res.get("verified"):
                         logger.warning(
                             f"内联组件 '{comp.id}' 关闭未完全验证: {close_res}"
@@ -1942,6 +1949,7 @@ class AssemblyGraphExecutor:
                         y_m,
                         z_m,
                         angle_rad=math.radians(float(comp.angle_x_deg)),
+                        sw=sw,
                     )
                     if not ok_xform:
                         raise RuntimeError(

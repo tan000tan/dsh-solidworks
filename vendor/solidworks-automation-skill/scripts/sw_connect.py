@@ -2847,9 +2847,13 @@ def close_document(sw, doc_or_title, force_discard=False, allowed_roots=None, sa
 
 
 
-def close_document_verified(sw, model=None, fallback_title=""):
+def close_document_verified(sw, model=None, fallback_title="", allow_hidden_referenced=False):
     """
     统一实证关窗助手：优先使用实时 GetTitle/GetPathName 关闭，并通过 GetDocuments() 回证。
+
+    参数:
+        allow_hidden_referenced: 为 True 时，若文档仍出现在 GetDocuments() 但其 Visible
+            严格为 False（仅作为装配体隐藏子引用驻留内存），判定独立窗口已关闭。
 
     返回:
         dict: {"attempted": bool, "closed": bool, "verified": bool, "title_used": str}
@@ -2879,24 +2883,33 @@ def close_document_verified(sw, model=None, fallback_title=""):
 
     live_path_norm = _canonical_doc_path(live_path)[0] if live_path else None
 
-    def _is_still_open(docs_seq):
+    def _find_open_doc(docs_seq):
         for d in docs_seq:
             if model is not None and d is model:
-                return True
+                return d
             dt_raw = get_com_member(d, "GetTitle", default=None)
             dt = dt_raw.strip() if isinstance(dt_raw, str) and dt_raw.strip() else ""
             dp_raw = get_com_member(d, "GetPathName", default=None)
             dp = dp_raw.strip() if isinstance(dp_raw, str) and dp_raw.strip() else ""
             if live_path_norm and dp and _canonical_doc_path(dp)[0] == live_path_norm:
-                return True
+                return d
             if live_title and dt and dt.lower() == live_title.lower():
-                return True
+                return d
             if not live_title and primary_title and dt and dt.lower() == primary_title.lower():
-                return True
-        return False
+                return d
+        return None
 
-    if not _is_still_open(docs):
+    matched_doc = _find_open_doc(docs)
+    if matched_doc is None:
         return {"attempted": True, "closed": True, "verified": True, "title_used": title_used}
+    if allow_hidden_referenced and get_com_member(matched_doc, "Visible", default=None) is False:
+        return {
+            "attempted": True,
+            "closed": True,
+            "verified": True,
+            "hidden_referenced": True,
+            "title_used": title_used,
+        }
 
     candidates = []
     if live_path:
@@ -2911,8 +2924,17 @@ def close_document_verified(sw, model=None, fallback_title=""):
         docs_after = get_com_member(sw, "GetDocuments", default=None)
         if docs_after is None or not isinstance(docs_after, (list, tuple)):
             return {"attempted": True, "closed": True, "verified": False, "title_used": cand}
-        if not _is_still_open(docs_after):
+        matched_after = _find_open_doc(docs_after)
+        if matched_after is None:
             return {"attempted": True, "closed": True, "verified": True, "title_used": cand}
+        if allow_hidden_referenced and get_com_member(matched_after, "Visible", default=None) is False:
+            return {
+                "attempted": True,
+                "closed": True,
+                "verified": True,
+                "hidden_referenced": True,
+                "title_used": cand,
+            }
 
     return {"attempted": True, "closed": False, "verified": False, "title_used": title_used}
 

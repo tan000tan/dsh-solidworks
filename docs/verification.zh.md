@@ -23,7 +23,7 @@
 | L2 MCP 服务（握手、工具列表、Schema、错误处理） | PASS | §3，`npm run test:all` |
 | L3 DSH 宿主（bundle 加载、工具发布、只读门禁） | 加载与门禁 PASS；GUI 审批未走 | §3，`tests/cordis_activation_test.mjs`、`tests/r5-…` |
 | L4 真实 SolidWorks | v0.3.2 全量基线：71/71 个工具都被触达（**33 个 `verified`（其中 7 个只是 partial）**、13 个 `failed`、24 个 `blocked`、1 个 `known-limitation`、14 条缺陷）；v0.5.0 定向复测：D-01、D-02、D-03a/D-03b、D-04、D-05、D-06、D-07、D-08、D-10、D-11、D-12 在 SW 2026 SP4.1 实机 PASS；D-09、D-13、`solidworks_revolve` 延后至 v0.5.0 | §4、§4.4 |
-| 离线自动化套件 | PASS —— 20 个顶层套件，221 项断言；58 个 Python 套件，459 个用例 | §3 |
+| 离线自动化套件 | PASS —— 20 个顶层套件，221 项断言；58 个 Python 套件，465 个用例 | §3 |
 | Other SolidWorks versions (unverified) | **未验证** | §5 |
 
 ## 2. L1 —— 环境
@@ -67,7 +67,7 @@
 `phase3_productization_test.js`、`release-swarm`），以及一个聚合套件（`python-all`），
 它负责跑下面的 Python 套件。
 
-Python 套件（`scripts/run_all_python_tests.py`）：**58 个套件、459 个 unittest 用例、
+Python 套件（`scripts/run_all_python_tests.py`）：**58 个套件、465 个 unittest 用例、
 0 skipped、0 failed**。它们覆盖 vendored 引擎的纯逻辑路径、路径安全、job 状态机、尺寸链路、
 工具注册表完整性（`tests/tool_registry_integrity_test.py`，装饰器绑错函数就会失败）、v0.3.3 缺陷回归守卫（`tests/v033_remediation_test.py`）以及
 fake-COM 层。这里通过只意味着 *Python 代码按规格对假对象工作*，不构成对 SolidWorks 的证据。

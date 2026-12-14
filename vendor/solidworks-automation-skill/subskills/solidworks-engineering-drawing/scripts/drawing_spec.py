@@ -57,7 +57,13 @@ def _schema_issues(spec: Mapping[str, Any]) -> list[dict[str, str]]:
         issues = []
         for error in sorted(validator.iter_errors(spec), key=lambda item: tuple(str(part) for part in item.absolute_path)):
             path = ".".join(str(part) for part in error.absolute_path)
-            issues.append(_issue("DRAWING_SPEC_SCHEMA_INVALID", error.message, path=path))
+            if path == "modelSizeMm" or path.startswith("modelSizeMm."):
+                code = "DRAWING_MODEL_SIZE_INVALID"
+            elif error.validator == "required" and "modelSizeMm" in str(error.message):
+                code = "DRAWING_MODEL_SIZE_MISSING"
+            else:
+                code = "DRAWING_SPEC_SCHEMA_INVALID"
+            issues.append(_issue(code, error.message, path=path))
         return issues
     except (OSError, json.JSONDecodeError) as exc:
         return [_issue("DRAWING_SPEC_SCHEMA_INVALID", f"无法读取 DrawingSpec Schema: {exc}")]

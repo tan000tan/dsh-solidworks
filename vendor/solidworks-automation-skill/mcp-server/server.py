@@ -4861,13 +4861,20 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                     doc_title = str(created_doc_info.get("title") or "")
                     try:
                         sw_app, active_doc = _active_model_required()
+                        close_target = target_model if target_model is not None else active_doc
                         if not doc_title and active_doc is not None and callable(getattr(active_doc, "GetTitle", None)):
                             doc_title = str(active_doc.GetTitle() or "")
-                        if sw_app is not None and doc_title and callable(getattr(sw_app, "CloseDoc", None)):
-                            sw_app.CloseDoc(doc_title)
-                            if isinstance(exec_dict, dict):
-                                exec_dict["rollback_occurred"] = True
-                            return
+                        if sw_app is not None and (close_target is not None or doc_title):
+                            from scripts.sw_connect import close_document_verified
+                            close_res = close_document_verified(
+                                sw_app,
+                                model=close_target,
+                                fallback_title=doc_title,
+                            )
+                            if close_res.get("attempted"):
+                                if isinstance(exec_dict, dict):
+                                    exec_dict["rollback_occurred"] = True
+                                return
                     except Exception:
                         pass
                 created_features = list((exec_dict or {}).get("created_features") or [])
@@ -4910,14 +4917,14 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
             )
 
             out = result.to_dict()
-            if params.verification_spec:
+            if params.verification_spec is not None:
                 from scripts.sw_self_heal import verify_cad_spec
                 spec_ver = verify_cad_spec(out, params.verification_spec)
                 out["spec_verification"] = spec_ver
                 if not spec_ver.get("passed"):
                     out["status"] = "verification_failed"
 
-            spec_passed = (not params.verification_spec) or bool((out.get("spec_verification") or {}).get("passed"))
+            spec_passed = (params.verification_spec is None) or bool((out.get("spec_verification") or {}).get("passed"))
             if out.get("success") and spec_passed:
                 target_model = getattr(executor, "last_model_doc", None)
                 if target_model is None and (defer_save or review_dir):
@@ -8249,7 +8256,7 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
             }
 
         sw, _active = _backend_connect(wait_seconds=1, visible=True)
-        from scripts.sw_connect import register_owned_document
+        from scripts.sw_connect import close_document_verified, register_owned_document
 
         def _is_doc_already_open(target_path: str) -> bool:
             try:
@@ -8266,16 +8273,22 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
             source_model = open_document(sw, str(source_path), read_only=True, silent=True, raise_on_error=True)
             source_opened_by_us = (source_model is not None) and (not was_source_open)
             drawing_model = new_document(sw, "drawing")
+            if drawing_model is not None:
+                register_owned_document(drawing_model)
             generation = drawing_generate_from_spec(
                 drawing_model,
                 spec,
                 str(source_path),
                 template_candidates=spec.get("templateCandidates"),
             )
+            if drawing_model is not None:
+                register_owned_document(drawing_model)
             if generation.get("status") in {"blocked", "failed"}:
                 return generation
             if not save_document(drawing_model, str(drawing_path)):
                 raise RuntimeError(f"工程图保存失败: {drawing_path}")
+            if drawing_model is not None:
+                register_owned_document(drawing_model)
 
             pdf_ok = drawing_export_sheet_to_pdf(drawing_model, str(pdf_path), sw_app=sw)
             previews = drawing_save_review_previews(
@@ -8312,7 +8325,10 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
         finally:
             if drawing_model is not None:
                 try:
-                    close_document(sw, drawing_model, force_discard=True)
+                    register_owned_document(drawing_model)
+                    closed_ok = close_document(sw, drawing_model, force_discard=True)
+                    if not closed_ok:
+                        close_document_verified(sw, model=drawing_model)
                 except Exception as exc:
                     cleanup_errors.append(f"drawing_model: {exc}")
             if source_model is not None and source_opened_by_us:

@@ -96,19 +96,44 @@ def describe_edge(edge, index=0):
         "edge": edge,
     }
 
+    geom = {}
+    try:
+        try:
+            from .sw_brep import _extract_edge_geometry
+        except ImportError:
+            from sw_brep import _extract_edge_geometry
+        geom = _extract_edge_geometry(edge) or {}
+    except Exception:
+        geom = {}
+
     curve_params = None
     try:
         curve = get_com_member(edge, "GetCurve")
         curve_params = list(get_com_member(edge, "GetCurveParams2") or [])
-        descriptor["is_line"] = bool(_safe(curve, "IsLine"))
-        descriptor["is_circle"] = bool(_safe(curve, "IsCircle"))
+        is_line_val = _safe(curve, "IsLine")
+        is_circle_val = _safe(curve, "IsCircle")
+        descriptor["is_line"] = bool(is_line_val) if is_line_val is not None else False
+        descriptor["is_circle"] = bool(is_circle_val) if is_circle_val is not None else geom.get("is_circle")
     except Exception as exc:
         descriptor["errors"].append(f"读取曲线类型失败: {exc}")
+        if geom.get("is_circle") is not None:
+            descriptor["is_circle"] = geom.get("is_circle")
 
+    if geom.get("diameter_mm") is not None and descriptor["is_circle"]:
+        descriptor["diameter_mm"] = geom["diameter_mm"]
+
+    direct_len_ok = False
     try:
-        descriptor["length_mm"] = round(float(_safe(edge, "GetLength")) * _MM_PER_M, 6)
+        raw_len = _safe(edge, "GetLength")
+        if raw_len is not None:
+            descriptor["length_mm"] = round(float(raw_len) * _MM_PER_M, 6)
+            direct_len_ok = True
     except Exception as exc:
-        descriptor["errors"].append(f"读取边长失败: {exc}")
+        if geom.get("length_mm") is None:
+            descriptor["errors"].append(f"读取边长失败: {exc}")
+
+    if not direct_len_ok and geom.get("length_mm") is not None:
+        descriptor["length_mm"] = geom["length_mm"]
 
     # 中点优先用边的起止顶点（IEdge::GetStartVertex/GetEndVertex），
     # 这是不受曲线参数排列差异影响的方式。
@@ -132,27 +157,25 @@ def describe_edge(edge, index=0):
                     math.sqrt(sum((end_mm[axis] - start_mm[axis]) ** 2 for axis in range(3))),
                     6,
                 )
+        elif not direct_len_ok:
+            # 非闭合圆弧在无 GetLength/GetLength3 时不以起止弦长冒充弧长
+            gap_mm = math.sqrt(sum((end_mm[axis] - start_mm[axis]) ** 2 for axis in range(3)))
+            if gap_mm >= 1e-4:
+                curve_l3 = None
+                try:
+                    curve_obj = get_com_member(edge, "GetCurve")
+                    end_params = get_com_member(curve_obj, "GetEndParams") if curve_obj is not None else None
+                    if isinstance(end_params, (list, tuple)) and len(end_params) >= 2:
+                        curve_l3 = _safe(curve_obj, "GetLength3", float(end_params[0]), float(end_params[1]))
+                except Exception:
+                    curve_l3 = None
+                if curve_l3 is None:
+                    descriptor["length_mm"] = None
 
-    # 曲线参数仅用于圆边直径/直线方向兜底；不同版本排列不同，因此做长度合法性校验：
-    # 换算后的直径必须为正且与边长同量级，否则视为解析失败而不写脏数据。
-    if curve_params and len(curve_params) >= 7:
-        if descriptor["is_circle"]:
-            candidate = abs(float(curve_params[6])) * 2.0 * _MM_PER_M
-            length = descriptor.get("length_mm")
-            is_closed_circle = (
-                not (start_mm and end_mm and len(start_mm) >= 3 and len(end_mm) >= 3)
-                or math.sqrt(sum((end_mm[axis] - start_mm[axis]) ** 2 for axis in range(3))) < 1e-4
-            )
-            if length is None and 0.0 < candidate <= 1e7:
-                descriptor["diameter_mm"] = round(candidate, 6)
-                if is_closed_circle:
-                    descriptor["length_mm"] = round(math.pi * candidate, 6)
-            elif length is not None and 0.0 < candidate <= max(length, 1e-6) * 4.0 + 1e-6:
-                descriptor["diameter_mm"] = round(candidate, 6)
-        elif descriptor["direction"] is None:
-            descriptor["direction"] = _normalize(
-                [float(curve_params[3 + axis]) for axis in range(3)]
-            )
+    if not descriptor["is_circle"] and descriptor["direction"] is None and curve_params and len(curve_params) >= 7:
+        descriptor["direction"] = _normalize(
+            [float(curve_params[3 + axis]) for axis in range(3)]
+        )
 
     return descriptor
 

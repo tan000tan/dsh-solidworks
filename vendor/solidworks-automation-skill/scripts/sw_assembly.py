@@ -9,11 +9,11 @@ import os
 
 try:
     from .sw_preflight import import_com_dependencies
-    from .sw_connect import open_document, safe_get_com_member
+    from .sw_connect import get_com_member, open_document, safe_get_com_member
     from .sw_compat import safe_add_mate
 except ImportError:
     from sw_preflight import import_com_dependencies
-    from sw_connect import open_document, safe_get_com_member
+    from sw_connect import get_com_member, open_document, safe_get_com_member
     try:
         from sw_compat import safe_add_mate
     except ImportError:
@@ -730,30 +730,81 @@ def build_transform_data_x(tx, ty, tz, angle_rad=0.0):
     )
 
 
-def apply_component_transform_x(component, tx, ty, tz, angle_rad=0.0):
+def _to_com_double_array(data):
+    """@brief 将 16 元变换矩阵转换为 COM VT_ARRAY|VT_R8 VARIANT，离线环境回退为 float 列表。"""
+    values = [float(v) for v in data]
+    if VARIANT is not None and pythoncom is not None:
+        try:
+            return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, values)
+        except Exception:
+            pass
+    return values
+
+
+def apply_component_transform_x(component, tx, ty, tz, angle_rad=0.0, sw=None):
     """
-    @brief 基于组件现有 Transform2 修改位姿并触发装配求解。
+    @brief 创建或修改组件 MathTransform 并触发装配求解，随后回读校验位姿。
     @param component IComponent2 对象。
     @param tx X 平移，单位米。
     @param ty Y 平移，单位米。
     @param tz Z 平移，单位米。
     @param angle_rad 绕 X 轴旋转角，单位弧度。
-    @return True 表示 SetTransformAndSolve2 或 Transform2 赋值成功。
+    @param sw 可选 ISldWorks 对象，优先通过 GetMathUtility().CreateTransform 构造新变换。
+    @return True 表示写入且回读校验通过；超差或写入失败返回 False。
     """
-    transform = component.Transform2
+    data = build_transform_data_x(tx, ty, tz, angle_rad)
+    arr_data = _to_com_double_array(data)
+
+    transform = None
+    if sw is not None:
+        math_util = get_com_member(sw, "GetMathUtility", default=None)
+        if math_util is not None:
+            try:
+                transform = math_util.CreateTransform(arr_data)
+            except Exception:
+                transform = None
+
     if transform is None:
-        raise RuntimeError("组件没有可用 Transform2")
-    transform.ArrayData = build_transform_data_x(tx, ty, tz, angle_rad)
+        transform = component.Transform2
+        if transform is None:
+            raise RuntimeError("组件没有可用 Transform2")
+        transform.ArrayData = arr_data
+
+    applied = False
     try:
         if component.SetTransformAndSolve2(transform):
-            return True
+            applied = True
     except Exception:
         pass
-    try:
-        component.Transform2 = transform
-        return True
-    except Exception:
-        return False
+    if not applied:
+        try:
+            component.Transform2 = transform
+            applied = True
+        except Exception:
+            return False
+
+    # 回读校验（兼容 MagicMock：仅当 ArrayData 为真实序列且长度 >= 12 时校验数值）
+    readback = getattr(getattr(component, "Transform2", None), "ArrayData", None)
+    if isinstance(readback, (list, tuple)) and len(readback) >= 12:
+        try:
+            rb_tx = float(readback[9])
+            rb_ty = float(readback[10])
+            rb_tz = float(readback[11])
+            rb_r4 = float(readback[4])
+            rb_r7 = float(readback[7])
+            exp_c = math.cos(angle_rad)
+            exp_s = math.sin(angle_rad)
+            if (
+                abs(rb_tx - float(tx)) > 1e-4
+                or abs(rb_ty - float(ty)) > 1e-4
+                or abs(rb_tz - float(tz)) > 1e-4
+                or abs(rb_r4 - exp_c) > 1e-3
+                or abs(rb_r7 - exp_s) > 1e-3
+            ):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def iter_feature_tree(model, include_subfeatures=True):

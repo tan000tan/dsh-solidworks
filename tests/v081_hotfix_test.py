@@ -1339,5 +1339,371 @@ class TestBatch2M0ToM4Hotfix(unittest.TestCase):
             self.assertIn("outside allowed roots", payload.get("message", ""))
 
 
+class TestBatch3R2ResidualFixes(unittest.TestCase):
+    """Batch 3 (NF-1/2/4/5/6/7/8/9) 红队 R2 剩余项回归测试。"""
+
+    def test_nf1_apply_component_transform_x_math_util_and_readback(self):
+        import math
+        import sw_assembly
+
+        # 1. 优先使用 GetMathUtility().CreateTransform 并回读校验通过
+        created_xform = mock.MagicMock()
+        math_util = mock.MagicMock()
+        math_util.CreateTransform.return_value = created_xform
+        fake_sw = mock.MagicMock()
+        fake_sw.GetMathUtility.return_value = math_util
+
+        angle = math.radians(30.0)
+        expected_arr = list(sw_assembly.build_transform_data_x(0.1, 0.2, 0.3, angle))
+        comp_ok = mock.MagicMock()
+        comp_ok.SetTransformAndSolve2.return_value = True
+        comp_ok.Transform2.ArrayData = expected_arr
+
+        self.assertTrue(
+            sw_assembly.apply_component_transform_x(comp_ok, 0.1, 0.2, 0.3, angle_rad=angle, sw=fake_sw)
+        )
+        math_util.CreateTransform.assert_called_once()
+        comp_ok.SetTransformAndSolve2.assert_called_once_with(created_xform)
+
+        # 2. 回读显示平移被重置回原点 -> 严格返回 False
+        comp_reset = mock.MagicMock()
+        comp_reset.SetTransformAndSolve2.return_value = True
+        comp_reset.Transform2.ArrayData = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        self.assertFalse(
+            sw_assembly.apply_component_transform_x(comp_reset, 0.1, 0.2, 0.3, angle_rad=angle, sw=fake_sw)
+        )
+
+        # 3. MagicMock 回读不误伤
+        comp_mock = mock.MagicMock()
+        comp_mock.SetTransformAndSolve2.return_value = True
+        self.assertTrue(
+            sw_assembly.apply_component_transform_x(comp_mock, 0.1, 0.2, 0.3, angle_rad=angle, sw=fake_sw)
+        )
+
+    def test_nf4_drawing_rename_ownership_sync_and_finally_cleanup(self):
+        import server
+        import sw_connect
+
+        server._load_automation_modules()
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b3_nf4_") as td:
+            td_path = Path(td)
+            source_part = td_path / "u2_base.SLDPRT"
+            source_part.write_text("dummy", encoding="utf-8")
+            out_dir = td_path / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            spec_path = td_path / "spec.json"
+            spec_obj = {
+                "schemaVersion": "1.0",
+                "sourceModel": str(source_part),
+                "documentType": "part",
+                "standard": "GB_T",
+                "projection": "first_angle",
+                "paperSize": "A3",
+                "modelSizeMm": [100, 60, 20],
+                "views": {"front": {}},
+                "outputs": {"slddrw": True, "pdf": True, "report": True},
+            }
+            spec_path.write_text(json.dumps(spec_obj), encoding="utf-8")
+
+            class _FakeDoc:
+                def __init__(self, title):
+                    self._title = title
+                def GetTitle(self):
+                    return self._title
+                def GetPathName(self):
+                    return ""
+
+            drawing_doc = _FakeDoc("工程图2 - 图纸1")
+            source_doc = _FakeDoc("u2_base.SLDPRT")
+            fake_sw = mock.MagicMock()
+            fake_sw.GetOpenDocumentByName.return_value = None
+            closed_titles = []
+
+            def _fake_generate(drw_model, *_a, **_kw):
+                # 模拟 SolidWorks 插入视图后工程图标题发生重命名
+                drw_model._title = "u2_base - 图纸1"
+                return {"status": "pass", "structure": {}}
+
+            def _fake_save(doc, target):
+                if not sw_connect.is_document_owned(doc):
+                    raise RuntimeError("DEF-SEC-01: unowned document")
+                Path(target).write_text("slddrw", encoding="utf-8")
+                return True
+
+            def _fake_close(_sw, doc, **_kw):
+                if not sw_connect.is_document_owned(doc):
+                    raise RuntimeError("DEF-SEC-01: unowned document on close")
+                closed_titles.append(doc.GetTitle())
+                return True
+
+            with (
+                mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": str(td_path), "DSH_OWNED_LEDGER_PATH": str(td_path / "ledger.json")}),
+                mock.patch.object(server, "_load_automation_modules", lambda: None),
+                mock.patch.object(server, "_backend_connect", lambda **_kw: (fake_sw, None), create=True),
+                mock.patch.object(server, "open_document", lambda *_a, **_kw: source_doc, create=True),
+                mock.patch.object(server, "new_document", lambda *_a, **_kw: drawing_doc, create=True),
+                mock.patch.object(server, "save_document", _fake_save, create=True),
+                mock.patch.object(sw_connect, "close_document", _fake_close),
+                mock.patch.object(server, "close_document", _fake_close, create=True),
+                mock.patch("scripts.sw_drawing.validate_generic_drawing_generation", return_value={"status": "pass"}),
+                mock.patch.object(server, "drawing_validate_spec", lambda _p: {"status": "pass", "spec": spec_obj}, create=True),
+                mock.patch.object(server, "drawing_generate_from_spec", _fake_generate, create=True),
+                mock.patch.object(server, "drawing_export_sheet_to_pdf", lambda *_a, **_kw: True, create=True),
+                mock.patch.object(server, "drawing_save_review_previews", lambda *_a, **_kw: [], create=True),
+                mock.patch.object(server, "drawing_review_artifacts", lambda *_a, **_kw: {"status": "pass", "manual_review_required": False}, create=True),
+                mock.patch.object(server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)),
+            ):
+                raw = server.solidworks_generate_drawing(server.SolidWorksGenerateDrawingInput(
+                    spec_path=str(spec_path),
+                    output_dir=str(out_dir),
+                    drawing_filename="u2_base.SLDDRW",
+                    overwrite=True,
+                ))
+                payload = json.loads(raw)
+                self.assertEqual(payload["status"], "pass")
+                self.assertIn("u2_base - 图纸1", closed_titles)
+
+                # 失败早退时，finally 同样先登记再干净关窗
+                closed_titles.clear()
+                drawing_doc_fail = _FakeDoc("工程图3 - 图纸1")
+                def _fake_generate_fail(drw_model, *_a, **_kw):
+                    drw_model._title = "u2_base_fail - 图纸1"
+                    return {"status": "blocked", "error_code": "SIMULATED_FAIL"}
+
+                with (
+                    mock.patch.object(server, "new_document", lambda *_a, **_kw: drawing_doc_fail, create=True),
+                    mock.patch.object(server, "drawing_generate_from_spec", _fake_generate_fail, create=True),
+                ):
+                    raw_fail = server.solidworks_generate_drawing(server.SolidWorksGenerateDrawingInput(
+                        spec_path=str(spec_path),
+                        output_dir=str(out_dir),
+                        drawing_filename="u2_base.SLDDRW",
+                        overwrite=True,
+                    ))
+                    payload_fail = json.loads(raw_fail)
+                    self.assertEqual(payload_fail["status"], "blocked")
+                    self.assertIn("u2_base_fail - 图纸1", closed_titles)
+
+    def test_nf6_inspect_bmp_preview_decouples_white_and_black_thresholds(self):
+        import sw_review
+
+        def _write_24bit_bmp(path: Path, pixels_bgr):
+            h = len(pixels_bgr)
+            w = len(pixels_bgr[0])
+            row_stride = ((w * 24 + 31) // 32) * 4
+            pad = b"\x00" * (row_stride - w * 3)
+            rows = []
+            for row in reversed(pixels_bgr):
+                rows.append(b"".join(bytes((b, g, r)) for (b, g, r) in row) + pad)
+            pixel_bytes = b"".join(rows)
+            file_size = 54 + len(pixel_bytes)
+            header = (
+                b"BM"
+                + file_size.to_bytes(4, "little")
+                + (0).to_bytes(4, "little")
+                + (54).to_bytes(4, "little")
+                + (40).to_bytes(4, "little")
+                + w.to_bytes(4, "little")
+                + h.to_bytes(4, "little", signed=True)
+                + (1).to_bytes(2, "little")
+                + (24).to_bytes(2, "little")
+                + (0).to_bytes(4, "little")
+                + len(pixel_bytes).to_bytes(4, "little")
+                + (2835).to_bytes(4, "little") * 2
+                + (0).to_bytes(8, "little")
+            )
+            path.write_bytes(header + pixel_bytes)
+
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b3_nf6_") as td:
+            # 1. 浅灰背景 (206,206,206) + 少量暗色模型轮廓线条与渐变阴影 -> dark_pixel_ratio>0.97 但 likely_blank=False
+            grid = [[(206, 206, 206) for _ in range(20)] for _ in range(20)]
+            for idx in range(10):
+                grid[10][idx] = (20 + idx * 10, 20 + idx * 10, 20 + idx * 10)
+            bmp_gray = Path(td) / "model_gray_bg.bmp"
+            _write_24bit_bmp(bmp_gray, grid)
+
+            # 2. 全黑 (0,0,0) BMP -> true_dark_pixel_ratio == 1.0 且 likely_blank=True
+            bmp_black = Path(td) / "all_black.bmp"
+            _write_24bit_bmp(bmp_black, [[(0, 0, 0) for _ in range(10)] for _ in range(10)])
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}):
+                gray_info = sw_review.inspect_bmp_preview(str(bmp_gray))
+                black_info = sw_review.inspect_bmp_preview(str(bmp_black))
+
+            self.assertGreater(gray_info["dark_pixel_ratio"], 0.97)
+            self.assertLess(gray_info["true_dark_pixel_ratio"], 0.1)
+            self.assertFalse(gray_info["likely_blank"])
+
+            self.assertEqual(black_info["true_dark_pixel_ratio"], 1.0)
+            self.assertTrue(black_info["likely_blank"])
+
+    def test_nf5_empty_spec_gate_and_inline_close_hidden_referenced(self):
+        import server
+        import sw_connect
+
+        # 1. 非自愈 solidworks_execute_feature_graph 传入 verification_spec={} -> verification_failed 且不落盘
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b3_nf5_") as td:
+            out_p = str(Path(td) / "empty_spec.SLDPRT")
+            sw_mock = mock.MagicMock()
+            doc_mock = mock.MagicMock()
+            doc_mock.GetTitle.return_value = "EmptySpecDoc.SLDPRT"
+            exec_mock = mock.MagicMock()
+            exec_mock._sw_app = sw_mock
+            exec_mock.last_model_doc = doc_mock
+            res_obj = mock.MagicMock()
+            res_obj.to_dict.return_value = {
+                "success": True,
+                "status": "COMPLETED",
+                "created_document": {"title": "EmptySpecDoc.SLDPRT", "is_newly_created": True},
+                "mass_properties": {"volume_mm3": 100.0},
+                "created_features": ["Boss1"],
+                "succeeded_nodes": ["boss1"],
+            }
+            exec_mock.execute.return_value = res_obj
+
+            save_mock = mock.MagicMock(return_value=True)
+            with (
+                mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}),
+                mock.patch("scripts.cad_graph_executor.CADGraphExecutor", return_value=exec_mock),
+                mock.patch("scripts.sw_connect.save_document", save_mock),
+                mock.patch.object(server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)),
+            ):
+                inp = server.FeatureGraphExecuteInput(
+                    graph={"nodes": {}},
+                    output_path=out_p,
+                    self_heal=False,
+                    close_on_finish=True,
+                    verification_spec={},
+                )
+                payload = json.loads(server.solidworks_execute_feature_graph(inp))
+
+            self.assertEqual(payload["status"], "verification_failed")
+            self.assertEqual(payload["spec_verification"]["failed_assertions"][0]["code"], "NO_ASSERTIONS_EXECUTED")
+            save_mock.assert_not_called()
+
+        # 2. close_document_verified(..., allow_hidden_referenced=True)
+        hidden_doc = mock.MagicMock()
+        hidden_doc.GetTitle.return_value = "SubPart.SLDPRT"
+        hidden_doc.GetPathName.return_value = "C:/asm/SubPart.SLDPRT"
+        hidden_doc.Visible = False
+        sw_hidden = mock.MagicMock()
+        sw_hidden.GetDocuments.return_value = [hidden_doc]
+        res_hidden = sw_connect.close_document_verified(sw_hidden, model=hidden_doc, allow_hidden_referenced=True)
+        self.assertTrue(res_hidden["closed"])
+        self.assertTrue(res_hidden["verified"])
+        self.assertTrue(res_hidden.get("hidden_referenced"))
+
+        visible_doc = mock.MagicMock()
+        visible_doc.GetTitle.return_value = "OpenPart.SLDPRT"
+        visible_doc.GetPathName.return_value = "C:/asm/OpenPart.SLDPRT"
+        visible_doc.Visible = True
+        sw_visible = mock.MagicMock()
+        sw_visible.GetDocuments.return_value = [visible_doc]
+        res_visible = sw_connect.close_document_verified(sw_visible, model=visible_doc, allow_hidden_referenced=True)
+        self.assertFalse(res_visible["closed"])
+
+    def test_nf7_describe_edge_4_level_fallback_and_no_garbage_diameter(self):
+        import math
+        import sw_edge_select
+
+        # 1. GetLength 返回 None，GetCurve().GetLength3() 返回 0.05 -> length_mm == 50.0, errors == []
+        curve = mock.MagicMock()
+        curve.IsLine.return_value = True
+        curve.IsCircle.return_value = False
+        curve.GetEndParams.return_value = [0.0, 0.05]
+        curve.GetLength3.return_value = 0.05
+        v1 = mock.MagicMock()
+        v1.GetPoint.return_value = [0.0, 0.0, 0.0]
+        v2 = mock.MagicMock()
+        v2.GetPoint.return_value = [0.05, 0.0, 0.0]
+        edge = mock.MagicMock()
+        edge.GetLength.return_value = None
+        edge.GetCurve.return_value = curve
+        edge.GetCurveParams2.return_value = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5]
+        edge.GetStartVertex.return_value = v1
+        edge.GetEndVertex.return_value = v2
+
+        desc_line = sw_edge_select.describe_edge(edge, 0)
+        self.assertAlmostEqual(desc_line["length_mm"], 50.0, places=4)
+        self.assertEqual(desc_line["errors"], [])
+        self.assertIsNone(desc_line["diameter_mm"])
+
+        # 2. 闭合圆通过 CircleParams 恢复 diameter_mm 与 length_mm，无 errors
+        c_curve = mock.MagicMock()
+        c_curve.IsLine.return_value = False
+        c_curve.IsCircle.return_value = True
+        c_curve.CircleParams = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01]
+        cv1 = mock.MagicMock()
+        cv1.GetPoint.return_value = [0.01, 0.0, 0.0]
+        cv2 = mock.MagicMock()
+        cv2.GetPoint.return_value = [0.01, 0.0, 0.0]
+        c_edge = mock.MagicMock()
+        c_edge.GetLength.return_value = None
+        c_edge.GetCurve.return_value = c_curve
+        c_edge.GetCurveParams2.return_value = []
+        c_edge.GetStartVertex.return_value = cv1
+        c_edge.GetEndVertex.return_value = cv2
+
+        desc_circle = sw_edge_select.describe_edge(c_edge, 1)
+        self.assertAlmostEqual(desc_circle["diameter_mm"], 20.0, places=4)
+        self.assertAlmostEqual(desc_circle["length_mm"], math.pi * 20.0, places=3)
+        self.assertEqual(desc_circle["errors"], [])
+
+    def test_nf8_nf9_extrude_depth_mm_and_drawing_model_size_invalid(self):
+        import server
+        import cad_graph_executor
+
+        # 1. NF-8: EXTRUDE_BOSS / EXTRUDE_CUT 支持 depth_mm=25 -> 0.025m
+        ex = cad_graph_executor.CADGraphExecutor(sw_app=mock.MagicMock())
+        fake_model = mock.MagicMock()
+        fake_feat = mock.MagicMock()
+        fake_feat.Name = "Feat1"
+        boss_node = cad_graph_executor.FeatureNode(
+            id="boss1",
+            type=cad_graph_executor.FeatureType.EXTRUDE_BOSS,
+            name="Boss1",
+            depends_on=["sk1"],
+            parameters={"sketch_name": "Sketch1", "depth_mm": 25},
+        )
+        cut_node = cad_graph_executor.FeatureNode(
+            id="cut1",
+            type=cad_graph_executor.FeatureType.EXTRUDE_CUT,
+            name="Cut1",
+            depends_on=["sk1"],
+            parameters={"sketch_name": "Sketch1", "depth_mm": 25},
+        )
+        with (
+            mock.patch.object(cad_graph_executor, "extrude_boss", return_value=fake_feat) as m_boss,
+            mock.patch.object(cad_graph_executor, "extrude_cut", return_value=fake_feat) as m_cut,
+        ):
+            ex._dispatch_feature(fake_model, boss_node, {"sk1": "Sketch1"})
+            ex._dispatch_feature(fake_model, cut_node, {"sk1": "Sketch1"})
+            self.assertAlmostEqual(m_boss.call_args[0][2], 0.025, places=6)
+            self.assertAlmostEqual(m_cut.call_args[0][2], 0.025, places=6)
+
+        # 2. NF-9: 对象型 modelSizeMm 经 drawing_validate_spec 返回 DRAWING_MODEL_SIZE_INVALID
+        server._load_automation_modules()
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b3_nf9_") as td:
+            spec_p = Path(td) / "bad_size_spec.json"
+            spec_p.write_text(
+                json.dumps({
+                    "schemaVersion": "1.0",
+                    "sourceModel": str(Path(td) / "part.SLDPRT"),
+                    "documentType": "part",
+                    "standard": "GB_T",
+                    "projection": "first_angle",
+                    "paperSize": "A3",
+                    "modelSizeMm": {"x": 80},
+                    "views": {"front": {}},
+                    "outputs": {"slddrw": True, "pdf": True, "report": True},
+                }),
+                encoding="utf-8",
+            )
+            res = server.drawing_validate_spec(str(spec_p))
+            self.assertEqual(res["status"], "blocked")
+            codes = [item.get("code") for item in res.get("issues", [])]
+            self.assertIn("DRAWING_MODEL_SIZE_INVALID", codes)
+
+
 if __name__ == "__main__":
     unittest.main()
