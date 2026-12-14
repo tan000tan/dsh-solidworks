@@ -300,8 +300,25 @@ class SelfHealingCadLoop:
                 err_msg = str(res.get("error") or "geometry_invalid")
             else:
                 err_msg = str((review_res or {}).get("error") or (review_res or {}).get("summary") or "visual_review_failed")
+            prev_meta_len = 0
+            if isinstance(params, dict):
+                prev_meta = params.get("metadata")
+                if isinstance(prev_meta, dict) and isinstance(prev_meta.get("self_heal_adjustments"), list):
+                    prev_meta_len = len(prev_meta["self_heal_adjustments"])
             adjusted_params = adjust_fn(params, round_idx, err_msg)
-            entry["adjustment_applied"] = adjusted_params != params
+            adjustment_applied = adjusted_params != params
+            if isinstance(adjusted_params, dict):
+                adj_meta = adjusted_params.get("metadata")
+                if isinstance(adj_meta, dict):
+                    adj_list = adj_meta.get("self_heal_adjustments")
+                    if (
+                        isinstance(adj_list, list)
+                        and len(adj_list) > prev_meta_len
+                        and isinstance(adj_list[-1], dict)
+                        and isinstance(adj_list[-1].get("adjustment_applied"), bool)
+                    ):
+                        adjustment_applied = adj_list[-1]["adjustment_applied"]
+            entry["adjustment_applied"] = adjustment_applied
             entry["adjusted_params"] = copy.deepcopy(adjusted_params)
             params = adjusted_params
 

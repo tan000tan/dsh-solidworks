@@ -1016,13 +1016,17 @@ class TestBatch2M0ToM4Hotfix(unittest.TestCase):
         self.assertAlmostEqual(graph["edges"][2]["length_mm"], 50.0, places=3)
         self.assertEqual(graph["degraded_edge_count"], 0)
 
-        # 2. sw_part.fillet 返回 None 时经 EditRebuild3 + FeatureByPositionReverse(0) 成功回读
+        # 2. sw_part.fillet 返回 None 时经 EditRebuild3 + FeatureByPositionReverse(0) 成功回读（末尾由 Fillet1 变为 Fillet2）
         model_fillet = mock.MagicMock()
         model_fillet.SelectionManager.GetSelectedObjectCount2.return_value = 1
         model_fillet.FeatureManager.FeatureFillet.return_value = None
+        prev_feat = mock.MagicMock()
+        prev_feat.GetTypeName2.return_value = "Fillet"
+        prev_feat.Name = "Fillet1"
         recovered_feat = mock.MagicMock()
         recovered_feat.GetTypeName2.return_value = "Fillet"
-        model_fillet.FeatureByPositionReverse.return_value = recovered_feat
+        recovered_feat.Name = "Fillet2"
+        model_fillet.FeatureByPositionReverse.side_effect = [prev_feat, recovered_feat]
         feat_out = sw_part.fillet(model_fillet, 0.002)
         self.assertIs(feat_out, recovered_feat)
         model_fillet.EditRebuild3.assert_called_once()
@@ -1224,6 +1228,115 @@ class TestBatch2M0ToM4Hotfix(unittest.TestCase):
                 tpl_res = drawing_workflow.select_drawing_template([], paper_size="A3", require_gbt=True)
             self.assertEqual(tpl_res["status"], "pass")
             self.assertEqual(tpl_res["selected"], str(fake_tpl.resolve()))
+
+    def test_b2_p0_fillet_and_chamfer_tail_diff_rejects_existing_feature(self):
+        import sw_part
+
+        # 1. fillet 失败且末尾仍为旧 Fillet1 时必须严格返回 None
+        existing_fillet = mock.MagicMock()
+        existing_fillet.GetTypeName2.return_value = "Fillet"
+        existing_fillet.Name = "Fillet1"
+        model_fillet = mock.MagicMock()
+        model_fillet.SelectionManager.GetSelectedObjectCount2.return_value = 1
+        model_fillet.FeatureManager.FeatureFillet.return_value = None
+        model_fillet.FeatureByPositionReverse.side_effect = [existing_fillet, existing_fillet]
+        self.assertIsNone(sw_part.fillet(model_fillet, 0.003))
+        model_fillet.EditRebuild3.assert_called_once()
+
+        # 2. fillet 成功新建后末尾从 Fillet1 变为 Fillet2，正向回读仍成立
+        new_fillet = mock.MagicMock()
+        new_fillet.GetTypeName2.return_value = "Fillet"
+        new_fillet.Name = "Fillet2"
+        model_fillet_ok = mock.MagicMock()
+        model_fillet_ok.SelectionManager.GetSelectedObjectCount2.return_value = 1
+        model_fillet_ok.FeatureManager.FeatureFillet.return_value = None
+        model_fillet_ok.FeatureByPositionReverse.side_effect = [existing_fillet, new_fillet]
+        self.assertIs(sw_part.fillet(model_fillet_ok, 0.003), new_fillet)
+
+        # 3. chamfer 失败且末尾仍为旧 Chamfer1 时必须严格返回 None
+        existing_chamfer = mock.MagicMock()
+        existing_chamfer.GetTypeName2.return_value = "Chamfer"
+        existing_chamfer.Name = "Chamfer1"
+        model_chamfer = mock.MagicMock()
+        model_chamfer.SelectionManager.GetSelectedObjectCount2.return_value = 1
+        model_chamfer.FeatureManager.InsertFeatureChamfer.return_value = None
+        model_chamfer.FeatureByPositionReverse.side_effect = [existing_chamfer, existing_chamfer]
+        self.assertIsNone(sw_part.chamfer(model_chamfer, 0.002))
+        model_chamfer.EditRebuild3.assert_called_once()
+
+    def test_b2_p2_self_heal_adjustment_applied_false_for_equation_only_graph(self):
+        eq_expr = '"wall_t" * 0.5'
+        graph_eq = {
+            "nodes": [
+                {"id": "f1", "type": "fillet", "parameters": {"radius_m": eq_expr}},
+            ]
+        }
+        calls = {"n": 0}
+
+        def _exec_fn(p):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"ok": False, "volume_mm3": 0.0, "error": "fillet failed"}
+            return {"ok": True, "volume_mm3": 100.0}
+
+        loop = sw_self_heal.SelfHealingCadLoop(max_rounds=2)
+        heal_res = loop.run_with_healing(
+            initial_params=graph_eq,
+            execute_fn=_exec_fn,
+            rollback_fn=lambda: None,
+            adjust_fn=sw_self_heal.default_graph_adjust_fn,
+        )
+        self.assertEqual(heal_res["status"], "healed")
+        self.assertFalse(heal_res["history"][0]["adjustment_applied"])
+        self.assertEqual(
+            heal_res["history"][0]["adjusted_params"]["nodes"][0]["parameters"]["radius_m"],
+            eq_expr,
+        )
+
+    def test_b2_p2_drawing_template_candidates_sandbox_blocks_outside_roots(self):
+        import server
+
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b2_tpl_sec_") as td:
+            allowed_dir = Path(td) / "allowed"
+            out_dir = allowed_dir / "out"
+            allowed_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            source_part = allowed_dir / "part.SLDPRT"
+            source_part.write_text("dummy", encoding="utf-8")
+            spec_path = allowed_dir / "spec.json"
+            spec_obj = {
+                "schemaVersion": "1.0",
+                "sourceModel": str(source_part),
+                "documentType": "part",
+                "standard": "GB_T",
+                "projection": "first_angle",
+                "paperSize": "A3",
+                "modelSizeMm": [100, 60, 20],
+                "views": {"front": None, "top": None, "right": None},
+                "templateCandidates": [r"C:\Windows\System32\evil.slddrt"],
+                "outputs": {"slddrw": True, "pdf": True},
+            }
+            spec_path.write_text(json.dumps(spec_obj), encoding="utf-8")
+
+            server._load_automation_modules()
+            orig_validate = getattr(server, "drawing_validate_spec", None)
+            try:
+                server.drawing_validate_spec = lambda _p: {"status": "pass", "spec": spec_obj}
+                with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": str(allowed_dir)}):
+                    raw = server.solidworks_generate_drawing(server.SolidWorksGenerateDrawingInput(
+                        spec_path=str(spec_path),
+                        output_dir=str(out_dir),
+                        drawing_filename="out.slddrw",
+                    ))
+            finally:
+                if orig_validate is not None:
+                    server.drawing_validate_spec = orig_validate
+
+            payload = json.loads(raw)
+            self.assertEqual(payload.get("status"), "error")
+            self.assertEqual(payload.get("error_type"), "PermissionError")
+            self.assertIn("templateCandidates", payload.get("message", ""))
+            self.assertIn("outside allowed roots", payload.get("message", ""))
 
 
 if __name__ == "__main__":
