@@ -24,7 +24,7 @@ Verification levels used below: **L1** environment, **L2** MCP server, **L3** DS
 | L2 MCP server (handshake, tool list, schema, errors) | PASS | §3, `npm run test:all` |
 | L3 DSH host (bundle load, tool publication, read-only gate) | PASS for load and gating; GUI approval not exercised | §3, `tests/cordis_activation_test.mjs`, `tests/r5-…` |
 | L4 real SolidWorks | v0.3.2 full baseline: 71/71 tools reached (**33 `verified` (7 partial)**, 13 `failed`, 24 `blocked`, 1 `known-limitation`, 14 defects); v0.5.0 targeted re-test: D-01, D-02, D-03a/D-03b, D-04, D-05, D-06, D-07, D-08, D-10, D-11, D-12 PASS on SW 2026 SP4.1; D-09, D-13, `solidworks_revolve` deferred to v0.5.0 | §4, §4.4 |
-| Offline automated suites | PASS — 20 top-level suites, 215 assertions; 58 Python suites, 445 cases | §3 |
+| Offline automated suites | PASS — 20 top-level suites, 221 assertions; 58 Python suites, 446 cases | §3 |
 | Other SolidWorks versions (unverified) | **not verified** | §5 |
 
 ## 2. L1 — environment
@@ -51,17 +51,17 @@ Offline suites, no SolidWorks session required. Runner: `npm run test:all`
 
 | Suite | Assertions | What it covers |
 | :--- | ---: | :--- |
-| `tests/policy.test.js` | 34 | risk table, mode gating, approval binding, refusals |
+| `tests/policy.test.js` | 35 | risk table, mode gating, approval binding, refusals |
 | `tests/mcp.test.js` | 17 | MCP handshake, tool registration, schema shape |
 | `tests/schema.test.js` | 26 | input/output schema conformance for the registered tools |
 | `tests/package.test.js` | 12 | tarball contents, docs/product parity, path-leak and provenance guards |
 | `tests/audit.test.js` | 30 | audit log writing, redaction, failure modes |
-| `tests/host.test.js` | 43 | DSH host integration, config resolution, discovery |
+| `tests/host.test.js` | 48 | DSH host integration, config resolution, discovery |
 | `tests/crash.test.js` | 10 | crash and restart recovery paths |
 | `tests/audit_outcome.test.js` | 8 | audit records for accepted / refused / failed calls |
 | `tests/dsh_adapter_scripts.test.js` | 8 | profile patch merging (user keys preserved), bundle-mode guard, unregister scoping |
 
-Runner accounting: **Total **215 assertions** across 20 top-level suites** — 9 `*.test.js`
+Runner accounting: **Total **221 assertions** across 20 top-level suites** — 9 `*.test.js`
 suites above, 10 `*.mjs` suites (`approval_security_adversarial_test.mjs`,
 `cordis_activation_test.mjs`, `cordis_service_registration_test.mjs`,
 `d02_d12_d13_config_and_discovery_test.mjs`, `r1_r5_security_matrix_test.mjs`,

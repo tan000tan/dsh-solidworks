@@ -718,3 +718,41 @@ test('v0.8.1-M1: autoApproveHighInAllowedRoots enforces all 6 bounded sandbox co
     fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+test('v0.8.1-P1: strict boolean autoApproveHighInAllowedRoots & customTiers exclusion', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-p1-'));
+  try {
+    const insidePath = path.join(sandbox, 'part.SLDPRT');
+
+    // P1-1: string "false" (or any non-boolean truthy value) must NOT enable auto-approval
+    const stringFalsePolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      autoApproveHighInAllowedRoots: 'false',
+    });
+    const strRes = stringFalsePolicy.evaluate(
+      'solidworks_save_document',
+      { file_path: insidePath },
+      { sessionCwd: sandbox },
+    );
+    assert.equal(strRes.allowed, false);
+    assert.equal(strRes.code, 'CONFIRMATION_REQUIRED');
+
+    // P1-2: built-in tool escalated via customTiers must NOT be auto-approved
+    const escalatedBuiltinPolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      customTiers: { solidworks_health_check: HIGH },
+      autoApproveHighInAllowedRoots: true,
+    });
+    const escRes = escalatedBuiltinPolicy.evaluate(
+      'solidworks_health_check',
+      { file_path: insidePath },
+      { sessionCwd: sandbox },
+    );
+    assert.equal(escRes.allowed, false);
+    assert.equal(escRes.code, 'CONFIRMATION_REQUIRED');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

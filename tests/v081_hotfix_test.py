@@ -468,6 +468,73 @@ class TestM4ReviewFalseGreenAndDxfSanitization(unittest.TestCase):
         actual_sha = hashlib.sha256(data).hexdigest()
         self.assertEqual(actual_sha, entry["sha256"])
 
+    def test_mcp_assembly_tool_ir_overwrite_existing_allows_existing_comp_save_path(self):
+        import server as sw_server
+        import scripts.cad_graph_executor as pkg_cge
+        import scripts.sw_assembly as pkg_asm
+        import scripts.sw_measure as pkg_measure
+
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_v081_e2e_") as tmp:
+            comp_save_path = Path(tmp) / "existing_comp.SLDPRT"
+            comp_save_path.write_bytes(b"old-comp")
+            out_asm_path = Path(tmp) / "out_asm.SLDASM"
+
+            inp = sw_server.AssemblyGraphExecuteInput(
+                assembly={
+                    "assembly_id": "a_e2e_ow",
+                    "overwrite_existing": True,
+                    "components": [
+                        {
+                            "id": "c1",
+                            "inline_graph": {
+                                "graph_id": "g_inline",
+                                "nodes": {
+                                    "sk": {
+                                        "type": "sketch_2d",
+                                        "name": "Sk1",
+                                        "parameters": {
+                                            "shape": "rectangle",
+                                            "width_m": 0.05,
+                                            "height_m": 0.05,
+                                        },
+                                    }
+                                },
+                            },
+                            "save_path": str(comp_save_path),
+                        }
+                    ],
+                    "mates": [],
+                },
+                output_assembly_path=str(out_asm_path),
+                collect_metrics=False,
+                close_on_finish=False,
+            )
+            self.assertIsNone(inp.overwrite_existing)
+
+            fake_sw = mock.MagicMock()
+            fake_asm_model = mock.MagicMock()
+            fake_asm_model.GetTitle.return_value = "OutAsm"
+            fake_comp = mock.MagicMock()
+            fake_comp.Name2 = "c1-1"
+            fake_part_res = mock.MagicMock()
+            fake_part_res.success = True
+            fake_part_res.to_dict.return_value = {"success": True, "status": "COMPLETED"}
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([tmp])}), \
+                 mock.patch.object(pkg_cge, "connect_solidworks", return_value=(fake_sw, False)), \
+                 mock.patch.object(pkg_cge.CADGraphExecutor, "execute", return_value=fake_part_res), \
+                 mock.patch.object(pkg_cge, "new_document", return_value=fake_asm_model), \
+                 mock.patch.object(pkg_asm, "add_component", return_value=fake_comp), \
+                 mock.patch.object(pkg_asm, "set_component_fixed", return_value=True), \
+                 mock.patch.object(pkg_measure, "inspect_interference", return_value={"interference_count": 0, "errors": []}), \
+                 mock.patch.object(pkg_cge, "save_document", return_value=True) as mock_save, \
+                 mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **kw: json.dumps(op())):
+                raw = sw_server.solidworks_execute_assembly_graph_tool(inp)
+
+            parsed = json.loads(raw)
+            self.assertTrue(parsed["success"], msg=raw)
+            mock_save.assert_called_once_with(fake_asm_model, str(out_asm_path))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@
 | L2 MCP 服务（握手、工具列表、Schema、错误处理） | PASS | §3，`npm run test:all` |
 | L3 DSH 宿主（bundle 加载、工具发布、只读门禁） | 加载与门禁 PASS；GUI 审批未走 | §3，`tests/cordis_activation_test.mjs`、`tests/r5-…` |
 | L4 真实 SolidWorks | v0.3.2 全量基线：71/71 个工具都被触达（**33 个 `verified`（其中 7 个只是 partial）**、13 个 `failed`、24 个 `blocked`、1 个 `known-limitation`、14 条缺陷）；v0.5.0 定向复测：D-01、D-02、D-03a/D-03b、D-04、D-05、D-06、D-07、D-08、D-10、D-11、D-12 在 SW 2026 SP4.1 实机 PASS；D-09、D-13、`solidworks_revolve` 延后至 v0.5.0 | §4、§4.4 |
-| 离线自动化套件 | PASS —— 20 个顶层套件，215 项断言；58 个 Python 套件，445 个用例 | §3 |
+| 离线自动化套件 | PASS —— 20 个顶层套件，221 项断言；58 个 Python 套件，446 个用例 | §3 |
 | Other SolidWorks versions (unverified) | **未验证** | §5 |
 
 ## 2. L1 —— 环境
@@ -49,17 +49,17 @@
 
 | 套件 | 断言数 | 覆盖内容 |
 | :--- | ---: | :--- |
-| `tests/policy.test.js` | 34 | 风险表、模式门禁、审批绑定、拒绝路径 |
+| `tests/policy.test.js` | 35 | 风险表、模式门禁、审批绑定、拒绝路径 |
 | `tests/mcp.test.js` | 17 | MCP 握手、工具注册、Schema 形状 |
 | `tests/schema.test.js` | 26 | 已注册工具的输入/输出 Schema 一致性 |
 | `tests/package.test.js` | 12 | 打包内容、文档与产品口径一致、路径泄露与来源守卫 |
 | `tests/audit.test.js` | 30 | 审计日志写入、脱敏、失败路径 |
-| `tests/host.test.js` | 43 | DSH 宿主集成、配置解析、发现逻辑 |
+| `tests/host.test.js` | 48 | DSH 宿主集成、配置解析、发现逻辑 |
 | `tests/crash.test.js` | 10 | 崩溃与重启恢复路径 |
 | `tests/audit_outcome.test.js` | 8 | 接受 / 拒绝 / 失败三类调用的审计记录 |
 | `tests/dsh_adapter_scripts.test.js` | 8 | profile patch 合并（保留用户键）、Bundle 模式守卫、注销范围 |
 
-运行器口径：**合计 **215 项断言**，20 个顶层套件** —— 上面 9 个 `*.test.js` 套件、10 个
+运行器口径：**合计 **221 项断言**，20 个顶层套件** —— 上面 9 个 `*.test.js` 套件、10 个
 `*.mjs` 套件（`approval_security_adversarial_test.mjs`、`cordis_activation_test.mjs`、
 `cordis_service_registration_test.mjs`、`d02_d12_d13_config_and_discovery_test.mjs`、
 `r1_r5_security_matrix_test.mjs`、`runtime_isolation_test.mjs`、

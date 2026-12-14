@@ -11,7 +11,7 @@
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | `0.8.0`（发布冻结，待步骤 5 复盘） |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） |
 | 当前微循环 | **v0.8.1 无人值守适配与高危热修（M1~M4 隔离施工窗口）** |
-| 门禁状态 | `[v0.8.1 4 道离线门禁全绿（20/20 JS 215 断言 + 58/58 Python 445 用例 + doc-check PASS + fault-injection 25/25 PASS）]` |
+| 门禁状态 | `[v0.8.1 4 道离线门禁全绿（20/20 JS 221 断言 + 58/58 Python 446 用例 + doc-check PASS + fault-injection 25/25 PASS）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -121,4 +121,4 @@
    - `AssemblyGraphExecutor.execute` 在建模前完成 `output_assembly_path` 覆写拦截与全路径纯 ASCII 预检（`NON_ASCII_PATH_UNSUPPORTED`），`sw_assembly.add_component` 失败诊断同步附加非 ASCII 提示；`server.py:AssemblyGraphExecuteInput.overwrite_existing` 改为 `Optional[bool] = None` 以尊重 IR 声明；`CADGraphExecutor` 在 `created_doc=True` 且 `output_part_path` 已存在时向 `task_ctx.register_document` 传入 `path=""` 彻底防止失败回滚误删磁盘原文件；`apply_component_transform_x` 返回 `False` 时显式抛 `RuntimeError`。
 4. **M4（`sw_review.py` 三重假绿修复与 `case1_bracket_flat.dxf` 二进制等长脱敏）**：
    - `sw_review.py` 补齐零件 `envelope is None` 触发 `empty_model_envelope` 失败；`sw_self_heal.py` 与 `server.py` 改为读取 `report["evaluation"]["status"]` 不再假绿；`docs/live-proof/case1_bracket_flat.dxf` 完成 6 字节纯 ASCII 等长脱敏（保持 `20827` 字节），同步更新 `manifest.json` SHA-256 并在 `run_live_proof.py` 新增 `_sanitize_dxf_file`。
-5. **回归测试**：`tests/policy.test.js` 新增 M1 六项约束矩阵，新增 `tests/v081_hotfix_test.py`（12 项用例）覆盖 M2/M3/M4。
+5. **回归测试**：`tests/policy.test.js` 新增 M1 六项约束矩阵及 P1-1/P1-2 边界测试，`tests/host.test.js` 新增宿主免批端到端测试，新增 `tests/v081_hotfix_test.py`（13 项用例）覆盖 M2/M3/M4 与装配图 IR 覆写端到端穿透。
