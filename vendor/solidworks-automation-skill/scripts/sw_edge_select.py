@@ -177,6 +177,9 @@ def describe_edge(edge, index=0):
             [float(curve_params[3 + axis]) for axis in range(3)]
         )
 
+    if descriptor["length_mm"] is None and not descriptor["errors"]:
+        descriptor["errors"].append("读取边长失败: GetLength 及兜底几何均返回 None")
+
     return descriptor
 
 

@@ -1955,6 +1955,10 @@ class AssemblyGraphExecutor:
                         raise RuntimeError(
                             f"组件 '{comp.id}' 位姿变换 apply_component_transform_x 返回 False"
                         )
+                    try:
+                        get_com_member(asm_model, "EditRebuild3", default=None)
+                    except Exception:
+                        pass
                     if bool(comp.fixed):
                         sw_assembly.set_component_fixed(asm_model, comp_obj, fixed=True)
                 else:

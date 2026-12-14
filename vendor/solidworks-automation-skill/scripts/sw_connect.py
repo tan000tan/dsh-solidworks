@@ -2883,26 +2883,35 @@ def close_document_verified(sw, model=None, fallback_title="", allow_hidden_refe
 
     live_path_norm = _canonical_doc_path(live_path)[0] if live_path else None
 
-    def _find_open_doc(docs_seq):
+    def _find_open_docs(docs_seq) -> list:
+        matched: List[Any] = []
         for d in docs_seq:
             if model is not None and d is model:
-                return d
+                matched.append(d)
+                continue
             dt_raw = get_com_member(d, "GetTitle", default=None)
             dt = dt_raw.strip() if isinstance(dt_raw, str) and dt_raw.strip() else ""
             dp_raw = get_com_member(d, "GetPathName", default=None)
             dp = dp_raw.strip() if isinstance(dp_raw, str) and dp_raw.strip() else ""
             if live_path_norm and dp and _canonical_doc_path(dp)[0] == live_path_norm:
-                return d
+                matched.append(d)
+                continue
             if live_title and dt and dt.lower() == live_title.lower():
-                return d
+                matched.append(d)
+                continue
             if not live_title and primary_title and dt and dt.lower() == primary_title.lower():
-                return d
-        return None
+                matched.append(d)
+                continue
+        return matched
 
-    matched_doc = _find_open_doc(docs)
-    if matched_doc is None:
+    def _is_hidden_doc(d) -> bool:
+        vis = get_com_member(d, "Visible", default=None)
+        return vis is False or (isinstance(vis, int) and not isinstance(vis, bool) and vis == 0)
+
+    matched_docs = _find_open_docs(docs)
+    if not matched_docs:
         return {"attempted": True, "closed": True, "verified": True, "title_used": title_used}
-    if allow_hidden_referenced and get_com_member(matched_doc, "Visible", default=None) is False:
+    if allow_hidden_referenced and all(_is_hidden_doc(d) for d in matched_docs):
         return {
             "attempted": True,
             "closed": True,
@@ -2924,10 +2933,10 @@ def close_document_verified(sw, model=None, fallback_title="", allow_hidden_refe
         docs_after = get_com_member(sw, "GetDocuments", default=None)
         if docs_after is None or not isinstance(docs_after, (list, tuple)):
             return {"attempted": True, "closed": True, "verified": False, "title_used": cand}
-        matched_after = _find_open_doc(docs_after)
-        if matched_after is None:
+        matched_after = _find_open_docs(docs_after)
+        if not matched_after:
             return {"attempted": True, "closed": True, "verified": True, "title_used": cand}
-        if allow_hidden_referenced and get_com_member(matched_after, "Visible", default=None) is False:
+        if allow_hidden_referenced and all(_is_hidden_doc(d) for d in matched_after):
             return {
                 "attempted": True,
                 "closed": True,

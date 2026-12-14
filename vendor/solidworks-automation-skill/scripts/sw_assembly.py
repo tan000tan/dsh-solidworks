@@ -765,7 +765,7 @@ def apply_component_transform_x(component, tx, ty, tz, angle_rad=0.0, sw=None):
                 transform = None
 
     if transform is None:
-        transform = component.Transform2
+        transform = get_com_member(component, "Transform2", default=None)
         if transform is None:
             raise RuntimeError("组件没有可用 Transform2")
         transform.ArrayData = arr_data
@@ -783,8 +783,22 @@ def apply_component_transform_x(component, tx, ty, tz, angle_rad=0.0, sw=None):
         except Exception:
             return False
 
-    # 回读校验（兼容 MagicMock：仅当 ArrayData 为真实序列且长度 >= 12 时校验数值）
-    readback = getattr(getattr(component, "Transform2", None), "ArrayData", None)
+    # 回读校验（兼容 MagicMock 属性设置与 pywin32 晚绑定属性/方法形态）
+    raw_xform = getattr(component, "Transform2", None)
+    raw_arr = getattr(raw_xform, "ArrayData", None) if raw_xform is not None else None
+    if isinstance(raw_arr, (list, tuple)):
+        readback = raw_arr
+    else:
+        after_transform = get_com_member(component, "Transform2", default=None)
+        if after_transform is None:
+            readback = None
+        else:
+            after_raw = getattr(after_transform, "ArrayData", None)
+            readback = (
+                after_raw
+                if isinstance(after_raw, (list, tuple))
+                else get_com_member(after_transform, "ArrayData", default=None)
+            )
     if isinstance(readback, (list, tuple)) and len(readback) >= 12:
         try:
             rb_tx = float(readback[9])

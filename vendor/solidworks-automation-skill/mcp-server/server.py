@@ -8190,7 +8190,7 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
 
 
     def op():
-        from scripts.sw_connect import close_document, validate_path_against_allowed_roots
+        from scripts.sw_connect import close_document, close_document_verified, validate_path_against_allowed_roots
         from scripts.sw_drawing import validate_generic_drawing_generation
 
         output_dir = _safe_mcp_path(params.output_dir)
@@ -8324,13 +8324,21 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
             return payload
         finally:
             if drawing_model is not None:
+                closed_ok = False
                 try:
                     register_owned_document(drawing_model)
-                    closed_ok = close_document(sw, drawing_model, force_discard=True)
-                    if not closed_ok:
-                        close_document_verified(sw, model=drawing_model)
+                except Exception as exc:
+                    cleanup_errors.append(f"drawing_model.register: {exc}")
+                try:
+                    closed_ok = bool(close_document(sw, drawing_model, force_discard=True))
                 except Exception as exc:
                     cleanup_errors.append(f"drawing_model: {exc}")
+                    closed_ok = False
+                if not closed_ok:
+                    try:
+                        close_document_verified(sw, model=drawing_model)
+                    except Exception as exc:
+                        cleanup_errors.append(f"drawing_model.verified: {exc}")
             if source_model is not None and source_opened_by_us:
                 try:
                     register_owned_document(source_model)

@@ -1705,5 +1705,181 @@ class TestBatch3R2ResidualFixes(unittest.TestCase):
             self.assertIn("DRAWING_MODEL_SIZE_INVALID", codes)
 
 
+class TestBatch3P1P2Fixes(unittest.TestCase):
+    """Batch 3 P1-1/2/3 与 P2 回归负例测试。"""
+
+    def test_p1_1_apply_component_transform_x_fallback_and_late_binding_array_data(self):
+        import math
+        import sw_assembly
+
+        angle = math.radians(30.0)
+        expected_arr = list(sw_assembly.build_transform_data_x(0.1, 0.2, 0.3, angle))
+        reset_arr = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+
+        class _LateBindingTransform:
+            def __init__(self, readback_arr):
+                self._readback = readback_arr
+                self.ArrayData = None
+
+            def __call__(self):
+                return self
+
+        class _LateBindingReadbackXform:
+            def __init__(self, readback_arr):
+                self._readback = readback_arr
+
+            def ArrayData(self):
+                return self._readback
+
+        class _LateBindingComp:
+            def __init__(self, readback_arr):
+                self._init_xform = _LateBindingTransform(readback_arr)
+                self._readback_xform = _LateBindingReadbackXform(readback_arr)
+                self._assigned_xform = None
+
+            def Transform2(self):
+                return self._readback_xform if self._assigned_xform is not None else self._init_xform
+
+            def SetTransformAndSolve2(self, _xform):
+                return False
+
+            def __setattr__(self, name, value):
+                if name == "Transform2":
+                    object.__setattr__(self, "_assigned_xform", value)
+                    return
+                object.__setattr__(self, name, value)
+
+        # 1. SetTransformAndSolve2 返回 False 回退至 Transform2 = transform，晚绑定 ArrayData() 返回正确位姿 -> True
+        comp_ok = _LateBindingComp(expected_arr)
+        self.assertTrue(
+            sw_assembly.apply_component_transform_x(comp_ok, 0.1, 0.2, 0.3, angle_rad=angle, sw=None)
+        )
+        self.assertIsNotNone(comp_ok._assigned_xform)
+
+        # 2. 回退至 Transform2 = transform 后，晚绑定 ArrayData() 返回被重置为原点的位姿 -> 严格返回 False
+        comp_bad = _LateBindingComp(reset_arr)
+        self.assertFalse(
+            sw_assembly.apply_component_transform_x(comp_bad, 0.1, 0.2, 0.3, angle_rad=angle, sw=None)
+        )
+
+    def test_p1_2_drawing_finally_registers_and_triggers_verified_fallback_on_exc(self):
+        import server
+        import sw_connect
+
+        server._load_automation_modules()
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_b3_p1_2_") as td:
+            td_path = Path(td)
+            source_part = td_path / "u2_base.SLDPRT"
+            source_part.write_text("dummy", encoding="utf-8")
+            out_dir = td_path / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            spec_path = td_path / "spec.json"
+            spec_obj = {
+                "schemaVersion": "1.0",
+                "sourceModel": str(source_part),
+                "documentType": "part",
+                "standard": "GB_T",
+                "projection": "first_angle",
+                "paperSize": "A3",
+                "modelSizeMm": [100, 60, 20],
+                "views": {"front": {}},
+                "outputs": {"slddrw": True, "pdf": True, "report": True},
+            }
+            spec_path.write_text(json.dumps(spec_obj), encoding="utf-8")
+
+            class _FakeDoc:
+                def __init__(self, title):
+                    self._title = title
+                def GetTitle(self):
+                    return self._title
+                def GetPathName(self):
+                    return ""
+
+            drawing_doc = _FakeDoc("工程图4 - 图纸1")
+            source_doc = _FakeDoc("u2_base.SLDPRT")
+            fake_sw = mock.MagicMock()
+            fake_sw.GetOpenDocumentByName.return_value = None
+            verified_calls = []
+
+            def _boom_generate(drw_model, *_a, **_kw):
+                drw_model._title = "u2_base_boom - 图纸1"
+                raise RuntimeError("uncaught generate failure")
+
+            def _boom_close(_sw, doc, **_kw):
+                self.assertTrue(sw_connect.is_document_owned(doc))
+                raise RuntimeError("close_document failed")
+
+            def _fake_close_verified(_sw, model=None, **_kw):
+                verified_calls.append(model.GetTitle() if model is not None else None)
+                return {"attempted": True, "closed": True, "verified": True}
+
+            with (
+                mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": str(td_path), "DSH_OWNED_LEDGER_PATH": str(td_path / "ledger.json")}),
+                mock.patch.object(server, "_load_automation_modules", lambda: None),
+                mock.patch.object(server, "_backend_connect", lambda **_kw: (fake_sw, None), create=True),
+                mock.patch.object(server, "open_document", lambda *_a, **_kw: source_doc, create=True),
+                mock.patch.object(server, "new_document", lambda *_a, **_kw: drawing_doc, create=True),
+                mock.patch.object(sw_connect, "close_document", _boom_close),
+                mock.patch.object(server, "close_document", _boom_close, create=True),
+                mock.patch.object(sw_connect, "close_document_verified", _fake_close_verified),
+                mock.patch.object(server, "close_document_verified", _fake_close_verified, create=True),
+                mock.patch("scripts.sw_drawing.validate_generic_drawing_generation", return_value={"status": "pass"}),
+                mock.patch.object(server, "drawing_validate_spec", lambda _p: {"status": "pass", "spec": spec_obj}, create=True),
+                mock.patch.object(server, "drawing_generate_from_spec", _boom_generate, create=True),
+                mock.patch.object(server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)),
+            ):
+                with self.assertRaises(RuntimeError):
+                    server.solidworks_generate_drawing(server.SolidWorksGenerateDrawingInput(
+                        spec_path=str(spec_path),
+                        output_dir=str(out_dir),
+                        drawing_filename="u2_base.SLDDRW",
+                        overwrite=True,
+                    ))
+            self.assertEqual(verified_calls, ["u2_base_boom - 图纸1"])
+
+    def test_p1_3_close_document_verified_multi_doc_mixed_visibility(self):
+        import sw_connect
+
+        hidden_doc = mock.MagicMock()
+        hidden_doc.GetTitle.return_value = "DupPart.SLDPRT"
+        hidden_doc.GetPathName.return_value = "C:/asm/DupPart.SLDPRT"
+        hidden_doc.Visible = False
+
+        visible_doc = mock.MagicMock()
+        visible_doc.GetTitle.return_value = "DupPart.SLDPRT"
+        visible_doc.GetPathName.return_value = "C:/asm/DupPart.SLDPRT"
+        visible_doc.Visible = True
+
+        sw_mixed = mock.MagicMock()
+        sw_mixed.GetDocuments.return_value = [hidden_doc, visible_doc]
+
+        res = sw_connect.close_document_verified(sw_mixed, model=hidden_doc, allow_hidden_referenced=True)
+        self.assertFalse(res["closed"])
+
+    def test_p2_describe_edge_all_fallbacks_none_records_error(self):
+        import sw_edge_select
+
+        curve = mock.MagicMock()
+        curve.IsLine.return_value = False
+        curve.IsCircle.return_value = True
+        curve.GetEndParams.return_value = [0.0, 1.0]
+        curve.GetLength3.return_value = None
+        curve.CircleParams = None
+        v1 = mock.MagicMock()
+        v1.GetPoint.return_value = [0.0, 0.0, 0.0]
+        v2 = mock.MagicMock()
+        v2.GetPoint.return_value = [0.01, 0.0, 0.0]
+        edge = mock.MagicMock()
+        edge.GetLength.return_value = None
+        edge.GetCurve.return_value = curve
+        edge.GetCurveParams2.return_value = []
+        edge.GetStartVertex.return_value = v1
+        edge.GetEndVertex.return_value = v2
+
+        desc = sw_edge_select.describe_edge(edge, 0)
+        self.assertIsNone(desc["length_mm"])
+        self.assertTrue(any("读取边长失败" in e for e in desc["errors"]))
+
+
 if __name__ == "__main__":
     unittest.main()

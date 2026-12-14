@@ -24,7 +24,7 @@ Verification levels used below: **L1** environment, **L2** MCP server, **L3** DS
 | L2 MCP server (handshake, tool list, schema, errors) | PASS | §3, `npm run test:all` |
 | L3 DSH host (bundle load, tool publication, read-only gate) | PASS for load and gating; GUI approval not exercised | §3, `tests/cordis_activation_test.mjs`, `tests/r5-…` |
 | L4 real SolidWorks | v0.3.2 full baseline: 71/71 tools reached (**33 `verified` (7 partial)**, 13 `failed`, 24 `blocked`, 1 `known-limitation`, 14 defects); v0.5.0 targeted re-test: D-01, D-02, D-03a/D-03b, D-04, D-05, D-06, D-07, D-08, D-10, D-11, D-12 PASS on SW 2026 SP4.1; D-09, D-13, `solidworks_revolve` deferred to v0.5.0 | §4, §4.4 |
-| Offline automated suites | PASS — 20 top-level suites, 221 assertions; 58 Python suites, 465 cases | §3 |
+| Offline automated suites | PASS — 20 top-level suites, 221 assertions; 58 Python suites, 469 cases | §3 |
 | Other SolidWorks versions (unverified) | **not verified** | §5 |
 
 ## 2. L1 — environment
@@ -69,7 +69,7 @@ suites above, 10 `*.mjs` suites (`approval_security_adversarial_test.mjs`,
 `confirm_human_authorization_test.js`, `phase3_productization_test.js`, plus `release-swarm`),
 and one aggregator suite (`python-all`) that runs the Python suites below.
 
-Python suites (`scripts/run_all_python_tests.py`): **58 suites, 465 unittest cases, 0 skipped,
+Python suites (`scripts/run_all_python_tests.py`): **58 suites, 469 unittest cases, 0 skipped,
 0 failed**. They cover the vendored engine's pure-logic paths, path security, job state machine,
 dimension pipeline, tool-registry integrity (`tests/tool_registry_integrity_test.py`, which fails if
 a decorator is bound to the wrong function), v0.3.3 defect regression guards (`tests/v033_remediation_test.py`), and the fake-COM layer. A pass here means *the Python
