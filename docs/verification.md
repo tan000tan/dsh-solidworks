@@ -8,7 +8,7 @@ The plugin registers **89 MCP tools + 3 host meta-tools** (`solidworks_status`, 
 `lib/policy.js`'s `RISK_TABLE`, so this page cannot drift from the code.
 
 - Verification date: 2026-12-13 (v0.8.0 D4 flagship L4 + offline suites; v0.3.2 full L4 baseline recorded 2026-11-18)
-- Plugin version: 0.8.0 (`package.json`, branch `feat/v0.8.0` → `main`)
+- Plugin version: 0.8.0 (`package.json`, branch `feat/v0.8.0` → `main`; latest release is `v0.8.1`, see `CHANGELOG.md` — this page records the `v0.8.0` verification baseline)
 - Platform: Windows 11 x64, Node.js v24.21.0, DSH >=0.1.7-rc.2 / 0.3.0-rc.1 compatible
 - Python used for offline & v0.8.0 targeted runs: local 64-bit Python 3.12 (`mcp`, `pywin32`, `pydantic`, `jsonschema`, `Pillow`); v0.3.2 baseline used DSH bundled runtime 3.12.14
 - SolidWorks: 2026 SP04.1, COM revision 34.4.1
