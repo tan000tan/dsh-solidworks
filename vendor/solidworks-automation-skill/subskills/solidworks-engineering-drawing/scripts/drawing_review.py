@@ -496,6 +496,17 @@ def _note_report(
         return base
     pdf = inspect_pdf_text_layout(pdf_path)
     base["pdf"] = pdf
+    if pdf.get("status") == "warn" and pdf.get("error_code") == "DRAWING_PDF_TEXT_PARSER_MISSING" and pdf.get("pdf_generated") is True:
+        if base["missing_structure"] or base["missing_position"]:
+            base.update({"status": "blocked", "error_code": "DRAWING_NOTE_EVIDENCE_INCOMPLETE"})
+        else:
+            base.update({
+                "status": "warn",
+                "pdf_generated": True,
+                "warnings": ["DRAWING_PDF_TEXT_PARSER_MISSING"],
+                "error_code": "DRAWING_PDF_TEXT_PARSER_MISSING",
+            })
+        return base
     if pdf.get("status") == "blocked":
         base.update({"status": "blocked", "missing_pdf": required, "error_code": pdf.get("error_code") or "DRAWING_NOTE_PDF_EVIDENCE_MISSING"})
         return base
@@ -570,6 +581,15 @@ def inspect_pdf_dimension_rendering(
         return base
     if width_m <= 0 or height_m <= 0 or tolerance_m <= 0 or not math.isfinite(tolerance_m):
         base.update({"error_code": "DRAWING_SHEET_SIZE_EVIDENCE_MISSING"})
+        return base
+    if pdf.get("status") == "warn" and pdf.get("error_code") == "DRAWING_PDF_TEXT_PARSER_MISSING" and pdf.get("pdf_generated") is True:
+        base.update({
+            "status": "warn",
+            "pdf_generated": True,
+            "warnings": ["DRAWING_PDF_TEXT_PARSER_MISSING"],
+            "error_code": "DRAWING_PDF_TEXT_PARSER_MISSING",
+            "pdf": pdf,
+        })
         return base
     if pdf.get("status") == "blocked":
         base.update({"error_code": pdf.get("error_code") or "DRAWING_PDF_DIMENSION_EVIDENCE_MISSING", "pdf": pdf})
@@ -794,7 +814,7 @@ def review_drawing_artifacts(
     if note_report["status"] != "pass":
         findings.append({
             "code": note_report["error_code"] or "DRAWING_NOTE_EVIDENCE_INCOMPLETE",
-            "severity": "fail",
+            "severity": "warning" if note_report["status"] == "warn" else "fail",
             "missing_structure": note_report["missing_structure"],
             "missing_position": note_report["missing_position"],
             "missing_pdf": note_report["missing_pdf"],
@@ -831,15 +851,25 @@ def review_drawing_artifacts(
         })
 
     pdf_report = None
+    pdf_generated = False
     if pdf_path:
+        try:
+            p_obj = Path(pdf_path)
+            pdf_generated = bool(p_obj.is_file() and p_obj.stat().st_size > 0)
+        except Exception:
+            pdf_generated = False
         pdf_report = inspect_pdf_text_layout(pdf_path)
-        checks.append(_check("drawing-pdf-text-layout", "warning" if pdf_report.get("overlaps") or pdf_report.get("status") == "blocked" else "pass", pdf_report.get("message", "PDF文字边界已检查")))
+        checks.append(_check(
+            "drawing-pdf-text-layout",
+            "warning" if pdf_report.get("overlaps") or pdf_report.get("status") in ("blocked", "warn") else "pass",
+            pdf_report.get("message", "PDF文字边界已检查"),
+        ))
         if pdf_report.get("overlaps"):
             findings.append({"code": "DRAWING_PDF_TEXT_OVERLAP_RISK", "severity": "fail", "overlaps": pdf_report["overlaps"]})
-    rendering_status = "pass" if pdf_dimension_rendering.get("status") == "pass" else "warning"
+    rendering_status_label = "pass" if pdf_dimension_rendering.get("status") == "pass" else "warning"
     checks.append(_check(
         "drawing-pdf-rendered-dimension-boxes",
-        rendering_status,
+        rendering_status_label,
         f"最终 PDF 尺寸文字框匹配 {len(pdf_dimension_rendering.get('matched') or [])}/{len(structure.get('dimensions') or [])}",
         unmatched_dimension_indexes=pdf_dimension_rendering.get("unmatched_dimension_indexes") or [],
     ))
@@ -852,19 +882,40 @@ def review_drawing_artifacts(
         report.get("status") == "review_required"
         for report in (bom_report, title_block_report)
     )
-    status = (
-        "blocked"
-        if layout.get("status") == "blocked" or rendering_status == "blocked" or note_report["status"] == "blocked" or (pdf_report and pdf_report.get("overlaps"))
-        else "review_required"
-        if fail_findings or semantic_review_required or layout.get("status") != "pass" or rendering_status != "pass" or validation["status"] == "pilot"
-        else "pass"
+    warnings: list[str] = []
+    parser_missing_soft = any(
+        isinstance(rep, Mapping)
+        and rep.get("status") == "warn"
+        and rep.get("error_code") == "DRAWING_PDF_TEXT_PARSER_MISSING"
+        and rep.get("pdf_generated") is True
+        for rep in (pdf_report, pdf_dimension_rendering, note_report)
     )
+    if parser_missing_soft:
+        warnings.append("DRAWING_PDF_TEXT_PARSER_MISSING")
+
+    hard_blocked = (
+        layout.get("status") == "blocked"
+        or rendering_status == "blocked"
+        or note_report["status"] == "blocked"
+        or bool(pdf_report and pdf_report.get("overlaps"))
+    )
+    if hard_blocked:
+        status = "blocked"
+    elif pdf_generated and parser_missing_soft and not fail_findings and not semantic_review_required:
+        status = "warn"
+    elif fail_findings or semantic_review_required or layout.get("status") != "pass" or rendering_status != "pass" or validation["status"] == "pilot":
+        status = "review_required"
+    else:
+        status = "pass"
+
     return {
         "status": status,
         "stage": "review",
         "standard": spec.get("standard"),
         "projection": spec.get("projection"),
         "document_type": spec.get("documentType"),
+        "pdf_generated": pdf_generated,
+        "warnings": warnings,
         "checks": checks,
         "findings": findings,
         "layout": layout,
@@ -878,6 +929,11 @@ def review_drawing_artifacts(
         "pdf_evidence": pdf_report,
         "pdf_dimension_rendering": pdf_dimension_rendering,
         "manual_review_required": status != "pass",
-        "error_code": "DRAWING_REVIEW_FINDINGS" if fail_findings else "DRAWING_SEMANTIC_EVIDENCE_INCOMPLETE" if semantic_review_required else pdf_dimension_rendering.get("error_code") if rendering_status != "pass" else layout.get("error_code"),
+        "error_code": (
+            "DRAWING_REVIEW_FINDINGS" if fail_findings
+            else "DRAWING_SEMANTIC_EVIDENCE_INCOMPLETE" if semantic_review_required
+            else pdf_dimension_rendering.get("error_code") if rendering_status != "pass"
+            else layout.get("error_code")
+        ),
         "capability_level": "pilot",
     }

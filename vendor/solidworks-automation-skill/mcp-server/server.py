@@ -8306,8 +8306,12 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
                 preview_evidence=preview_evidence,
                 model_evidence=geometry_evidence,
             )
+            pdf_generated = bool(pdf_ok and pdf_path.is_file() and pdf_path.stat().st_size > 0)
+            review_warnings = list(review.get("warnings") or []) if isinstance(review, dict) else []
             payload = {
                 "status": review.get("status", "review_required"),
+                "pdf_generated": pdf_generated,
+                "warnings": review_warnings,
                 "capability": "solidworks-engineering-drawing",
                 "sourceModel": str(source_path),
                 "outputs": {

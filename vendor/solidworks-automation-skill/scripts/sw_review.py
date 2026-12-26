@@ -377,16 +377,27 @@ def inspect_pdf_text_layout(path, *, maximum_spans=20000, minimum_overlap_area_p
         ],
     }
     if source.suffix.lower() != ".pdf" or not source.is_file() or not 0 < source.stat().st_size <= 256 * 1024 * 1024:
-        base.update({"error_code": "DRAWING_PDF_INVALID", "message": "PDF 不存在、为空或超过 256 MiB。"})
+        base.update({
+            "pdf_generated": False,
+            "parser_available": False,
+            "error_code": "DRAWING_PDF_INVALID",
+            "message": "PDF 不存在、为空或超过 256 MiB。",
+        })
         return base
+    base["pdf_generated"] = True
     try:
         fitz = _import_pdf_parser()
     except ImportError:
         base.update({
+            "status": "warn",
+            "pdf_generated": True,
+            "parser_available": False,
+            "warnings": ["DRAWING_PDF_TEXT_PARSER_MISSING"],
             "error_code": "DRAWING_PDF_TEXT_PARSER_MISSING",
-            "message": "缺少 PyMuPDF；安装 requirements-pdf.txt 后可读取 PDF 真实文字边界。",
+            "message": "PDF 已生成落盘，但缺少可选依赖 PyMuPDF；安装 requirements-pdf.txt 后可自动读取 PDF 真实文字边界。",
         })
         return base
+    base["parser_available"] = True
 
     spans = []
     try:
