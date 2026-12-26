@@ -6,12 +6,12 @@
 
 | 字段 | 当前值 |
 | :--- | :--- |
-| 当前施工分支 | `feat/v0.8.1`（从 `main` @ `41055a5` 切出，封版合并回 `main`） |
-| 基线分支 / Commit | `main` @ `41055a5` (`v0.8.0` 实机终审收口) |
-| 本地包版本 (`package.json` / `dsh-plugin.json`) | **`v0.8.1 [已封版]`** |
+| 当前施工分支 | `feat/v0.8.2`（从 `main` @ `b85308c` 切出，待实机复验后封版） |
+| 基线分支 / Commit | `main` @ `b85308c` (`v0.8.1` 封版基线) |
+| 本地包版本 (`package.json` / `dsh-plugin.json`) | **`0.8.1`（`feat/v0.8.2` 开发中，尚未升版打 Tag）** |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） -> `v0.8.1` |
-| 当前微循环 | **v0.8.1 无人值守适配与高危热修 [已封版]** |
-| 门禁状态 | `[v0.8.1 4 道离线门禁全绿（20/20 JS 221 断言 + 58/58 Python 469 用例 + doc-check PASS + fault-injection 25/25 PASS）]` |
+| 当前微循环 | **v0.8.2 离线三连微循环（MC-1 / MC-2 / MC-3 全绿收口）** |
+| 门禁状态 | `[v0.8.2 4 道离线门禁全绿（20/20 JS 249 断言 + 59/59 Python 484 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -135,7 +135,7 @@
 ## 6. R3 真机验收与 `v0.8.2` 待办（SolidWorks 2026 SP4.1 + DSH `0.3.0-rc.1`）
 
 - **R3 实机结果（6/7 通过）**：`R3-1`（旋转件平移与 `inline_close_warnings` 归零）、`R3-3`（空 `verification_spec={}` 拦死）、`R3-4`（视觉评审不假红）、`R3-5`（`list_edges` 边长/孔径恢复，带保留）、`R3-6`（2D 工程图 PDF 与零 `DEF-SEC-01`）、`R3-7`（受控无人值守免批与零 `SW_DOCUMENT_BUDGET`）全部通过；`R3-2`（自愈真成功）未闭环。
-- **`v0.8.2` 待办**：
-  1. 自愈真成功可达路径与 `geom_ok` 严格几何校验、`default_graph_adjust_fn` 圆角半径优先收缩顺序；
-  2. `list_edges` 闭合圆边 `mid_point_mm`/`direction`/`convexity` 空端点守卫与直边 `convexity` 法向收敛；
-  3. 装配体 BOM CSV 内联件空 `part_number` 处理。
+- **`v0.8.2` 离线三连施工已收口（`feat/v0.8.2`）**：
+  1. **MC-1**：多分隔符（`.` / `/` / `:`）命名空间护栏、四步幂等优雅排空卸载（含待批中止与 `setup.js` 跟踪清理）、DSH `0.3.0-rc.5` `ctx.attachments.saveImages + WeakMap + ToolDefinition.projectContent` 真实多模态图像通道（无 `attachments` 时严格降级纯文本）、`server.py` `stdout_lock` + `CapacityLimiter(1)` 零竞态串行化与 `DSH_CONTROL_NONCE` 鉴权 `host.updateAllowedRoots` 零重启热更新、`workingDirectory.host?()` 远端宿主 Fail-Closed、`businessOutcome()` 识别 `healed`/`warn`/`review_required`；
+  2. **MC-2**：`sw_self_heal.py` 收紧无 spec 时 `geom_ok` 防坍缩/报错假绿并改为局部修饰特征（圆角/倒角/孔/切除）优先收敛、`sw_brep.py` + `sw_edge_select.py` 双文件修复 `PlaneParams[0:3]` + `FaceInSurfaceSense()`、闭合圆边 `None` 顶点守卫与 `CircleParams` 圆心回填、`describe_convexity` 改用微分几何 $s = (\mathbf{n}_0 \times \mathbf{t}_0) \cdot \mathbf{n}_1$（彻底删除 `GetBox()` 兜底）、2D 工程图缺 `PyMuPDF` 且 PDF 已落盘时降级为 `warn`、`sw_delivery.py` BOM 空白属性 `.strip()` 回退文件名；
+  3. **MC-3**：`sw_review.py` + `server.py` 新增 2×2 四视图 PNG 角标拼图与四阶 `<= 256 KB` 自适应压缩（缺 Pillow 优雅降级）并清除 `sw_review.py:561` 硬编码 `GetActiveObject`、`sw_process.py` + `sw_connect.py` 实现 Win32 `EnumWindows` Z-Order 排序与 ROT Moniker `!SolidWorks_PID_<pid>` 真多实例绑定、`sw_connect.py` + `server.py` 接入只读 Z-up/Y-up 坐标系与 `MMGS` 单位制检测及模板最新年份公制优先排序。

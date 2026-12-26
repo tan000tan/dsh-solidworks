@@ -18,9 +18,13 @@ import hashlib
 
 import json
 
+import math
+
 import os
 
 import queue
+
+import re
 
 import tempfile
 
@@ -1360,6 +1364,82 @@ def get_default_workspace():
 
 
 
+_ROT_SW_PID_RE = re.compile(r"^!?SolidWorks_PID_(\d+)$", re.IGNORECASE)
+
+
+def _enumerate_rot_solidworks():
+    """
+    枚举 Windows Running Object Table (ROT) 中全部 SolidWorks PID Moniker，
+    返回 {pid: sw_dispatch}（回核 GetProcessID() == pid，防错绑）。
+    """
+    found = {}
+    if pythoncom is None or not hasattr(pythoncom, "GetRunningObjectTable"):
+        return found
+    try:
+        rot = pythoncom.GetRunningObjectTable(0)
+        bind_ctx = pythoncom.CreateBindCtx(0)
+        enum_moniker = rot.EnumRunning()
+    except Exception:
+        return found
+
+    while True:
+        try:
+            batch = enum_moniker.Next(1)
+        except Exception:
+            break
+        if not batch:
+            break
+        moniker = batch[0] if isinstance(batch, (list, tuple)) else batch
+        if moniker is None:
+            break
+        try:
+            display_name = str(moniker.GetDisplayName(bind_ctx, None) or "").strip()
+        except Exception:
+            continue
+        match = _ROT_SW_PID_RE.match(display_name)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        try:
+            raw_obj = rot.GetObject(moniker)
+            if raw_obj is None:
+                continue
+            sw_obj = raw_obj
+            if hasattr(raw_obj, "QueryInterface") and hasattr(pythoncom, "IID_IDispatch"):
+                try:
+                    disp = raw_obj.QueryInterface(pythoncom.IID_IDispatch)
+                    if win32com_client is not None and hasattr(win32com_client, "Dispatch"):
+                        sw_obj = win32com_client.Dispatch(disp)
+                    else:
+                        sw_obj = disp
+                except Exception:
+                    sw_obj = raw_obj
+            actual_pid = get_com_member(sw_obj, "GetProcessID", default=None)
+            if isinstance(actual_pid, int) and not isinstance(actual_pid, bool) and actual_pid != pid:
+                continue
+            found[pid] = sw_obj
+        except Exception:
+            continue
+    return found
+
+
+def _bind_rot_by_pid(target_pid):
+    """通过 ROT Moniker (!SolidWorks_PID_<pid>) 精确绑定指定 PID 的 SolidWorks 实例，并回核 GetProcessID()。"""
+    if isinstance(target_pid, bool) or not isinstance(target_pid, int) or target_pid <= 0:
+        return None
+    worker = get_sta_worker()
+    if worker and threading.current_thread() != worker._thread:
+        return worker.execute(lambda: _bind_rot_by_pid(target_pid))
+    rot_map = _enumerate_rot_solidworks()
+    sw_obj = rot_map.get(int(target_pid))
+    if sw_obj is None:
+        return None
+    actual_pid = get_com_member(sw_obj, "GetProcessID", default=None)
+    if isinstance(actual_pid, int) and not isinstance(actual_pid, bool) and actual_pid != int(target_pid):
+        return None
+    return sw_obj
+
+
 def _get_active_object(prog_id):
 
     """
@@ -1471,23 +1551,45 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                 )
             requested_pid = int(target_pid)
 
-        # 多实例检测与提示
+        # 多实例检测与提示（instances 已按 Win32 Z-Order 可见前台优先排序）
         instances = list_solidworks_instances()
         if len(instances) > 1 and target_pid is None:
-            print(f"[提示] 检测到系统中运行着 {len(instances)} 个 SolidWorks 实例，默认连接主活动实例。可通过 target_pid 指定特定实例。")
+            print(f"[提示] 检测到系统中运行着 {len(instances)} 个 SolidWorks 实例，优先按 Z-Order 绑定前台可见实例。可通过 target_pid 指定特定实例。")
 
         try:
-
-            sw = _get_active_object(prog_id)
-
-            if requested_pid is not None and sw is not None:
-                actual_pid = int(get_com_member(sw, "GetProcessID") or 0)
-                if actual_pid != requested_pid:
-                    raise SolidWorksConnectionError(
-                        "SW_TARGET_PID_MISMATCH",
-                        "attach",
-                        f"当前活动 COM 实例 PID ({actual_pid}) 与请求的目标 PID ({requested_pid}) 不一致，已拒绝绑定错误实例",
-                    )
+            if requested_pid is not None:
+                sw = _bind_rot_by_pid(requested_pid)
+                if sw is None:
+                    sw = _get_active_object(prog_id)
+                if sw is not None:
+                    actual_pid = int(get_com_member(sw, "GetProcessID") or 0)
+                    if actual_pid != requested_pid:
+                        raise SolidWorksConnectionError(
+                            "SW_TARGET_PID_MISMATCH",
+                            "attach",
+                            f"当前活动 COM 实例 PID ({actual_pid}) 与请求的目标 PID ({requested_pid}) 不一致，已拒绝绑定错误实例",
+                        )
+            else:
+                # 无 target_pid 时优先按 Z-Order 最前排可见且响应中的实例通过 ROT 绑定
+                candidates = list(instances)
+                if version is not None:
+                    try:
+                        want_year = int(version)
+                        matched_year = [inst for inst in candidates if inst.get("year") == want_year]
+                        if matched_year:
+                            candidates = matched_year
+                    except (TypeError, ValueError):
+                        pass
+                for inst in candidates:
+                    if not inst.get("responding", True):
+                        continue
+                    cand_pid = inst.get("pid")
+                    if isinstance(cand_pid, int) and not isinstance(cand_pid, bool) and cand_pid > 0:
+                        sw = _bind_rot_by_pid(cand_pid)
+                        if sw is not None:
+                            break
+                if sw is None:
+                    sw = _get_active_object(prog_id)
 
             print(f"已连接到运行中的 SolidWorks 实例（ProgID: {prog_id}）")
 
@@ -1795,6 +1897,209 @@ def get_sw_version(sw):
 
 
 
+_SW_YEAR_IN_PATH_RE = re.compile(r"SOLIDWORKS\s+(\d{4})", re.IGNORECASE)
+_SW_UNIT_SYSTEM_MAP = {
+    0: ("CGS", "cm"),
+    1: ("MKS", "m"),
+    2: ("MMGS", "mm"),
+    3: ("IPS", "in"),
+    4: ("custom", None),
+}
+_SW_LINEAR_UNIT_MAP = {
+    0: "mm",
+    1: "cm",
+    2: "m",
+    3: "in",
+    4: "ft",
+}
+
+
+def _rank_template_candidates(matches, doc_type="part"):
+    """按最新年份 + 公制/标准模板优先排序，避免盲取 glob[0] 命中旧版或英制模板。"""
+    def _key(path_str):
+        p = str(path_str)
+        low = p.lower()
+        base = os.path.basename(low)
+        m = _SW_YEAR_IN_PATH_RE.search(p)
+        year = int(m.group(1)) if m else 0
+        is_imperial = any(tok in base for tok in ("inch", "ips", "ansi", "_in.", "in_", "imperial"))
+        is_tutorial = "tutorial" in low
+        is_metric = any(tok in base for tok in ("gb_", "mm", "metric", "iso", "din", "jis"))
+        exact_default = base in {
+            "part.prtdot", "gb_part.prtdot", "零件.prtdot",
+            "assembly.asmdot", "gb_assembly.asmdot", "装配体.asmdot",
+            "drawing.drwdot", "gb_drawing.drwdot", "工程图.drwdot",
+        }
+        return (
+            1 if is_tutorial else 0,
+            1 if is_imperial else 0,
+            -year,
+            0 if is_metric else 1,
+            0 if exact_default else 1,
+            low,
+        )
+
+    return sorted(matches, key=_key)
+
+
+def _extract_ref_plane_normal(feat):
+    """从 RefPlane 特征提取归一化法向（兼容 Transform.ArrayData / GetRefPlaneParams / PlaneParams）。"""
+    if feat is None:
+        return None
+    spec = get_com_member(feat, "GetSpecificFeature2", default=None)
+    if spec is None:
+        return None
+
+    def _norm3(vec):
+        if not isinstance(vec, (list, tuple)) or len(vec) < 3:
+            return None
+        try:
+            vals = [float(vec[0]), float(vec[1]), float(vec[2])]
+        except (TypeError, ValueError):
+            return None
+        mag = math.sqrt(vals[0] ** 2 + vals[1] ** 2 + vals[2] ** 2)
+        if mag < 1e-9:
+            return None
+        return [round(v / mag, 6) for v in vals]
+
+    # 1. IRefPlane.Transform -> IMathTransform.ArrayData (rows 0/1/2 = local X/Y/Z, so Z normal = [6:9])
+    transform = getattr(spec, "Transform", None)
+    if transform is not None and not hasattr(transform, "ArrayData") and callable(transform):
+        try:
+            transform = transform()
+        except Exception:
+            transform = None
+    if transform is not None:
+        arr = getattr(transform, "ArrayData", None)
+        if not isinstance(arr, (list, tuple)) and callable(arr):
+            try:
+                arr = arr()
+            except Exception:
+                arr = None
+        if isinstance(arr, (list, tuple)) and len(arr) >= 9:
+            norm = _norm3(arr[6:9])
+            if norm is not None:
+                return norm
+
+    # 2. GetRefPlaneParams (9 floats: origin[0:3], x_axis[3:6], normal[6:9])
+    params = get_com_member(spec, "GetRefPlaneParams", default=None)
+    if isinstance(params, (list, tuple)):
+        if len(params) >= 9:
+            norm = _norm3(params[6:9])
+            if norm is not None:
+                return norm
+        elif len(params) >= 6:
+            norm = _norm3(params[0:3])
+            if norm is not None:
+                return norm
+    return None
+
+
+def _detect_coordinate_system(model):
+    """
+    非侵入式只读检测文档基准面坐标系（Y-up vs Z-up vs unknown）。
+    兼容中英文基准面名与 Mock 对象，绝不抛异常。
+    """
+    result = {
+        "coordinate_system": "unknown",
+        "up_axis": None,
+        "plane_normals": {},
+    }
+    if model is None:
+        return result
+
+    try:
+        doc_type = get_com_member(model, "GetType", default=None)
+        if isinstance(doc_type, int) and not isinstance(doc_type, bool) and doc_type == 3:
+            return result
+    except Exception:
+        pass
+
+    front_names = ("Front Plane", "前视基准面", "前视")
+    top_names = ("Top Plane", "上视基准面", "上视")
+    right_names = ("Right Plane", "右视基准面", "右视")
+
+    def _find_by_names(names):
+        for nm in names:
+            feat = get_com_member(model, "FeatureByName", nm, default=None)
+            if feat is not None:
+                norm = _extract_ref_plane_normal(feat)
+                if norm is not None:
+                    return norm
+        return None
+
+    front_norm = _find_by_names(front_names)
+    top_norm = _find_by_names(top_names)
+    right_norm = _find_by_names(right_names)
+
+    # 若按名称未命中（如其他语言模板），按前 3 个 RefPlane 顺序回读（0=Front, 1=Top, 2=Right）
+    if front_norm is None or top_norm is None:
+        ref_normals = []
+        try:
+            feat = get_com_member(model, "FirstFeature", default=None)
+            steps = 0
+            while feat is not None and steps < 20 and len(ref_normals) < 3:
+                steps += 1
+                tname = get_com_member(feat, "GetTypeName2", default="")
+                if isinstance(tname, str) and tname == "RefPlane":
+                    norm = _extract_ref_plane_normal(feat)
+                    if norm is not None:
+                        ref_normals.append(norm)
+                feat = get_com_member(feat, "GetNextFeature", default=None)
+        except Exception:
+            pass
+        if front_norm is None and len(ref_normals) >= 1:
+            front_norm = ref_normals[0]
+        if top_norm is None and len(ref_normals) >= 2:
+            top_norm = ref_normals[1]
+        if right_norm is None and len(ref_normals) >= 3:
+            right_norm = ref_normals[2]
+
+    plane_normals = {}
+    if front_norm is not None:
+        plane_normals["front"] = front_norm
+    if top_norm is not None:
+        plane_normals["top"] = top_norm
+    if right_norm is not None:
+        plane_normals["right"] = right_norm
+    result["plane_normals"] = plane_normals
+
+    if top_norm is not None:
+        if abs(top_norm[1]) > 0.99 and (front_norm is None or abs(front_norm[2]) > 0.99):
+            result["coordinate_system"] = "y_up"
+            result["up_axis"] = "Y"
+        elif abs(top_norm[2]) > 0.99 and (front_norm is None or abs(front_norm[1]) > 0.99):
+            result["coordinate_system"] = "z_up"
+            result["up_axis"] = "Z"
+
+    return result
+
+
+inspect_document_coordinate_system = _detect_coordinate_system
+
+
+def inspect_document_unit_system(model):
+    """非侵入式只读检测文档单位制（MMGS / IPS / MKS / CGS / custom / unknown）。"""
+    result = {"unit_system": "unknown", "linear_unit": None}
+    if model is None:
+        return result
+    try:
+        # swUnitSystem = 158
+        raw_sys = get_com_member(model, "GetUserPreferenceIntegerValue", 158, default=None)
+        if isinstance(raw_sys, int) and not isinstance(raw_sys, bool) and raw_sys in _SW_UNIT_SYSTEM_MAP:
+            unit_sys, linear = _SW_UNIT_SYSTEM_MAP[raw_sys]
+            result["unit_system"] = unit_sys
+            result["linear_unit"] = linear
+        if result["linear_unit"] is None:
+            # swUnitsLinear = 159
+            raw_lin = get_com_member(model, "GetUserPreferenceIntegerValue", 159, default=None)
+            if isinstance(raw_lin, int) and not isinstance(raw_lin, bool) and raw_lin in _SW_LINEAR_UNIT_MAP:
+                result["linear_unit"] = _SW_LINEAR_UNIT_MAP[raw_lin]
+    except Exception:
+        pass
+    return result
+
+
 def find_template(sw, doc_type="part"):
 
     """
@@ -1871,7 +2176,7 @@ def find_template(sw, doc_type="part"):
 
                 if matches:
 
-                    return matches[0]
+                    return _rank_template_candidates(matches, doc_type)[0]
 
 
 
@@ -1891,7 +2196,7 @@ def find_template(sw, doc_type="part"):
 
         if matches:
 
-            return matches[0]
+            return _rank_template_candidates(matches, doc_type)[0]
 
 
 
@@ -2035,7 +2340,7 @@ def _find_new_document(sw, preexisting_titles):
 
 
 
-def new_document(sw, doc_type="part", template_path=None, *, max_documents=None):
+def new_document(sw, doc_type="part", template_path=None, *, max_documents=None, return_metadata=False):
 
     """
 
@@ -2195,6 +2500,18 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
     print(f"已创建新{DOC_TYPE_LABELS.get(doc_type, doc_type)}文档")
 
     register_owned_document(model)
+
+    if return_metadata:
+        coord_info = _detect_coordinate_system(model)
+        unit_info = inspect_document_unit_system(model)
+        return model, {
+            "template_path": template_path,
+            "coordinate_system": coord_info["coordinate_system"],
+            "up_axis": coord_info["up_axis"],
+            "plane_normals": coord_info["plane_normals"],
+            "unit_system": unit_info["unit_system"],
+            "linear_unit": unit_info["linear_unit"],
+        }
 
     return model
 

@@ -2360,6 +2360,18 @@ class SolidWorksReviewInput(BaseInput):
 
     basename: str = Field(default="mcp_review", min_length=1, max_length=80, description="Output filename prefix.")
 
+    return_image_preview: bool = Field(
+        default=False,
+        description="Whether to stitch up to 4 view BMPs into a <=256 KB 2x2 PNG grid and return it as an MCP image block.",
+    )
+
+    max_preview_bytes: int = Field(
+        default=262144,
+        ge=32768,
+        le=262144,
+        description="Maximum byte size for the inline 2x2 PNG preview (32768..262144, default 262144).",
+    )
+
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -3046,9 +3058,9 @@ def _active_part_required(doc_path: Optional[str] = None, title: Optional[str] =
 
 def _model_summary(model) -> Dict[str, Any]:
 
-    """Return a compact active document summary."""
+    """Return a compact active document summary (including non-intrusive coordinate_system and unit_system)."""
 
-    return {
+    summary: Dict[str, Any] = {
 
         "title": get_com_member(model, "GetTitle"),
 
@@ -3057,6 +3069,22 @@ def _model_summary(model) -> Dict[str, Any]:
         "type": get_com_member(model, "GetType"),
 
     }
+    try:
+        try:
+            from scripts.sw_connect import _detect_coordinate_system, inspect_document_unit_system
+        except ImportError:
+            from sw_connect import _detect_coordinate_system, inspect_document_unit_system
+        coord_info = _detect_coordinate_system(model)
+        unit_info = inspect_document_unit_system(model)
+        summary["coordinate_system"] = coord_info.get("coordinate_system", "unknown")
+        summary["up_axis"] = coord_info.get("up_axis")
+        summary["unit_system"] = unit_info.get("unit_system", "unknown")
+        if unit_info.get("linear_unit") is not None:
+            summary["linear_unit"] = unit_info["linear_unit"]
+    except Exception:
+        summary["coordinate_system"] = "unknown"
+        summary["unit_system"] = "unknown"
+    return summary
 
 
 
@@ -5069,7 +5097,13 @@ def solidworks_new_document(params: SolidWorksNewDocumentInput) -> str:
 
         model = new_document(sw, params.doc_type.value, template_path=params.template_path)
 
-        return {"status": "ok", "document": _model_summary(model)}
+        doc_summary = _model_summary(model)
+        return {
+            "status": "ok",
+            "document": doc_summary,
+            "coordinate_system": doc_summary.get("coordinate_system", "unknown"),
+            "unit_system": doc_summary.get("unit_system", "unknown"),
+        }
 
 
 
@@ -5603,7 +5637,7 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
 
                 if descriptor.get("convexity") is None:
 
-                    descriptor["convexity"] = describe_convexity(descriptor.get("edge"))
+                    descriptor["convexity"] = describe_convexity(descriptor.get("edge"), model=model)
 
 
 
@@ -8109,19 +8143,49 @@ def solidworks_pack_and_go_tool(params: SolidWorksPackAndGoInput) -> str:
 
 )
 
-def solidworks_review_active(params: SolidWorksReviewInput) -> str:
+def solidworks_review_active(params: SolidWorksReviewInput):
 
     """Export preview BMPs and a JSON review report for the active SolidWorks document."""
 
-
+    preview_holder: Dict[str, Any] = {"png_bytes": None}
 
     def op():
 
         _sw, model = _active_model_required()
 
-        report, report_path = run_review(model, params.output_dir, basename=params.basename)
+        try:
+            report, report_path = run_review(model, params.output_dir, basename=params.basename, sw=_sw)
+        except TypeError:
+            report, report_path = run_review(model, params.output_dir, basename=params.basename)
 
         evaluation = report.get("evaluation") or {}
+
+        image_preview_meta: Dict[str, Any] = {
+            "requested": bool(params.return_image_preview),
+            "attached": False,
+            "status": "disabled",
+        }
+        if params.return_image_preview:
+            try:
+                try:
+                    from scripts.sw_review import build_preview_grid_png
+                except ImportError:
+                    from sw_review import build_preview_grid_png
+                grid = build_preview_grid_png(
+                    report.get("previews", []),
+                    max_bytes=params.max_preview_bytes,
+                )
+                png_bytes = grid.pop("png_bytes", None)
+                image_preview_meta = grid
+                if grid.get("attached") and isinstance(png_bytes, (bytes, bytearray)) and len(png_bytes) > 0:
+                    preview_holder["png_bytes"] = bytes(png_bytes)
+            except Exception as exc:
+                image_preview_meta = {
+                    "requested": True,
+                    "attached": False,
+                    "status": "skipped_error",
+                    "error": str(exc),
+                }
 
         return {
 
@@ -8135,6 +8199,8 @@ def solidworks_review_active(params: SolidWorksReviewInput) -> str:
 
             "previews": report.get("previews", []),
 
+            "image_preview": image_preview_meta,
+
             "sketch_quality": report.get("sketch_quality"),
 
             "manual_review_required": bool(evaluation.get("manual_review_required")),
@@ -8143,9 +8209,10 @@ def solidworks_review_active(params: SolidWorksReviewInput) -> str:
 
         }
 
-
-
-    return _run_locked(op, params.response_format)
+    text_out = _run_locked(op, params.response_format)
+    if preview_holder["png_bytes"] is not None:
+        return [text_out, _McpImage(data=preview_holder["png_bytes"], format="png")]
+    return text_out
 
 
 

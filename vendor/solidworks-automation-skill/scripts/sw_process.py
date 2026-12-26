@@ -86,10 +86,59 @@ def is_instance_responding(pid: int) -> bool:
     return not is_hung
 
 
+def _collect_window_z_order(target_pids: set) -> Dict[int, Tuple[int, bool]]:
+    """
+    通过 Win32 EnumWindows 按真实桌面 Z-Order（从最前排到后台）为目标 PID 列表标记 z_order 与可见性。
+    返回: {pid: (z_order_rank, has_visible_window)}；无可见顶层窗口的 PID 不在返回表中。
+    """
+    if os.name != "nt" or not target_pids:
+        return {}
+
+    user32 = _get_isolated_user32()
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+
+    z_map: Dict[int, Tuple[int, bool]] = {}
+    rank_counter = [0]
+
+    def enum_proc(hwnd, lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        window_pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
+        pid = int(window_pid.value)
+        rank = rank_counter[0]
+        rank_counter[0] += 1
+        if pid in target_pids and pid not in z_map:
+            z_map[pid] = (rank, True)
+        return True
+
+    cb = WNDENUMPROC(enum_proc)
+    try:
+        user32.EnumWindows(cb, 0)
+    except Exception:
+        return {}
+    return z_map
+
+
+def sort_solidworks_instances_by_z_order(instances: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按可见前台优先（has_visible_window -> responding -> z_order 升序 -> pid）排列实例清单。"""
+    return sorted(
+        instances,
+        key=lambda inst: (
+            not bool(inst.get("has_visible_window", False)),
+            not bool(inst.get("responding", True)),
+            int(inst.get("z_order", 999999)),
+            int(inst.get("pid", 0)),
+        ),
+    )
+
+
 def list_solidworks_instances():
     """
-    返回系统中所有运行的 SolidWorks 实例的详细信息列表。
-    每个条目包含：pid, year, path, window_title, responding, is_active
+    返回系统中所有运行的 SolidWorks 实例的详细信息列表（按 Win32 Z-Order 可见前台优先排序）。
+    每个条目包含：pid, year, exe_path, window_title, responding, z_order, z_order_rank, has_visible_window
     """
     if os.name != "nt":
         return []
@@ -158,11 +207,25 @@ def list_solidworks_instances():
                     "year": year,
                     "exe_path": exe_path,
                     "window_title": title,
-                    "responding": responding
+                    "responding": responding,
+                    "z_order": 999999,
+                    "z_order_rank": 999999,
+                    "has_visible_window": bool(title),
                 })
             valid = api.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         api.CloseHandle(snapshot)
+
+    if instances:
+        z_map = _collect_window_z_order({int(inst["pid"]) for inst in instances})
+        for inst in instances:
+            z_info = z_map.get(int(inst["pid"]))
+            if z_info is not None:
+                z_rank, has_vis = z_info
+                inst["z_order"] = z_rank
+                inst["z_order_rank"] = z_rank
+                inst["has_visible_window"] = bool(has_vis)
+        instances = sort_solidworks_instances_by_z_order(instances)
 
     return instances
 

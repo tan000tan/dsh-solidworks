@@ -398,5 +398,305 @@ class TestMC2DrawingWarnAndBomTrim(unittest.TestCase):
             self.assertEqual(rows[0]["material"], "")
 
 
+class TestMC3MultimodalPreviewRotAndCoordSystem(unittest.TestCase):
+    """验证 MC-3：2×2 PNG 预览、ROT Z-Order 多实例绑定、sw_review:561 隔离与 Z-up/MMGS 检测。"""
+
+    def test_preview_grid_missing_pillow_degrades_gracefully_without_error(self):
+        import scripts.sw_review as sw_review
+
+        with tempfile.TemporaryDirectory() as td:
+            bmps = []
+            for view in ("isometric", "front", "top", "right"):
+                p = Path(td) / f"rev_{view}.bmp"
+                p.write_bytes(b"BM" + b"\x00" * 64)
+                bmps.append({"path": str(p)})
+
+            with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None, "PIL.ImageDraw": None}):
+                res = sw_review.build_preview_grid_png(bmps, max_bytes=262144)
+                self.assertFalse(res["attached"])
+                self.assertEqual(res["status"], "skipped_pillow_missing")
+                self.assertIsNone(res["png_bytes"])
+                self.assertEqual(res["views"], ["ISO", "FRONT", "TOP", "RIGHT"])
+
+    def test_preview_grid_2x2_adaptive_compression_and_review_tool_image_return(self):
+        import types
+        import scripts.sw_review as sw_review
+        import server as sw_server
+
+        with tempfile.TemporaryDirectory() as td:
+            bmps = []
+            for view in ("isometric", "front", "top", "right"):
+                p = Path(td) / f"part_{view}.bmp"
+                p.write_bytes(b"BM" + b"\x00" * 128)
+                bmps.append({"path": str(p)})
+
+            drawn_badges = []
+
+            class _FakeImage:
+                def __init__(self, size=(1600, 1000), quantized=False):
+                    self.size = size
+                    self._quantized = quantized
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def convert(self, _mode):
+                    return self
+
+                def resize(self, sz, _filt=None):
+                    return _FakeImage(size=sz)
+
+                def paste(self, _im, _xy):
+                    pass
+
+                def quantize(self, colors=256):
+                    return _FakeImage(size=self.size, quantized=True)
+
+                def save(self, buf, format="PNG", **_kw):
+                    # 模拟四阶压缩：阶梯1(1280x800 RGB) > 256KB、阶梯2(1024x640 RGB) > 256KB、阶梯3(PNG-8) <= 256KB
+                    if not self._quantized:
+                        payload_len = 320000 if self.size[0] >= 1280 else 270000
+                    else:
+                        payload_len = 140000
+                    buf.write(b"\x89PNG\r\n\x1a\n" + b"0" * (payload_len - 8))
+
+            class _FakeDraw:
+                def rectangle(self, *_a, **_kw):
+                    pass
+
+                def text(self, _xy, txt, **_kw):
+                    drawn_badges.append(txt)
+
+            fake_pil = types.ModuleType("PIL")
+            fake_image_mod = types.ModuleType("PIL.Image")
+            fake_image_mod.BICUBIC = 3
+            fake_image_mod.open = lambda _p: _FakeImage((1600, 1000))
+            fake_image_mod.new = lambda _mode, sz, _color=None: _FakeImage(sz)
+            fake_draw_mod = types.ModuleType("PIL.ImageDraw")
+            fake_draw_mod.Draw = lambda _im: _FakeDraw()
+            fake_pil.Image = fake_image_mod
+            fake_pil.ImageDraw = fake_draw_mod
+
+            with mock.patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_image_mod, "PIL.ImageDraw": fake_draw_mod}):
+                grid = sw_review.build_preview_grid_png(bmps, max_bytes=262144)
+                self.assertTrue(grid["attached"])
+                self.assertEqual(grid["status"], "ok")
+                self.assertEqual(grid["layout"], "2x2")
+                self.assertEqual(grid["views"], ["ISO", "FRONT", "TOP", "RIGHT"])
+                self.assertLessEqual(grid["size_bytes"], 262144)
+                self.assertTrue(grid["png_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
+                for label in ("ISO", "FRONT", "TOP", "RIGHT"):
+                    self.assertIn(label, drawn_badges)
+
+                # 验证 solidworks_review_active(return_image_preview=True) 返回 [text, Image]
+                fake_sw = mock.MagicMock()
+                fake_model = mock.MagicMock()
+                fake_model.GetTitle.return_value = "Box.SLDPRT"
+                fake_model.GetPathName.return_value = str(Path(td) / "Box.SLDPRT")
+                fake_model.GetType.return_value = 1
+                fake_report = {
+                    "evaluation": {"status": "pass", "manual_review_required": False},
+                    "checks": {"previews_created": True},
+                    "previews": bmps,
+                    "sketch_quality": {},
+                }
+                inp = sw_server.SolidWorksReviewInput(
+                    output_dir=td,
+                    basename="part",
+                    return_image_preview=True,
+                    max_preview_bytes=262144,
+                )
+                sw_server._load_automation_modules()
+                with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                     mock.patch.object(sw_server, "_active_model_required", return_value=(fake_sw, fake_model)), \
+                     mock.patch.object(sw_server, "run_review", return_value=(fake_report, str(Path(td) / "rep.json")), create=True), \
+                     mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **kw: json.dumps(op())):
+                    res = sw_server.solidworks_review_active(inp)
+                    self.assertIsInstance(res, list)
+                    self.assertEqual(len(res), 2)
+                    meta = json.loads(res[0])
+                    self.assertTrue(meta["image_preview"]["attached"])
+                    self.assertLessEqual(meta["image_preview"]["size_bytes"], 262144)
+
+    def test_activate_model_for_preview_uses_injected_sw_not_getactiveobject(self):
+        import scripts.sw_review as sw_review
+
+        sw_injected = mock.MagicMock()
+        sw_injected.ActivateDoc3.return_value = mock.MagicMock()
+        model = mock.MagicMock()
+        model.GetTitle.return_value = "TargetPart.SLDPRT"
+
+        with mock.patch.object(sw_review._win32com, "GetActiveObject", side_effect=AssertionError("must not call bare GetActiveObject")):
+            ok = sw_review.activate_model_for_preview(model, sw=sw_injected)
+            self.assertTrue(ok)
+            sw_injected.ActivateDoc3.assert_called_once()
+
+        # 未传 sw 时走 sw_connect.connect_solidworks 统一连接通路，绝不直接 GetActiveObject
+        sw_routed = mock.MagicMock()
+        sw_routed.ActivateDoc3.return_value = mock.MagicMock()
+        import scripts.sw_connect as sw_connect
+
+        with mock.patch.object(sw_review._win32com, "GetActiveObject", side_effect=AssertionError("must not call bare GetActiveObject")), \
+             mock.patch.dict(sw_connect._LAST_CONNECTED_INSTANCE, {"pid": 2002}), \
+             mock.patch.object(sw_connect, "connect_solidworks", return_value=(sw_routed, model)) as m_conn:
+            ok2 = sw_review.activate_model_for_preview(model)
+            self.assertTrue(ok2)
+            m_conn.assert_called_once_with(wait_seconds=1, target_pid=2002, allow_launch=False)
+
+    def test_rot_moniker_multi_instance_bind_and_z_order_sorting(self):
+        import scripts.sw_connect as sw_connect
+        import scripts.sw_process as sw_process
+
+        # 1. Z-Order 排序：可见前台响应实例优先，不可见/后台/假死沉底
+        unsorted_insts = [
+            {"pid": 1001, "responding": True, "z_order": 5, "has_visible_window": True},
+            {"pid": 1002, "responding": False, "z_order": 0, "has_visible_window": True},
+            {"pid": 1003, "responding": True, "z_order": 999999, "has_visible_window": False},
+            {"pid": 2002, "responding": True, "z_order": 1, "has_visible_window": True},
+        ]
+        ordered = sw_process.sort_solidworks_instances_by_z_order(unsorted_insts)
+        self.assertEqual([i["pid"] for i in ordered], [2002, 1001, 1002, 1003])
+
+        # 2. ROT Moniker 枚举精确绑定 target_pid=2002（绝不报 SW_TARGET_PID_MISMATCH）
+        sw_1001 = mock.MagicMock()
+        sw_1001.GetProcessID.return_value = 1001
+        sw_2002 = mock.MagicMock()
+        sw_2002.GetProcessID.return_value = 2002
+        sw_spoof = mock.MagicMock()
+        sw_spoof.GetProcessID.return_value = 7777  # 与 Moniker PID 3003 不匹配，应被丢弃
+
+        m1 = mock.MagicMock()
+        m1.GetDisplayName.return_value = "!SolidWorks_PID_1001"
+        m2 = mock.MagicMock()
+        m2.GetDisplayName.return_value = "SolidWorks_PID_2002"
+        m3 = mock.MagicMock()
+        m3.GetDisplayName.return_value = "!SolidWorks_PID_3003"
+        m_other = mock.MagicMock()
+        m_other.GetDisplayName.return_value = "!Excel_Workbook"
+
+        rot = mock.MagicMock()
+        enum_m = mock.MagicMock()
+        enum_m.Next.side_effect = [(m1,), (m_other,), (m2,), (m3,), ()]
+        rot.EnumRunning.return_value = enum_m
+        obj_map = {m1: sw_1001, m2: sw_2002, m3: sw_spoof}
+        rot.GetObject.side_effect = lambda m: obj_map[m]
+
+        fake_pythoncom = mock.MagicMock()
+        fake_pythoncom.GetRunningObjectTable.return_value = rot
+        fake_pythoncom.CreateBindCtx.return_value = mock.MagicMock()
+        del fake_pythoncom.IID_IDispatch  # 直接返回 raw_obj 便于断言身份
+
+        with mock.patch.object(sw_connect, "pythoncom", fake_pythoncom):
+            rot_map = sw_connect._enumerate_rot_solidworks()
+            self.assertEqual(set(rot_map.keys()), {1001, 2002})
+            self.assertIs(rot_map[2002], sw_2002)
+            self.assertNotIn(3003, rot_map)
+
+        # 3. _bind_rot_by_pid 在 connect_solidworks 中按 Z-Order 与显式 target_pid 生效
+        class _SameThreadWorker:
+            def __init__(self):
+                self._thread = __import__("threading").current_thread()
+
+            def execute(self, fn):
+                return fn()
+
+        with mock.patch.object(sw_connect, "get_sta_worker", return_value=_SameThreadWorker()), \
+             mock.patch.object(sw_connect, "ensure_solidworks_installed"), \
+             mock.patch.object(sw_connect, "init_orphan_guard"), \
+             mock.patch.object(sw_connect, "solidworks_processes", return_value={1001: 2026, 2002: 2026}), \
+             mock.patch.object(sw_connect, "list_solidworks_instances", return_value=ordered), \
+             mock.patch.object(sw_connect, "_bind_rot_by_pid", side_effect=lambda p: {1001: sw_1001, 2002: sw_2002}.get(p)), \
+             mock.patch.object(sw_connect, "_get_active_object", return_value=sw_1001), \
+             mock.patch.object(sw_connect, "_read_active_document", return_value=None):
+            # 未指定 target_pid -> 自动绑定 Z-Order 最前排可见实例 2002
+            sw_auto, _ = sw_connect.connect_solidworks(allow_launch=False)
+            self.assertIs(sw_auto, sw_2002)
+            # 显式指定 target_pid=1001 -> 精确绑定 1001
+            sw_explicit, _ = sw_connect.connect_solidworks(target_pid=1001, allow_launch=False)
+            self.assertIs(sw_explicit, sw_1001)
+            # 指定不存在的 target_pid=9999 -> Fail-Closed 抛出 SW_TARGET_PID_MISMATCH
+            with self.assertRaises(sw_connect.SolidWorksConnectionError) as ctx_err:
+                sw_connect.connect_solidworks(target_pid=9999, allow_launch=False)
+            self.assertEqual(ctx_err.exception.code, "SW_TARGET_PID_MISMATCH")
+
+    def test_z_up_vs_y_up_coordinate_system_unit_system_and_template_ranking(self):
+        import scripts.sw_connect as sw_connect
+
+        def _make_ref_plane(normal):
+            feat = mock.MagicMock()
+            feat.GetTypeName2.return_value = "RefPlane"
+            spec = mock.MagicMock()
+            tf = mock.MagicMock()
+            # ArrayData rows 0/1/2 = local X, Y, Z -> normal is [6:9]
+            tf.ArrayData = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, normal[0], normal[1], normal[2], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            spec.Transform = tf
+            feat.GetSpecificFeature2.return_value = spec
+            return feat
+
+        # Y-up 模板：Front 法向 (0,0,1)，Top 法向 (0,1,0)
+        m_yup = mock.MagicMock()
+        m_yup.GetType.return_value = 1
+        m_yup.FeatureByName.side_effect = lambda nm: {
+            "Front Plane": _make_ref_plane((0.0, 0.0, 1.0)),
+            "Top Plane": _make_ref_plane((0.0, 1.0, 0.0)),
+        }.get(nm)
+        m_yup.GetUserPreferenceIntegerValue.side_effect = lambda pref: 2 if pref == 158 else 0
+        c_yup = sw_connect._detect_coordinate_system(m_yup)
+        u_yup = sw_connect.inspect_document_unit_system(m_yup)
+        self.assertEqual(c_yup["coordinate_system"], "y_up")
+        self.assertEqual(c_yup["up_axis"], "Y")
+        self.assertEqual(u_yup["unit_system"], "MMGS")
+        self.assertEqual(u_yup["linear_unit"], "mm")
+
+        # SW 2025/2026+ Z-up 模板：Front 法向 (0,-1,0)，Top 法向 (0,0,1)
+        m_zup = mock.MagicMock()
+        m_zup.GetType.return_value = 1
+        m_zup.FeatureByName.side_effect = lambda nm: {
+            "前视基准面": _make_ref_plane((0.0, -1.0, 0.0)),
+            "上视基准面": _make_ref_plane((0.0, 0.0, 1.0)),
+        }.get(nm)
+        m_zup.GetUserPreferenceIntegerValue.side_effect = lambda pref: 3 if pref == 158 else 3
+        c_zup = sw_connect._detect_coordinate_system(m_zup)
+        u_zup = sw_connect.inspect_document_unit_system(m_zup)
+        self.assertEqual(c_zup["coordinate_system"], "z_up")
+        self.assertEqual(c_zup["up_axis"], "Z")
+        self.assertEqual(u_zup["unit_system"], "IPS")
+        self.assertEqual(u_zup["linear_unit"], "in")
+
+        # 工程图与空 Mock 安全返回 unknown 不报错
+        m_drw = mock.MagicMock()
+        m_drw.GetType.return_value = 3
+        self.assertEqual(sw_connect._detect_coordinate_system(m_drw)["coordinate_system"], "unknown")
+
+        # 模板优先级：最新年份 + 公制模板优于旧年份/英制/教程模板
+        ranked = sw_connect._rank_template_candidates([
+            r"C:\ProgramData\SolidWorks\SOLIDWORKS 2024\templates\Part_inch.prtdot",
+            r"C:\ProgramData\SolidWorks\SOLIDWORKS 2026\templates\Tutorial\Part.prtdot",
+            r"C:\ProgramData\SolidWorks\SOLIDWORKS 2024\templates\gb_part.prtdot",
+            r"C:\ProgramData\SolidWorks\SOLIDWORKS 2026\templates\gb_part.prtdot",
+        ])
+        self.assertEqual(ranked[0], r"C:\ProgramData\SolidWorks\SOLIDWORKS 2026\templates\gb_part.prtdot")
+
+        # solidworks_new_document 响应同时透出 coordinate_system 与 unit_system
+        import server as sw_server
+
+        sw_server._load_automation_modules()
+        m_zup.GetTitle.return_value = "PartZ.SLDPRT"
+        m_zup.GetPathName.return_value = ""
+        with mock.patch.object(sw_server, "_backend_connect", return_value=(mock.MagicMock(), None)), \
+             mock.patch.object(sw_server, "new_document", return_value=m_zup), \
+             mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **kw: json.dumps(op())):
+            raw_new = sw_server.solidworks_new_document(sw_server.SolidWorksNewDocumentInput(doc_type="part"))
+            parsed_new = json.loads(raw_new)
+            self.assertEqual(parsed_new["status"], "ok")
+            self.assertEqual(parsed_new["coordinate_system"], "z_up")
+            self.assertEqual(parsed_new["unit_system"], "IPS")
+            self.assertEqual(parsed_new["document"]["coordinate_system"], "z_up")
+            self.assertEqual(parsed_new["document"]["unit_system"], "IPS")
+
+
 if __name__ == "__main__":
     unittest.main()
