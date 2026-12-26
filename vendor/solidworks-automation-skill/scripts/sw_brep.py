@@ -60,9 +60,6 @@ def _extract_face_normal(face: Any, surf: Any = None) -> Optional[List[float]]:
             if isinstance(params, (list, tuple)) and len(params) >= 6:
                 # SolidWorks API: PlaneParams = [nx, ny, nz, rootX, rootY, rootZ]
                 norm = _normalize_vec3(params[0:3])
-                if norm is None:
-                    # 仅在 [0:3] 严格为零向量时兼容旧测试桩数据
-                    norm = _normalize_vec3(params[3:6])
                 if norm is not None:
                     sense = _safe_call(face, "FaceInSurfaceSense", default=None)
                     if isinstance(sense, bool) and sense:

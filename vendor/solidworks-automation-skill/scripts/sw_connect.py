@@ -1898,20 +1898,32 @@ def get_sw_version(sw):
 
 
 _SW_YEAR_IN_PATH_RE = re.compile(r"SOLIDWORKS\s+(\d{4})", re.IGNORECASE)
+# 来源于 SolidWorks.Interop.swconst.dll 官方枚举 swUnitSystem_e
 _SW_UNIT_SYSTEM_MAP = {
-    0: ("CGS", "cm"),
-    1: ("MKS", "m"),
-    2: ("MMGS", "mm"),
-    3: ("IPS", "in"),
-    4: ("custom", None),
+    1: ("CGS", "cm"),      # swUnitSystem_CGS = 1
+    2: ("MKS", "m"),       # swUnitSystem_MKS = 2
+    3: ("IPS", "in"),      # swUnitSystem_IPS = 3
+    4: ("custom", None),   # swUnitSystem_Custom = 4
+    5: ("MMGS", "mm"),     # swUnitSystem_MMGS = 5
 }
-_SW_LINEAR_UNIT_MAP = {
-    0: "mm",
-    1: "cm",
-    2: "m",
-    3: "in",
-    4: "ft",
+# 来源于 SolidWorks.Interop.swconst.dll 官方枚举 swLengthUnit_e
+_SW_LENGTH_UNIT_MAP = {
+    0: "mm",        # swMM = 0
+    1: "cm",        # swCM = 1
+    2: "m",         # swMETER = 2
+    3: "in",        # swINCHES = 3
+    4: "ft",        # swFEET = 4
+    5: "ft_in",     # swFEETINCHES = 5
+    6: "angstrom",  # swANGSTROM = 6
+    7: "nm",        # swNANOMETER = 7
+    8: "um",        # swMICRON = 8
+    9: "mil",       # swMIL = 9
+    10: "uin",      # swUIN = 10
 }
+_SW_LINEAR_UNIT_MAP = _SW_LENGTH_UNIT_MAP
+# 来源于 SolidWorks.Interop.swconst.dll 官方枚举 swUserPreferenceIntegerValue_e
+_SW_PREF_UNIT_SYSTEM = 263  # swUserPreferenceIntegerValue_e.swUnitSystem = 263
+_SW_PREF_UNITS_LINEAR = 47  # swUserPreferenceIntegerValue_e.swUnitsLinear = 47
 
 
 def _rank_template_candidates(matches, doc_type="part"):
@@ -2084,17 +2096,17 @@ def inspect_document_unit_system(model):
     if model is None:
         return result
     try:
-        # swUnitSystem = 158
-        raw_sys = get_com_member(model, "GetUserPreferenceIntegerValue", 158, default=None)
+        # SolidWorks.Interop.swconst.dll: swUserPreferenceIntegerValue_e.swUnitSystem = 263
+        raw_sys = get_com_member(model, "GetUserPreferenceIntegerValue", _SW_PREF_UNIT_SYSTEM, default=None)
         if isinstance(raw_sys, int) and not isinstance(raw_sys, bool) and raw_sys in _SW_UNIT_SYSTEM_MAP:
             unit_sys, linear = _SW_UNIT_SYSTEM_MAP[raw_sys]
             result["unit_system"] = unit_sys
             result["linear_unit"] = linear
         if result["linear_unit"] is None:
-            # swUnitsLinear = 159
-            raw_lin = get_com_member(model, "GetUserPreferenceIntegerValue", 159, default=None)
-            if isinstance(raw_lin, int) and not isinstance(raw_lin, bool) and raw_lin in _SW_LINEAR_UNIT_MAP:
-                result["linear_unit"] = _SW_LINEAR_UNIT_MAP[raw_lin]
+            # SolidWorks.Interop.swconst.dll: swUserPreferenceIntegerValue_e.swUnitsLinear = 47
+            raw_lin = get_com_member(model, "GetUserPreferenceIntegerValue", _SW_PREF_UNITS_LINEAR, default=None)
+            if isinstance(raw_lin, int) and not isinstance(raw_lin, bool) and raw_lin in _SW_LENGTH_UNIT_MAP:
+                result["linear_unit"] = _SW_LENGTH_UNIT_MAP[raw_lin]
     except Exception:
         pass
     return result

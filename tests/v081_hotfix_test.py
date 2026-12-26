@@ -955,7 +955,7 @@ class TestBatch2M0ToM4Hotfix(unittest.TestCase):
         surf_plane = mock.MagicMock()
         surf_plane.IsPlane.return_value = True
         surf_plane.IsCylinder.return_value = False
-        surf_plane.PlaneParams = [0, 0, 0, 0, 0, 2.0]
+        surf_plane.PlaneParams = [0, 0, 2.0, 0, 0, 0]
         face_plane.GetSurface.return_value = surf_plane
 
         face_zero = mock.MagicMock()
@@ -1286,7 +1286,10 @@ class TestBatch2M0ToM4Hotfix(unittest.TestCase):
             rollback_fn=lambda: None,
             adjust_fn=sw_self_heal.default_graph_adjust_fn,
         )
-        self.assertEqual(heal_res["status"], "healed")
+        # P2-3: 当 adjustment_applied=False（纯方程图无可调参数）时提前退出，不空跑重复轮次
+        self.assertEqual(heal_res["status"], "failed")
+        self.assertEqual(heal_res["rounds"], 1)
+        self.assertEqual(calls["n"], 1)
         self.assertFalse(heal_res["history"][0]["adjustment_applied"])
         self.assertEqual(
             heal_res["history"][0]["adjusted_params"]["nodes"][0]["parameters"]["radius_m"],

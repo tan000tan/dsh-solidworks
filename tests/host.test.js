@@ -583,25 +583,34 @@ for line in sys.stdin:
     const res1 = await imgOnlyTool.execute({}, exec1)
     const summary1 = JSON.parse(res1.text)
     check(summary1.status === 'ok' && summary1.imageCount === 1, 'v0.8.2-MC1: pure-image MCP result yields structured summary instead of result:null')
-    const projected1 = imgOnlyTool.projectContent(exec1, res1)
+    // P0-1: 传入真实 DSH ToolExecutionResult ({ isError: false, value, content })
+    const dshOk1 = { isError: false, value: res1, content: [{ type: 'text', text: res1.text }] }
+    const projected1 = imgOnlyTool.projectContent(exec1, dshOk1)
     check(Array.isArray(projected1) && projected1.length === 2, 'v0.8.2-MC1: projectContent emits text + attachment image block')
     check(projected1[1]?.type === 'image' && projected1[1]?.attachment?.attachmentId === 'att-0', 'v0.8.2-MC1: image block uses attachment ref (not raw base64)')
     check(Buffer.isBuffer(savedPayloads[0]?.[0]?.data) && savedPayloads[0][0].mediaType === 'image/png', 'v0.8.2-MC1: saveImages receives decoded Buffer and mediaType')
-    // WeakMap entry cleaned up after first projectContent read
-    const projectedAgain = imgOnlyTool.projectContent(exec1, res1)
-    check(projectedAgain.length === 1 && projectedAgain[0].type === 'text', 'v0.8.2-MC1: WeakMap entry cleared after projectContent')
+    // WeakMap entry cleaned up after first projectContent read -> 无图调用必须严格返回 undefined
+    const projectedAgain = imgOnlyTool.projectContent(exec1, dshOk1)
+    check(projectedAgain === undefined, 'v0.8.2-P0-1: WeakMap cleared and non-image projectContent strictly returns undefined')
+
+    // P0-1: 报错工具结果 (isError: true) 绝不被覆盖，严格返回 undefined 且清理 WeakMap
+    const execErr = { callId: 'img-err' }
+    const resErr = await imgOnlyTool.execute({}, execErr)
+    const dshErr = { isError: true, error: 'tool failed', content: [{ type: 'text', text: 'tool failed' }] }
+    check(imgOnlyTool.projectContent(execErr, dshErr) === undefined, 'v0.8.2-P0-1: isError:true result strictly returns undefined in projectContent')
+    check(imgOnlyTool.projectContent(execErr, { isError: false, value: resErr, content: [{ type: 'text', text: resErr.text }] }) === undefined, 'v0.8.2-P0-1: WeakMap entry cleaned up even when isError:true')
 
     // Mixed response filters out disallowed SVG mimeType
     const mixedTool = withAttachCtx.registered.get('solidworks_health_check')
     const exec2 = { callId: 'img-2' }
     const res2 = await mixedTool.execute({}, exec2)
-    const projected2 = mixedTool.projectContent(exec2, res2)
+    const projected2 = mixedTool.projectContent(exec2, { isError: false, value: res2, content: [{ type: 'text', text: res2.text }] })
     check(projected2.length === 2 && projected2[1]?.attachment?.mediaType === 'image/png', 'v0.8.2-MC1: disallowed image MIME (svg) is filtered out')
   } finally {
     await c1?.()
   }
 
-  // 2b. Without ctx.attachments -> output.render() & projectContent() strictly return [{type:'text', text}]
+  // 2b. Without ctx.attachments -> output.render() returns text-only & projectContent() strictly returns undefined
   const noAttachCtx = makeCtx()
   const c2 = await apply(noAttachCtx, {
     mode: 'read-only',
@@ -616,11 +625,59 @@ for line in sys.stdin:
     const exec3 = { callId: 'img-3' }
     const res3 = await imgOnlyTool.execute({}, exec3)
     const rendered = imgOnlyTool.output.render({}, res3)
-    const projected = imgOnlyTool.projectContent(exec3, res3)
+    const projected = imgOnlyTool.projectContent(exec3, { isError: false, value: res3, content: [{ type: 'text', text: res3.text }] })
     check(rendered.length === 1 && rendered[0].type === 'text', 'v0.8.2-MC1: without attachments output.render returns text-only')
-    check(projected.length === 1 && projected[0].type === 'text', 'v0.8.2-MC1: without attachments projectContent returns text-only (no raw image block)')
+    check(projected === undefined, 'v0.8.2-P0-1: without attachments projectContent strictly returns undefined (preserves host default content)')
   } finally {
     await c2?.()
+  }
+
+  // 2c. P1-5: 纯文本模型 (inputModalities: ['text']) 跳过 saveImages 降级为纯文本；多模态模型正常放行
+  const modalitySaved = []
+  const modalityCtx = {
+    ...makeCtx(),
+    get: (key) => {
+      if (key === 'attachments') {
+        return {
+          saveImages: async (items) => {
+            modalitySaved.push(items)
+            return items.map((item, i) => ({ attachmentId: `m-att-${i}`, mediaType: item.mediaType }))
+          },
+        }
+      }
+      if (key === 'llm') {
+        return {
+          resolveModelInfo: (provider, model) => {
+            if (provider === 'deepseek' && model === 'deepseek-chat') return { inputModalities: ['text'] }
+            if (provider === 'openai' && model === 'gpt-4o') return { inputModalities: ['text', 'image'] }
+            return undefined
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const c3 = await apply(modalityCtx, {
+    mode: 'read-only',
+    pythonPath,
+    serverScript: imgStub,
+    serverCwd: imgTmp,
+    toolTimeoutMs: 10000,
+    startTimeoutMs: 20000,
+  })
+  try {
+    const imgOnlyTool = modalityCtx.registered.get('cadstudio_read_artifact')
+    const execTextOnly = { callId: 'img-text-only', session: { header: { id: 's-txt', provider: 'deepseek', model: 'deepseek-chat' } } }
+    const resTextOnly = await imgOnlyTool.execute({}, execTextOnly)
+    const projTextOnly = imgOnlyTool.projectContent(execTextOnly, { isError: false, value: resTextOnly, content: [{ type: 'text', text: resTextOnly.text }] })
+    check(modalitySaved.length === 0 && projTextOnly === undefined, 'v0.8.2-P1-5: text-only model (inputModalities:[text]) skips saveImages and degrades to plain text')
+
+    const execVision = { callId: 'img-vision', session: { header: { id: 's-vis', provider: 'openai', model: 'gpt-4o' } } }
+    const resVision = await imgOnlyTool.execute({}, execVision)
+    const projVision = imgOnlyTool.projectContent(execVision, { isError: false, value: resVision, content: [{ type: 'text', text: resVision.text }] })
+    check(modalitySaved.length === 1 && Array.isArray(projVision) && projVision[1]?.type === 'image', 'v0.8.2-P1-5: multimodal model (inputModalities:[text,image]) saves and projects image attachment')
+  } finally {
+    await c3?.()
     try { fs.rmSync(imgTmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
 }
@@ -676,13 +733,114 @@ for line in sys.stdin:
   check(drainCtx.registered.size === 0, 'v0.8.2-MC1: cleanup withdrew all registered tools')
 }
 
-// 4. workingDirectory.host() remote Fail-Closed
+// 3b. P1-3: cleanup() timeout racing with startClientWithRoots automatically closes orphan nextClient
+{
+  const orphanTmp = fs.mkdtempSync(join(os.tmpdir(), 'dsh-host-p1-3-orphan-'))
+  const pidsFile = join(orphanTmp, 'pids.log')
+  const slowFlag = join(orphanTmp, 'slow.flag')
+  const dir1 = join(orphanTmp, 'dir1')
+  const dir2 = join(orphanTmp, 'dir2')
+  fs.mkdirSync(dir1)
+  fs.mkdirSync(dir2)
+  const slowStub = join(orphanTmp, 'slow-init-stub.py')
+  fs.writeFileSync(slowStub, `
+import json, os, sys, time
+
+PIDS_FILE = ${JSON.stringify(pidsFile)}
+SLOW_FLAG = ${JSON.stringify(slowFlag)}
+
+with open(PIDS_FILE, "a", encoding="utf-8") as f:
+    f.write(f"{os.getpid()}\\n")
+    f.flush()
+
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    method = m.get("method")
+    if method == "initialize":
+        if os.path.exists(SLOW_FLAG):
+            time.sleep(0.45)
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "slow-init", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [
+            {"name": "solidworks_health_check", "description": "ping", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+        ]}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": json.dumps({"status": "ok", "pid": os.getpid()})}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "not supported"}})
+`)
+
+  const orphanCtx = makeCtx()
+  const orphanCleanup = await apply(orphanCtx, {
+    mode: 'read-only',
+    pythonPath,
+    serverScript: slowStub,
+    serverCwd: orphanTmp,
+    toolTimeoutMs: 10000,
+    startTimeoutMs: 20000,
+  })
+  try {
+    const pingTool = orphanCtx.registered.get('solidworks_health_check')
+    // 标记下一次 spawn 慢启动（模拟 ensureClientSynced fallback 重启触发 startClientWithRoots）
+    fs.writeFileSync(slowFlag, '1')
+    const callP = pingTool.execute({}, { callId: 'orphan-sync', session: { header: { id: 's-orphan', cwd: dir2 } } })
+
+    // 等待第 2 个子进程被拉起并开始慢 initialize
+    const waitStart = Date.now()
+    let pids = []
+    while (Date.now() - waitStart < 5000) {
+      if (fs.existsSync(pidsFile)) {
+        pids = fs.readFileSync(pidsFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(Number)
+        if (pids.length >= 2) break
+      }
+      await new Promise(r => setTimeout(r, 25))
+    }
+    check(pids.length >= 2, `v0.8.2-P1-3: concurrent fallback startClientWithRoots spawned orphan child (pids=${pids.join(',')})`)
+
+    // cleanup 在极短排空超时内返回，随后慢 initialize 返回时必须自动关闭孤儿 nextClient
+    await orphanCleanup({ drainTimeoutMs: 30, killTimeoutMs: 500 })
+    await callP.catch(() => {})
+
+    const orphanPid = pids[1]
+    let orphanAlive = true
+    const exitWaitStart = Date.now()
+    while (Date.now() - exitWaitStart < 4000) {
+      try {
+        process.kill(orphanPid, 0)
+        await new Promise(r => setTimeout(r, 50))
+      } catch {
+        orphanAlive = false
+        break
+      }
+    }
+    check(!orphanAlive, `v0.8.2-P1-3: orphan nextClient (pid=${orphanPid}) was automatically closed after cleanup() timeout`)
+  } finally {
+    await orphanCleanup?.().catch(() => {})
+    try { fs.rmSync(orphanTmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// 4. P0-2: workingDirectory.host() 真实 DSH 契约 ({ id, cwd } 远端拒止 vs undefined 本地放行)
 {
   const remoteTmp = fs.mkdtempSync(join(os.tmpdir(), 'dsh-host-mc1-remote-'))
   const remoteCtx = {
     ...makeCtx(),
     get: (key) => key === 'workingDirectory' ? {
-      host: () => ({ type: 'ssh', isRemote: true }),
+      host: (sess) => {
+        if (sess?.header?.id === 'rs-dsh-remote') return { id: 'ssh-1', cwd: '/remote/dir' }
+        if (sess?.header?.id === 'rs-unknown-obj') return { cwd: '/unknown/host/dir' }
+        if (sess?.header?.id === 'rs-local-undef') return undefined
+        return { type: 'ssh', isRemote: true }
+      },
       get: () => remoteTmp,
     } : undefined,
   }
@@ -699,11 +857,23 @@ for line in sys.stdin:
   })
   try {
     const tool = remoteCtx.registered.get('stub_export')
-    const res = JSON.parse((await tool.execute(
-      { output_path: join(remoteTmp, 'remote.step') },
-      { session: { header: { id: 'rs1', cwd: remoteTmp } } },
+    const resRemoteId = JSON.parse((await tool.execute(
+      { output_path: join(remoteTmp, 'remote-id.step') },
+      { session: { header: { id: 'rs-dsh-remote', cwd: remoteTmp } } },
     )).text)
-    check(res.status === 'refused' && res.code === 'PATH_OUTSIDE_ALLOWED_ROOTS', 'v0.8.2-MC1: remote workingDirectory host fails closed without falling back to header.cwd')
+    check(resRemoteId.status === 'refused' && resRemoteId.code === 'PATH_OUTSIDE_ALLOWED_ROOTS', 'v0.8.2-P0-2: real DSH remote host { id: "ssh-1", cwd: "/remote/dir" } fails closed')
+
+    const resUnknownObj = JSON.parse((await tool.execute(
+      { output_path: join(remoteTmp, 'unknown-obj.step') },
+      { session: { header: { id: 'rs-unknown-obj', cwd: remoteTmp } } },
+    )).text)
+    check(resUnknownObj.status === 'refused' && resUnknownObj.code === 'PATH_OUTSIDE_ALLOWED_ROOTS', 'v0.8.2-P0-2: unknown non-empty hostInfo object fails closed')
+
+    const resLocalUndef = await tool.execute(
+      { output_path: join(remoteTmp, 'local-ok.step') },
+      { session: { header: { id: 'rs-local-undef', cwd: remoteTmp } } },
+    )
+    check(!String(resLocalUndef?.text ?? '').includes('PATH_OUTSIDE_ALLOWED_ROOTS'), 'v0.8.2-P0-2: real DSH local host (undefined) passes policy root check')
   } finally {
     await rc?.()
     try { fs.rmSync(remoteTmp, { recursive: true, force: true }) } catch { /* best effort */ }
@@ -756,6 +926,15 @@ for line in sys.stdin:
       badPathCode = err.code
     }
     check(badPathCode === -32602, `v0.8.2-MC1: forbidden root syntax rejected with -32602 (got ${badPathCode})`)
+
+    // P1-1: roots: [] rejected with -32602 without clearing existing allowed roots
+    let emptyRootsCode = null
+    try {
+      await mcp.updateAllowedRoots({ nonce, roots: [], defaultCwd: '', timeoutMs: 10000 })
+    } catch (err) {
+      emptyRootsCode = err.code
+    }
+    check(emptyRootsCode === -32602 && mcp.pid === pidBefore, `v0.8.2-P1-1: empty roots:[] rejected with -32602 without restarting or clearing roots (got ${emptyRootsCode})`)
 
     // Concurrent stdout_lock test: mix hot-updates, bad-nonce errors, and tools/list concurrently
     const concurrentOps = [

@@ -195,6 +195,9 @@ def set_runtime_allowed_roots(roots: Iterable[str], default_cwd: str = "") -> di
             seen.add(key)
             normalized_roots.append(resolved)
 
+    if not normalized_roots:
+        raise ValueError("roots must not be empty")
+
     normalized_cwd = ""
     if default_cwd is not None:
         if not isinstance(default_cwd, str):
@@ -215,10 +218,7 @@ def set_runtime_allowed_roots(roots: Iterable[str], default_cwd: str = "") -> di
     }
 
 
-def parse_allowed_roots_env() -> list[str]:
-    """Parse `DSH_ALLOWED_ROOTS` strictly; empty or unset returns `[]` (fail closed)."""
-    with _RUNTIME_ROOTS_LOCK:
-        env_roots = os.environ.get("DSH_ALLOWED_ROOTS")
+def _parse_allowed_roots_str(env_roots: Optional[str]) -> list[str]:
     if env_roots is None or not str(env_roots).strip():
         return []
     try:
@@ -233,6 +233,20 @@ def parse_allowed_roots_env() -> list[str]:
             return [p.strip() for p in re.split(r"[;,]", str(env_roots)) if p.strip()]
         s = str(env_roots).strip()
         return [s] if s else []
+
+
+def read_runtime_roots_snapshot() -> tuple[list[str], Optional[str]]:
+    """在单次持锁内原子读取 (DSH_ALLOWED_ROOTS, DSH_DEFAULT_CWD) 快照，消除双读 TOCTOU。"""
+    with _RUNTIME_ROOTS_LOCK:
+        env_roots = os.environ.get("DSH_ALLOWED_ROOTS")
+        raw_default_cwd = (os.environ.get("DSH_DEFAULT_CWD") or "").strip() or None
+    return _parse_allowed_roots_str(env_roots), raw_default_cwd
+
+
+def parse_allowed_roots_env() -> list[str]:
+    """Parse `DSH_ALLOWED_ROOTS` strictly; empty or unset returns `[]` (fail closed)."""
+    roots, _ = read_runtime_roots_snapshot()
+    return roots
 
 
 def validate_path_against_allowed_roots(
@@ -254,15 +268,13 @@ def validate_path_against_allowed_roots(
         return False
 
     if allowed_roots is None:
-        effective_roots = parse_allowed_roots_env()
+        effective_roots, raw_default_cwd = read_runtime_roots_snapshot()
     else:
         effective_roots = [str(r).strip() for r in allowed_roots if isinstance(r, str) and str(r).strip()]
+        _, raw_default_cwd = read_runtime_roots_snapshot()
 
     if not effective_roots:
         return False
-
-    with _RUNTIME_ROOTS_LOCK:
-        raw_default_cwd = (os.environ.get("DSH_DEFAULT_CWD") or "").strip() or None
     raw_str = str(target_path).strip()
     is_abs = (
         os.path.isabs(raw_str)

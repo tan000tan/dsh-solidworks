@@ -261,22 +261,78 @@ def _default_geometry_sanity_check(
                     for n in nodes
                 )
                 if not has_through_cut:
+                    def _pos_mm(param_map: Dict[str, Any], key_mm: str, key_m: str) -> Optional[float]:
+                        v_mm = param_map.get(key_mm)
+                        if isinstance(v_mm, (int, float)) and not isinstance(v_mm, bool) and float(v_mm) > 0:
+                            return float(v_mm)
+                        v_m = param_map.get(key_m)
+                        if isinstance(v_m, (int, float)) and not isinstance(v_m, bool) and float(v_m) > 0:
+                            return float(v_m) * 1000.0
+                        return None
+
+                    def _collect_sketch_spans(param_map: Dict[str, Any], acc: List[float]) -> None:
+                        if not isinstance(param_map, dict):
+                            return
+                        for k_mm, k_m in (
+                            ("width_mm", "width_m"),
+                            ("height_mm", "height_m"),
+                            ("length_mm", "length_m"),
+                            ("size_x_mm", "size_x_m"),
+                            ("size_y_mm", "size_y_m"),
+                            ("diameter_mm", "diameter_m"),
+                        ):
+                            val = _pos_mm(param_map, k_mm, k_m)
+                            if val is not None:
+                                acc.append(val)
+                        rad = _pos_mm(param_map, "radius_mm", "radius_m")
+                        if rad is not None:
+                            acc.append(rad * 2.0)
+                        for a_mm, b_mm, a_m, b_m in (
+                            ("x1_mm", "x2_mm", "x1_m", "x2_m"),
+                            ("y1_mm", "y2_mm", "y1_m", "y2_m"),
+                        ):
+                            if (
+                                isinstance(param_map.get(a_mm), (int, float))
+                                and not isinstance(param_map.get(a_mm), bool)
+                                and isinstance(param_map.get(b_mm), (int, float))
+                                and not isinstance(param_map.get(b_mm), bool)
+                            ):
+                                diff = abs(float(param_map[b_mm]) - float(param_map[a_mm]))
+                                if diff > 0:
+                                    acc.append(diff)
+                            elif (
+                                isinstance(param_map.get(a_m), (int, float))
+                                and not isinstance(param_map.get(a_m), bool)
+                                and isinstance(param_map.get(b_m), (int, float))
+                                and not isinstance(param_map.get(b_m), bool)
+                            ):
+                                diff = abs(float(param_map[b_m]) - float(param_map[a_m])) * 1000.0
+                                if diff > 0:
+                                    acc.append(diff)
+                        entities = param_map.get("entities")
+                        if isinstance(entities, list):
+                            for ent in entities:
+                                if isinstance(ent, dict):
+                                    _collect_sketch_spans(ent, acc)
+
                     boss_depths_mm: List[float] = []
+                    sketch_spans_mm: List[float] = []
                     for n in nodes:
-                        if str(n.get("type", "")).lower() != "extrude_boss":
-                            continue
+                        ntype = str(n.get("type", "")).lower()
                         p = n.get("parameters") or {}
                         if not isinstance(p, dict):
                             continue
-                        if isinstance(p.get("depth_mm"), (int, float)) and not isinstance(p.get("depth_mm"), bool):
-                            if float(p["depth_mm"]) > 0:
-                                boss_depths_mm.append(float(p["depth_mm"]))
-                        elif isinstance(p.get("depth_m"), (int, float)) and not isinstance(p.get("depth_m"), bool):
-                            if float(p["depth_m"]) > 0:
-                                boss_depths_mm.append(float(p["depth_m"]) * 1000.0)
-                    if boss_depths_mm:
-                        expected_min_depth = min(boss_depths_mm)
-                        if min(dims) < expected_min_depth * 0.5 and max(dims) >= expected_min_depth:
+                        if ntype == "extrude_boss":
+                            depth_val = _pos_mm(p, "depth_mm", "depth_m")
+                            if depth_val is not None:
+                                boss_depths_mm.append(depth_val)
+                        elif ntype in ("sketch_2d", "sketch"):
+                            _collect_sketch_spans(p, sketch_spans_mm)
+                    # 仅当同时提取到了主拉伸深度与可解析的草图特征跨度（覆盖全部主轴尺度），
+                    # 才以 expected_min_span 判定几何坍缩，避免误杀细长方柱 (10x10x100) 或薄板 (5x50x80)
+                    if boss_depths_mm and sketch_spans_mm:
+                        expected_min_span = min(boss_depths_mm + sketch_spans_mm)
+                        if min(dims) < expected_min_span * 0.5 and max(dims) >= expected_min_span:
                             return "GEOMETRY_COLLAPSE_DETECTED"
     return None
 
@@ -392,8 +448,10 @@ class SelfHealingCadLoop:
             entry["adjustment_applied"] = adjustment_applied
             entry["adjusted_params"] = copy.deepcopy(adjusted_params)
             params = adjusted_params
+            if not adjustment_applied and round_idx < self.max_rounds:
+                break
 
-        return {"status": "failed", "rounds": self.max_rounds, "history": history}
+        return {"status": "failed", "rounds": len(history), "history": history}
 
 
 def default_graph_adjust_fn(

@@ -104,6 +104,18 @@ class TestMC2GeometryAndConvexity(unittest.TestCase):
         self.assertEqual(sw_brep._extract_face_normal(f_neg), [0.0, 0.0, -1.0])
         self.assertEqual(sw_edge_select._face_outward_normal_at_point(f_neg), (0.0, 0.0, -1.0))
 
+    def test_zero_normal_plane_params_never_falls_back_to_root_point(self):
+        import sw_brep
+
+        # P2-1: PlaneParams=[0,0,0, 1.0,2.0,3.0] 绝不把根点 [1,2,3] 当作法向返回
+        f_zero = _make_plane_face((0.0, 0.0, 0.0), root_pt=(1.0, 2.0, 3.0), sense=False)
+        f_zero.Normal = None
+        self.assertIsNone(sw_brep._extract_face_normal(f_zero))
+
+        # 若 face.Normal 有效则仍可安全兜底到 face.Normal
+        f_zero.Normal = (0.0, 1.0, 0.0)
+        self.assertEqual(sw_brep._extract_face_normal(f_zero), [0.0, 1.0, 0.0])
+
     def test_closed_circle_edge_none_vertices_no_error_and_center_backfill(self):
         import sw_edge_select
 
@@ -217,6 +229,7 @@ class TestMC2SelfHealPriorityAndSanity(unittest.TestCase):
 
         graph = {
             "nodes": {
+                "sk": {"type": "sketch_2d", "parameters": {"width_mm": 40.0, "height_mm": 40.0}},
                 "boss": {"type": "extrude_boss", "parameters": {"depth_mm": 20.0}},
                 "fillet": {"type": "fillet", "parameters": {"radius_mm": 30.0}},
             }
@@ -293,6 +306,101 @@ class TestMC2SelfHealPriorityAndSanity(unittest.TestCase):
         # VOLUME_ABOVE_MAX 缩减主基体深度
         adj_above = sw_self_heal.default_graph_adjust_fn(boss_only, 1, "VOLUME_ABOVE_MAX: 90000 > 50000")
         self.assertAlmostEqual(adj_above["nodes"]["boss"]["parameters"]["depth_mm"], 17.0)
+
+    def test_sanity_check_allows_slender_bar_and_thin_plate_but_catches_collapse(self):
+        import sw_self_heal
+
+        def _make_round(size_mm):
+            return {
+                "ok": True,
+                "volume_mm3": 10000.0,
+                "execution": {
+                    "success": True,
+                    "failed_nodes": [],
+                    "diagnostics": {"solid_body_count": 1, "faulty_features": []},
+                    "bounding_box": {"size_mm": size_mm},
+                },
+            }
+
+        # P1-2: 正常细长方柱 10x10x100 不得被误杀
+        slender_graph = {
+            "nodes": {
+                "sk": {"type": "sketch_2d", "parameters": {"width_mm": 10.0, "height_mm": 10.0}},
+                "boss": {"type": "extrude_boss", "parameters": {"depth_mm": 100.0}},
+            }
+        }
+        self.assertIsNone(sw_self_heal._default_geometry_sanity_check(_make_round([10.0, 10.0, 100.0]), slender_graph))
+
+        # P1-2: 正常薄板 5x50x80 不得被误杀
+        thin_plate_graph = {
+            "nodes": {
+                "sk": {"type": "sketch_2d", "parameters": {"width_mm": 50.0, "height_mm": 80.0}},
+                "boss": {"type": "extrude_boss", "parameters": {"depth_mm": 5.0}},
+            }
+        }
+        self.assertIsNone(sw_self_heal._default_geometry_sanity_check(_make_round([50.0, 80.0, 5.0]), thin_plate_graph))
+
+        # P1-2: 草图跨度缺失（无法静态解析）时不得误杀细长件
+        no_sketch_graph = {
+            "nodes": {
+                "boss": {"type": "extrude_boss", "parameters": {"depth_mm": 100.0}},
+            }
+        }
+        self.assertIsNone(sw_self_heal._default_geometry_sanity_check(_make_round([10.0, 10.0, 100.0]), no_sketch_graph))
+
+        # P1-2: 40x40x20 坍缩至 40x40x6 精准拦截
+        collapsed_graph = {
+            "nodes": {
+                "sk": {"type": "sketch_2d", "parameters": {"width_mm": 40.0, "height_mm": 40.0}},
+                "boss": {"type": "extrude_boss", "parameters": {"depth_mm": 20.0}},
+            }
+        }
+        self.assertEqual(
+            sw_self_heal._default_geometry_sanity_check(_make_round([40.0, 40.0, 6.0]), collapsed_graph),
+            "GEOMETRY_COLLAPSE_DETECTED",
+        )
+
+        # P1-2: 圆形草图 (radius_mm=20 -> span=40) 同样准确拦截坍缩并放行细长圆柱
+        circle_collapsed = {
+            "nodes": {
+                "sk": {"type": "sketch_2d", "parameters": {"shape": "circle", "radius_mm": 20.0}},
+                "boss": {"type": "extrude_boss", "parameters": {"depth_mm": 20.0}},
+            }
+        }
+        self.assertEqual(
+            sw_self_heal._default_geometry_sanity_check(_make_round([40.0, 40.0, 6.0]), circle_collapsed),
+            "GEOMETRY_COLLAPSE_DETECTED",
+        )
+        circle_slender = {
+            "nodes": {
+                "sk": {"type": "sketch_2d", "parameters": {"shape": "circle", "radius_mm": 5.0}},
+                "boss": {"type": "extrude_boss", "parameters": {"depth_mm": 100.0}},
+            }
+        }
+        self.assertIsNone(sw_self_heal._default_geometry_sanity_check(_make_round([10.0, 10.0, 100.0]), circle_slender))
+
+    def test_self_heal_early_exits_when_no_adjustment_applied(self):
+        import sw_self_heal
+
+        calls = {"n": 0}
+        rollbacks = {"n": 0}
+
+        def _exec(_params):
+            calls["n"] += 1
+            return {"ok": False, "volume_mm3": 0.0, "error": "unrecoverable"}
+
+        loop = sw_self_heal.SelfHealingCadLoop(max_rounds=3)
+        res = loop.run_with_healing(
+            initial_params={"nodes": [{"id": "n1", "type": "sketch_2d", "parameters": {}}]},
+            execute_fn=_exec,
+            rollback_fn=lambda: rollbacks.__setitem__("n", rollbacks["n"] + 1),
+            adjust_fn=lambda p, _r, _e: p,
+        )
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["rounds"], 1)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(rollbacks["n"], 1)
+        self.assertFalse(res["history"][0]["adjustment_applied"])
 
 
 class TestMC2DrawingWarnAndBomTrim(unittest.TestCase):
@@ -636,14 +744,14 @@ class TestMC3MultimodalPreviewRotAndCoordSystem(unittest.TestCase):
             feat.GetSpecificFeature2.return_value = spec
             return feat
 
-        # Y-up 模板：Front 法向 (0,0,1)，Top 法向 (0,1,0)
+        # Y-up 模板：Front 法向 (0,0,1)，Top 法向 (0,1,0)；swconst.dll: swUnitSystem=263, swUnitSystem_MMGS=5
         m_yup = mock.MagicMock()
         m_yup.GetType.return_value = 1
         m_yup.FeatureByName.side_effect = lambda nm: {
             "Front Plane": _make_ref_plane((0.0, 0.0, 1.0)),
             "Top Plane": _make_ref_plane((0.0, 1.0, 0.0)),
         }.get(nm)
-        m_yup.GetUserPreferenceIntegerValue.side_effect = lambda pref: 2 if pref == 158 else 0
+        m_yup.GetUserPreferenceIntegerValue.side_effect = lambda pref: 5 if pref == 263 else 0
         c_yup = sw_connect._detect_coordinate_system(m_yup)
         u_yup = sw_connect.inspect_document_unit_system(m_yup)
         self.assertEqual(c_yup["coordinate_system"], "y_up")
@@ -651,14 +759,25 @@ class TestMC3MultimodalPreviewRotAndCoordSystem(unittest.TestCase):
         self.assertEqual(u_yup["unit_system"], "MMGS")
         self.assertEqual(u_yup["linear_unit"], "mm")
 
-        # SW 2025/2026+ Z-up 模板：Front 法向 (0,-1,0)，Top 法向 (0,0,1)
+        # swUnitSystem_MKS=2, swUnitSystem_CGS=1, swUnitSystem_Custom=4 + swUnitsLinear=47 -> swINCHES=3
+        m_mks = mock.MagicMock()
+        m_mks.GetUserPreferenceIntegerValue.side_effect = lambda pref: 2 if pref == 263 else 2
+        self.assertEqual(sw_connect.inspect_document_unit_system(m_mks), {"unit_system": "MKS", "linear_unit": "m"})
+        m_cgs = mock.MagicMock()
+        m_cgs.GetUserPreferenceIntegerValue.side_effect = lambda pref: 1 if pref == 263 else 1
+        self.assertEqual(sw_connect.inspect_document_unit_system(m_cgs), {"unit_system": "CGS", "linear_unit": "cm"})
+        m_custom = mock.MagicMock()
+        m_custom.GetUserPreferenceIntegerValue.side_effect = lambda pref: 4 if pref == 263 else (3 if pref == 47 else None)
+        self.assertEqual(sw_connect.inspect_document_unit_system(m_custom), {"unit_system": "custom", "linear_unit": "in"})
+
+        # SW 2025/2026+ Z-up 模板：Front 法向 (0,-1,0)，Top 法向 (0,0,1)；swUnitSystem_IPS=3
         m_zup = mock.MagicMock()
         m_zup.GetType.return_value = 1
         m_zup.FeatureByName.side_effect = lambda nm: {
             "前视基准面": _make_ref_plane((0.0, -1.0, 0.0)),
             "上视基准面": _make_ref_plane((0.0, 0.0, 1.0)),
         }.get(nm)
-        m_zup.GetUserPreferenceIntegerValue.side_effect = lambda pref: 3 if pref == 158 else 3
+        m_zup.GetUserPreferenceIntegerValue.side_effect = lambda pref: 3 if pref == 263 else 3
         c_zup = sw_connect._detect_coordinate_system(m_zup)
         u_zup = sw_connect.inspect_document_unit_system(m_zup)
         self.assertEqual(c_zup["coordinate_system"], "z_up")
@@ -696,6 +815,31 @@ class TestMC3MultimodalPreviewRotAndCoordSystem(unittest.TestCase):
             self.assertEqual(parsed_new["unit_system"], "IPS")
             self.assertEqual(parsed_new["document"]["coordinate_system"], "z_up")
             self.assertEqual(parsed_new["document"]["unit_system"], "IPS")
+
+
+class TestAuditPathSecurityRootsAndSnapshot(unittest.TestCase):
+    """验证 P1-1 拒绝空 roots 清空白名单与 P2-2 单锁原子双读快照。"""
+
+    def test_set_runtime_allowed_roots_rejects_empty_and_preserves_existing(self):
+        import path_security
+
+        with tempfile.TemporaryDirectory(prefix="dsh_sw_p1_1_roots_") as td:
+            root_dir = str(Path(td).resolve())
+            with mock.patch.dict(os.environ, {}, clear=False):
+                updated = path_security.set_runtime_allowed_roots([root_dir], default_cwd=root_dir)
+                self.assertEqual(updated["roots"], [root_dir])
+                self.assertEqual(updated["default_cwd"], root_dir)
+
+                with self.assertRaises(ValueError):
+                    path_security.set_runtime_allowed_roots([], default_cwd="")
+
+                # 既有白名单与 default_cwd 必须完好保留，且单一持锁快照返回一致元组
+                roots_snap, cwd_snap = path_security.read_runtime_roots_snapshot()
+                self.assertEqual(roots_snap, [root_dir])
+                self.assertEqual(cwd_snap, root_dir)
+                self.assertTrue(
+                    path_security.validate_path_against_allowed_roots("sub/part.SLDPRT")
+                )
 
 
 if __name__ == "__main__":

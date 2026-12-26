@@ -10,8 +10,8 @@
 | 基线分支 / Commit | `main` @ `b85308c` (`v0.8.1` 封版基线) |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | **`0.8.1`（`feat/v0.8.2` 开发中，尚未升版打 Tag）** |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） -> `v0.8.1` |
-| 当前微循环 | **v0.8.2 离线三连微循环（MC-1 / MC-2 / MC-3 全绿收口）** |
-| 门禁状态 | `[v0.8.2 4 道离线门禁全绿（20/20 JS 249 断言 + 59/59 Python 484 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
+| 当前微循环 | **v0.8.2 离线三连微循环 + 审计缺陷（2 P0 + 5 P1 + 3 P2）全绿收口** |
+| 门禁状态 | `[v0.8.2 4 道离线门禁全绿（20/20 JS 258 断言 + 59/59 Python 488 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -138,4 +138,5 @@
 - **`v0.8.2` 离线三连施工已收口（`feat/v0.8.2`）**：
   1. **MC-1**：多分隔符（`.` / `/` / `:`）命名空间护栏、四步幂等优雅排空卸载（含待批中止与 `setup.js` 跟踪清理）、DSH `0.3.0-rc.5` `ctx.attachments.saveImages + WeakMap + ToolDefinition.projectContent` 真实多模态图像通道（无 `attachments` 时严格降级纯文本）、`server.py` `stdout_lock` + `CapacityLimiter(1)` 零竞态串行化与 `DSH_CONTROL_NONCE` 鉴权 `host.updateAllowedRoots` 零重启热更新、`workingDirectory.host?()` 远端宿主 Fail-Closed、`businessOutcome()` 识别 `healed`/`warn`/`review_required`；
   2. **MC-2**：`sw_self_heal.py` 收紧无 spec 时 `geom_ok` 防坍缩/报错假绿并改为局部修饰特征（圆角/倒角/孔/切除）优先收敛、`sw_brep.py` + `sw_edge_select.py` 双文件修复 `PlaneParams[0:3]` + `FaceInSurfaceSense()`、闭合圆边 `None` 顶点守卫与 `CircleParams` 圆心回填、`describe_convexity` 改用微分几何 $s = (\mathbf{n}_0 \times \mathbf{t}_0) \cdot \mathbf{n}_1$（彻底删除 `GetBox()` 兜底）、2D 工程图缺 `PyMuPDF` 且 PDF 已落盘时降级为 `warn`、`sw_delivery.py` BOM 空白属性 `.strip()` 回退文件名；
-  3. **MC-3**：`sw_review.py` + `server.py` 新增 2×2 四视图 PNG 角标拼图与四阶 `<= 256 KB` 自适应压缩（缺 Pillow 优雅降级）并清除 `sw_review.py:561` 硬编码 `GetActiveObject`、`sw_process.py` + `sw_connect.py` 实现 Win32 `EnumWindows` Z-Order 排序与 ROT Moniker `!SolidWorks_PID_<pid>` 真多实例绑定、`sw_connect.py` + `server.py` 接入只读 Z-up/Y-up 坐标系与 `MMGS` 单位制检测及模板最新年份公制优先排序。
+  3. **MC-3**：`sw_review.py` + `server.py` 新增 2×2 四视图 PNG 角标拼图与四阶 `<= 256 KB` 自适应压缩（缺 Pillow 优雅降级）并清除 `sw_review.py:561` 硬编码 `GetActiveObject`、`sw_process.py` + `sw_connect.py` 实现 Win32 `EnumWindows` Z-Order 排序与 ROT Moniker `!SolidWorks_PID_<pid>` 真多实例绑定、`sw_connect.py` + `server.py` 接入只读 Z-up/Y-up 坐标系与 `MMGS` 单位制检测及模板最新年份公制优先排序；
+  4. **步骤 5 审计清零（2 P0 + 5 P1 + 3 P2）**：`lib/index.js` 修复 `projectContent` 对无图/报错结果返回 `undefined` 防抹空、`isRemoteHostInfo` 适配真实 DSH `{ id, cwd }` 远端契约（Fail-Closed）、多模态能力探测 `llm.resolveModelInfo().inputModalities`（纯文本模型跳过 `saveImages`）、`cleanup()` 超时与 `startClientWithRoots`/`setup` 并发防孤儿进程泄露、空 `effectiveRoots` 不覆盖共享活跃子进程白名单；`path_security.py` 拒绝空 `roots: []` 并新增单锁原子快照 `read_runtime_roots_snapshot()`；`sw_self_heal.py` 联合 `boss_depths_mm` 与草图跨度防误杀正常细长件/薄板并在 `adjustment_applied=False` 时提前 `break`；`sw_connect.py` 按 `SolidWorks.Interop.swconst.dll` 反射权威值修正 `swUnitSystem=263`/`swUnitsLinear=47` 与 `swUnitSystem_e`/`swLengthUnit_e`；`sw_brep.py` 移除危险 `PlaneParams[3:6]` 回退。
