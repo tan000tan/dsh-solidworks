@@ -86,13 +86,25 @@ pythoncom, win32com_client, VARIANT = import_com_dependencies()
 
 try:
 
-    from .sw_process import solidworks_processes, list_solidworks_instances, is_instance_responding, get_instance_window_title
+    from .sw_process import (
+        solidworks_processes,
+        list_solidworks_instances,
+        is_instance_responding,
+        get_instance_window_title,
+        detect_blocking_modal_dialogs,
+    )
 
     from .sw_job_object import init_orphan_guard, assign_process_to_job
 
 except ImportError:
 
-    from sw_process import solidworks_processes, list_solidworks_instances, is_instance_responding, get_instance_window_title
+    from sw_process import (
+        solidworks_processes,
+        list_solidworks_instances,
+        is_instance_responding,
+        get_instance_window_title,
+        detect_blocking_modal_dialogs,
+    )
 
     try:
 
@@ -456,13 +468,225 @@ class SolidWorksConnectionError(RuntimeError):
 
 
 
-    def __init__(self, code, stage, message):
+    def __init__(self, code, stage, message, diagnostics=None):
 
         self.code = code
 
         self.stage = stage
 
+        self.diagnostics = (
+            dict(diagnostics)
+            if isinstance(diagnostics, dict)
+            else ({} if diagnostics is None else {"detail": diagnostics})
+        )
+
         super().__init__(f"[{code}] {stage}: {message}")
+
+
+DEFAULT_MODAL_FAST_FAIL_GRACE_S = 6.0
+
+
+def _resolve_modal_fast_fail_grace_s(modal_fast_fail_grace_s=None) -> float:
+    """解析冷启动阻塞模态弹窗连续持续快败阈值（秒），支持参数与环境变量覆盖。"""
+    if modal_fast_fail_grace_s is not None:
+        return float(modal_fast_fail_grace_s)
+    for env_name in ("DSH_SW_MODAL_FAST_FAIL_GRACE_S", "SW_MODAL_FAST_FAIL_GRACE_S"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+    return DEFAULT_MODAL_FAST_FAIL_GRACE_S
+
+
+def _build_blocking_modal_error(
+    primary_dialog: dict,
+    *,
+    dialogs: list,
+    waited_seconds: float,
+    persisted_seconds: float,
+    grace_seconds: float,
+) -> SolidWorksConnectionError:
+    title = str(primary_dialog.get("title") or "")
+    class_name = str(primary_dialog.get("class_name") or "")
+    pid = int(primary_dialog.get("pid") or 0)
+    process_name = str(primary_dialog.get("process_name") or "")
+    hwnd = int(primary_dialog.get("hwnd") or 0)
+    reason = str(primary_dialog.get("reason") or "")
+    waited_r = round(max(0.0, float(waited_seconds)), 3)
+    persisted_r = round(max(0.0, float(persisted_seconds)), 3)
+    grace_r = round(max(0.0, float(grace_seconds)), 3)
+    proc_tag = f"{pid} ({process_name})" if process_name else str(pid)
+    message = (
+        f"检测到阻塞性 SolidWorks 模态弹窗，已中止冷启动等待（已等待 {waited_r:.2f}s，"
+        f"弹窗连续存在 {persisted_r:.2f}s >= 阈值 {grace_r:.2f}s）："
+        f"标题={title!r}, 类名={class_name!r}, PID={proc_tag}。"
+        f"请手动在桌面处理该弹窗（产品激活/许可证确认/警告）后重试。"
+    )
+    diagnostics = {
+        "title": title,
+        "class_name": class_name,
+        "pid": pid,
+        "process_name": process_name,
+        "hwnd": hwnd,
+        "reason": reason,
+        "waited_seconds": waited_r,
+        "persisted_seconds": persisted_r,
+        "grace_seconds": grace_r,
+        "dialog": dict(primary_dialog),
+        "dialogs": [dict(d) for d in dialogs if isinstance(d, dict)],
+        "action_required": "请手动在桌面关闭或完成该 SolidWorks 模态弹窗后重试连接。",
+    }
+    return SolidWorksConnectionError("SW_BLOCKING_MODAL_DIALOG", "launch", message, diagnostics=diagnostics)
+
+
+class _BlockingModalTracker:
+    """追踪冷启动与 COM 就绪等待期间同一阻塞模态弹窗的连续存在时长，达阈值立即快败。"""
+
+    def __init__(self, grace_seconds: float, *, started_at=None, clock=None):
+        self.grace_seconds = float(grace_seconds)
+        self._clock = clock or time.monotonic
+        self.started_at = self._clock() if started_at is None else float(started_at)
+        self._first_seen = {}
+
+    @staticmethod
+    def _dialog_key(dialog: dict):
+        return (
+            int(dialog.get("hwnd") or 0),
+            int(dialog.get("pid") or 0),
+            str(dialog.get("class_name") or ""),
+            str(dialog.get("title") or ""),
+        )
+
+    def check(self, target_pids=None) -> None:
+        if self.grace_seconds < 0:
+            return
+        now = self._clock()
+        try:
+            dialogs = detect_blocking_modal_dialogs(target_pids=target_pids) or []
+        except Exception:
+            return
+
+        active_keys = set()
+        for dlg in dialogs:
+            if not isinstance(dlg, dict):
+                continue
+            key = self._dialog_key(dlg)
+            active_keys.add(key)
+            first_ts = self._first_seen.setdefault(key, now)
+            persisted = max(0.0, now - first_ts)
+            if persisted >= self.grace_seconds:
+                waited = max(0.0, now - self.started_at)
+                raise _build_blocking_modal_error(
+                    dlg,
+                    dialogs=dialogs,
+                    waited_seconds=waited,
+                    persisted_seconds=persisted,
+                    grace_seconds=self.grace_seconds,
+                )
+
+        # 清除已消失的瞬态窗口，防止闪现弹窗跨次累计误杀
+        for stale_key in list(self._first_seen.keys()):
+            if stale_key not in active_keys:
+                del self._first_seen[stale_key]
+
+
+def _unmarshal_or_return_com_object(raw_obj, marshal_stream):
+    if (
+        marshal_stream is not None
+        and pythoncom is not None
+        and hasattr(pythoncom, "CoGetInterfaceAndReleaseStream")
+        and hasattr(pythoncom, "IID_IDispatch")
+    ):
+        try:
+            disp = pythoncom.CoGetInterfaceAndReleaseStream(marshal_stream, pythoncom.IID_IDispatch)
+            if win32com_client is not None and hasattr(win32com_client, "Dispatch"):
+                return win32com_client.Dispatch(disp)
+            return disp
+        except Exception:
+            pass
+    return raw_obj
+
+
+def _dispatch_with_modal_guard(prog_id, modal_tracker, target_pids=None):
+    """
+    在守护线程中执行 win32com_client.Dispatch(prog_id)，主轮询循环同步检测阻塞模态弹窗。
+    若同一阻塞弹窗连续存在超过阈值且 COM 仍未就绪，立即中止等待并抛出 SW_BLOCKING_MODAL_DIALOG。
+    """
+    done_event = threading.Event()
+    aborted_event = threading.Event()
+    state = {"obj": None, "stream": None, "error": None}
+
+    def _runner():
+        co_inited = False
+        if os.name == "nt":
+            try:
+                if not _is_default_desktop():
+                    import ctypes
+                    import win32con
+                    import win32service
+
+                    hdesk = win32service.OpenDesktop("Default", 0, False, win32con.MAXIMUM_ALLOWED)
+                    ctypes.windll.user32.SetThreadDesktop(int(hdesk))
+            except Exception:
+                pass
+            if pythoncom is not None and hasattr(pythoncom, "CoInitialize"):
+                try:
+                    pythoncom.CoInitialize()
+                    co_inited = True
+                except Exception:
+                    pass
+        try:
+            obj = win32com_client.Dispatch(prog_id)
+            if aborted_event.is_set():
+                obj = None
+                return
+            if (
+                os.name == "nt"
+                and pythoncom is not None
+                and hasattr(obj, "_oleobj_")
+                and hasattr(pythoncom, "CoMarshalInterThreadInterfaceInStream")
+                and hasattr(pythoncom, "IID_IDispatch")
+            ):
+                try:
+                    state["stream"] = pythoncom.CoMarshalInterThreadInterfaceInStream(
+                        pythoncom.IID_IDispatch, obj._oleobj_
+                    )
+                    obj = None
+                except Exception:
+                    state["obj"] = obj
+            else:
+                state["obj"] = obj
+        except Exception as exc:
+            state["error"] = exc
+        finally:
+            if co_inited and pythoncom is not None and hasattr(pythoncom, "CoUninitialize"):
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+            done_event.set()
+
+    dispatch_thread = threading.Thread(target=_runner, name="DSH-SolidWorks-DispatchGuard", daemon=True)
+    dispatch_thread.start()
+
+    grace = modal_tracker.grace_seconds if modal_tracker is not None else DEFAULT_MODAL_FAST_FAIL_GRACE_S
+    poll_interval = min(0.25, max(0.005, grace / 5.0)) if grace > 0 else 0.01
+
+    try:
+        while not done_event.is_set():
+            if modal_tracker is not None:
+                modal_tracker.check(target_pids=target_pids)
+            done_event.wait(timeout=poll_interval)
+    except SolidWorksConnectionError:
+        aborted_event.set()
+        raise
+
+    if state["error"] is not None:
+        raise state["error"]
+
+    return _unmarshal_or_return_com_object(state["obj"], state["stream"])
 
 
 
@@ -795,13 +1019,27 @@ def _read_active_document(sw):
 
 
 
-def _wait_until_ready(sw, timeout_seconds):
+def _wait_until_ready(
+    sw,
+    timeout_seconds,
+    *,
+    modal_tracker=None,
+    modal_fast_fail_grace_s=None,
+    target_pids=None,
+    launch_started_at=None,
+):
 
-    """等待 COM 服务器可读，避免固定 sleep 导致 UI 假死。"""
+    """等待 COM 服务器可读，避免固定 sleep 导致 UI 假死；若阻塞模态弹窗持续超时则立即快败。"""
 
     deadline = time.monotonic() + max(0.1, float(timeout_seconds))
 
     last_error = None
+
+    if modal_tracker is None:
+        modal_tracker = _BlockingModalTracker(
+            _resolve_modal_fast_fail_grace_s(modal_fast_fail_grace_s),
+            started_at=launch_started_at,
+        )
 
     try:
 
@@ -810,6 +1048,9 @@ def _wait_until_ready(sw, timeout_seconds):
     except Exception:
 
         worker = None
+
+    grace = modal_tracker.grace_seconds if modal_tracker is not None else DEFAULT_MODAL_FAST_FAIL_GRACE_S
+    poll_sleep = min(0.1, max(0.005, grace / 5.0)) if grace > 0 else 0.01
 
     while time.monotonic() < deadline:
 
@@ -829,7 +1070,10 @@ def _wait_until_ready(sw, timeout_seconds):
 
             last_error = exc
 
-            time.sleep(0.1)
+            if modal_tracker is not None:
+                modal_tracker.check(target_pids=target_pids)
+
+            time.sleep(poll_sleep)
 
     raise SolidWorksConnectionError(
 
@@ -1483,7 +1727,15 @@ def is_launch_allowed(allow_launch=None):
     return (env_launch in {"1", "true", "yes"}) and (env_mode != "read-only")
 
 
-def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metadata=False, target_pid=None, allow_launch=None):
+def connect_solidworks(
+    version=None,
+    wait_seconds=5,
+    visible=True,
+    return_metadata=False,
+    target_pid=None,
+    allow_launch=None,
+    modal_fast_fail_grace_s=None,
+):
 
     """
 
@@ -1503,6 +1755,10 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
         target_pid: 指定连接的目标 SolidWorks 进程 PID（多实例支持）
 
+        allow_launch: 是否允许在无运行实例时冷启动 SolidWorks
+
+        modal_fast_fail_grace_s: 冷启动阻塞模态弹窗连续持续快败阈值（秒，默认 6.0，可由 DSH_SW_MODAL_FAST_FAIL_GRACE_S 覆盖）
+
 
 
     返回:
@@ -1515,7 +1771,17 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
     if worker and threading.current_thread() != worker._thread:
 
-        return worker.execute(lambda: connect_solidworks(version, wait_seconds, visible, return_metadata, target_pid, allow_launch))
+        return worker.execute(
+            lambda: connect_solidworks(
+                version,
+                wait_seconds,
+                visible,
+                return_metadata,
+                target_pid,
+                allow_launch,
+                modal_fast_fail_grace_s=modal_fast_fail_grace_s,
+            )
+        )
 
     effective_allow_launch = is_launch_allowed(allow_launch)
 
@@ -1599,6 +1865,12 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
         except Exception as attach_error:
 
+            modal_grace_s = _resolve_modal_fast_fail_grace_s(modal_fast_fail_grace_s)
+            launch_started_at = time.monotonic()
+            modal_tracker = _BlockingModalTracker(modal_grace_s, started_at=launch_started_at)
+            modal_target_pids = {requested_pid} if requested_pid is not None else None
+            poll_sleep = min(0.1, max(0.005, modal_grace_s / 5.0)) if modal_grace_s > 0 else 0.01
+
             try:
 
                 if before is None:
@@ -1621,7 +1893,9 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
                         except Exception:
 
-                            time.sleep(.1)
+                            modal_tracker.check(target_pids=modal_target_pids)
+
+                            time.sleep(poll_sleep)
 
                     if sw is None:
 
@@ -1630,17 +1904,27 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
                         try:
 
-                            worker = get_sta_worker()
-
-                            sw = worker.execute(lambda: win32com_client.Dispatch(prog_id))
+                            sw = _dispatch_with_modal_guard(
+                                prog_id,
+                                modal_tracker=modal_tracker,
+                                target_pids=modal_target_pids,
+                            )
 
                             dispatched = True
+
+                        except SolidWorksConnectionError:
+
+                            raise
 
                         except Exception as disp_err:
 
                             if is_co_e_server_exec_failure(disp_err):
+                                modal_tracker.check(target_pids=modal_target_pids)
                                 print(f"[诊断] 遭遇 CO_E_SERVER_EXEC_FAILURE (0x80080005)，等待已有进程进入就绪态并重试一次...")
-                                time.sleep(1.5)
+                                retry_end = time.monotonic() + 1.5
+                                while time.monotonic() < retry_end:
+                                    modal_tracker.check(target_pids=modal_target_pids)
+                                    time.sleep(poll_sleep)
                                 try:
                                     sw = _get_active_object(prog_id)
                                 except Exception:
@@ -1655,13 +1939,27 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                         raise SolidWorksConnectionError("SW_LAUNCH_PROHIBITED", "attach", "SolidWorks 未运行，且只读模式/只读工具调用禁止自动启动新进程")
 
                     try:
-                        sw = win32com_client.Dispatch(prog_id)
+                        sw = _dispatch_with_modal_guard(
+                            prog_id,
+                            modal_tracker=modal_tracker,
+                            target_pids=modal_target_pids,
+                        )
                         dispatched = True
+                    except SolidWorksConnectionError:
+                        raise
                     except Exception as first_disp_err:
                         if is_co_e_server_exec_failure(first_disp_err):
+                            modal_tracker.check(target_pids=modal_target_pids)
                             print(f"[诊断] Dispatch 启动抛出 CO_E_SERVER_EXEC_FAILURE (0x80080005)，尝试等待 2 秒并自动恢复重试...")
-                            time.sleep(2.0)
-                            sw = win32com_client.Dispatch(prog_id)
+                            retry_end = time.monotonic() + 2.0
+                            while time.monotonic() < retry_end:
+                                modal_tracker.check(target_pids=modal_target_pids)
+                                time.sleep(poll_sleep)
+                            sw = _dispatch_with_modal_guard(
+                                prog_id,
+                                modal_tracker=modal_tracker,
+                                target_pids=modal_target_pids,
+                            )
                             dispatched = True
                         else:
                             raise
@@ -1689,11 +1987,17 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
                 print(f"已连接 SolidWorks（ProgID: {prog_id}）")
 
-                _wait_until_ready(sw, wait_seconds)
+                _wait_until_ready(
+                    sw,
+                    wait_seconds,
+                    modal_tracker=modal_tracker,
+                    target_pids=modal_target_pids,
+                )
 
-            except SolidWorksConnectionError:
+            except SolidWorksConnectionError as conn_err:
 
-                close_owned_solidworks(sw, launched_here)
+                if conn_err.code != "SW_BLOCKING_MODAL_DIALOG":
+                    close_owned_solidworks(sw, launched_here)
 
                 raise
 
@@ -1709,7 +2013,15 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
 
 
-        _wait_until_ready(sw, wait_seconds)
+        if modal_fast_fail_grace_s is not None or requested_pid is not None:
+            _wait_until_ready(
+                sw,
+                wait_seconds,
+                modal_fast_fail_grace_s=modal_fast_fail_grace_s,
+                target_pids={requested_pid} if requested_pid is not None else None,
+            )
+        else:
+            _wait_until_ready(sw, wait_seconds)
 
         if dispatched and before is not None:
 

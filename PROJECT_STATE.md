@@ -10,8 +10,8 @@
 | 基线分支 / Commit | `main` @ `b85308c` (`v0.8.1` 封版基线) |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | **`0.8.1`（`feat/v0.8.2` 开发中，尚未升版打 Tag）** |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） -> `v0.8.1` |
-| 当前微循环 | **v0.8.2 R4-HELL A 层 12 项缺陷（DEF-01 ~ DEF-12）定点清零收口** |
-| 门禁状态 | `[v0.8.2 4 道离线门禁 + .venv-dsh-sw 双解释器全绿（20/20 JS 264 断言 + 59/59 Python 503 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
+| 当前微循环 | **v0.8.2 B-0 冷启动模态弹窗快败检测与纯净 0.8.2-dev 重打包** |
+| 门禁状态 | `[v0.8.2 4 道离线门禁 + .venv-dsh-sw 双解释器全绿（20/20 JS 264 断言 + 59/59 Python 507 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -156,3 +156,6 @@
      - `P1-03`：`sw_manufacturing.py:sheet_metal_edge_flange` 经 `get_com_member` 取 `ICustomBendAllowance` 并对裸 `PyIDispatch` 尝试 `win32com.client.Dispatch` 包装，移除异常吞噬并回读校验 `Type == 2`，失败即抛 `RuntimeError`；
      - `P2-06`：`sw_connect.py:open_document` 为 `LoadFile4` 补齐 `(model, errors)` 元组解包，`sw_native_wire.py:_import_step_via_com` 在 `save_document` 失败或抛异常时调用 `close_document(..., force_discard=True)` 回收草稿；
      - `P2-07`：`sw_edge_select.py:describe_edge` 入口及顶点/曲线读出统一经 `_wrap_com_object` 包装裸 `PyIDispatch`。
+  7. **B-0 冷启动模态弹窗 5–10s 快败检测**：
+     - `sw_process.py` 新增 64 位安全只读 Win32 探测函数 `detect_blocking_modal_dialogs(target_pids=None)`，精准识别归属 `SLDWORKS.exe`/子进程（如 `swlmwiz.exe`）的 `#32770` 带标题模态框与明确阻断关键词对话框，并基于 `IsWindowVisible`、`IsWindowEnabled`、`WS_CAPTION` 与 `Afx:` 主框架类排斥规则严防误杀启动 Splash 画面与常规应用窗口；
+     - `sw_connect.py` 新增 `_BlockingModalTracker` 与 `_dispatch_with_modal_guard`，在冷启动 `Dispatch`、已有实例附着轮询与 `_wait_until_ready` 中持续监测阻塞弹窗，连续超过阈值（默认 `modal_fast_fail_grace_s=6.0`，支持参数与 `DSH_SW_MODAL_FAST_FAIL_GRACE_S` 覆盖）即快败抛出 `SolidWorksConnectionError("SW_BLOCKING_MODAL_DIALOG", "launch", ..., diagnostics=...)`（不误杀弹窗进程、彻底告别 140s 盲等），并在 `server.py:_tool_error` 中以 `status="blocked"` 输出完整诊断载荷。

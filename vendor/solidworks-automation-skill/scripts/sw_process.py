@@ -462,6 +462,356 @@ def _enumerate_pid_windows(pid: int) -> Tuple[Optional[Dict[str, Any]], List[Dic
     return (main_win or fallback_win), modal_dialogs
 
 
+_GWL_STYLE = -16
+_WS_CAPTION = 0x00C00000
+
+_SW_BLOCKING_PROCESS_NAMES = frozenset({
+    "sldworks.exe",
+    "swlmwiz.exe",
+    "sldim.exe",
+    "swactivation.exe",
+    "swactivationwizard.exe",
+    "solidworkslicensing.exe",
+    "sldlicensing.exe",
+    "slderrorreport.exe",
+    "swerrreport.exe",
+})
+
+_BLOCKING_DIALOG_KEYWORDS = (
+    "产品激活",
+    "激活",
+    "许可证",
+    "activation",
+    "license",
+    "sign in",
+    "登录",
+    "trial",
+    "试用",
+    "solidworks 错误",
+    "solidworks error",
+    "solidworks 警告",
+    "solidworks warning",
+)
+
+_NON_DIALOG_WINDOW_CLASSES = frozenset({
+    "chrome_widgetwin_1",
+    "chrome_widgetwin_0",
+    "mozillawindowclass",
+    "cabinetwclass",
+    "notepad",
+    "consolewindowclass",
+    "cascadia_hosting_window_class",
+    "applicationframewindow",
+    "progman",
+    "workerw",
+    "shell_traywnd",
+})
+
+
+def _snapshot_process_table() -> Dict[int, Tuple[str, int]]:
+    """纯 Win32 64 位安全枚举当前系统进程表，返回 {pid: (process_name, parent_pid)}。"""
+    if os.name != "nt":
+        return {}
+
+    class _ProcEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("pid", wintypes.DWORD),
+            ("heap", ctypes.c_size_t),
+            ("module", wintypes.DWORD),
+            ("threads", wintypes.DWORD),
+            ("parent", wintypes.DWORD),
+            ("priority", wintypes.LONG),
+            ("flags", wintypes.DWORD),
+            ("name", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcEntry)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcEntry)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(2, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return {}
+
+    table: Dict[int, Tuple[str, int]] = {}
+    entry = _ProcEntry()
+    entry.dwSize = ctypes.sizeof(_ProcEntry)
+    try:
+        valid = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while valid:
+            table[int(entry.pid)] = (str(entry.name or ""), int(entry.parent))
+            valid = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return table
+
+
+def _enumerate_top_level_windows() -> List[Dict[str, Any]]:
+    """纯 Win32 64 位安全枚举可见顶层窗口元数据（含 IsWindowEnabled 与 WS_CAPTION 样式）。"""
+    if os.name != "nt":
+        return []
+
+    user32 = _get_isolated_user32()
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+    user32.IsWindowEnabled.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+
+    if hasattr(user32, "GetWindowLongPtrW"):
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+        def _get_style(hwnd) -> int:
+            return int(user32.GetWindowLongPtrW(hwnd, _GWL_STYLE)) & 0xFFFFFFFF
+    else:
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = wintypes.LONG
+
+        def _get_style(hwnd) -> int:
+            return int(user32.GetWindowLongW(hwnd, _GWL_STYLE)) & 0xFFFFFFFF
+
+    windows: List[Dict[str, Any]] = []
+
+    def enum_proc(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        enabled = bool(user32.IsWindowEnabled(hwnd))
+        if not enabled:
+            return True
+
+        wpid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+
+        cls_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        class_name = cls_buf.value
+
+        tlen = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if tlen > 0:
+            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+            user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+            title = tbuf.value
+
+        style = _get_style(hwnd)
+        windows.append({
+            "hwnd": int(hwnd),
+            "pid": int(wpid.value),
+            "class_name": class_name,
+            "title": title,
+            "style": style,
+            "visible": True,
+            "enabled": enabled,
+            "has_caption": bool((style & _WS_CAPTION) == _WS_CAPTION),
+        })
+        return True
+
+    cb = WNDENUMPROC(enum_proc)
+    try:
+        user32.EnumWindows(cb, 0)
+    except Exception:
+        return []
+    return windows
+
+
+def _is_sw_companion_process_name(process_name: str) -> bool:
+    low = (process_name or "").strip().casefold()
+    if not low:
+        return False
+    if low in _SW_BLOCKING_PROCESS_NAMES:
+        return True
+    if low.startswith("swlmwiz") or ("solidworks" in low and low.endswith(".exe")):
+        return True
+    return False
+
+
+def _resolve_sw_related_pids(
+    process_map: Dict[int, Tuple[str, int]],
+    target_pids=None,
+) -> set:
+    """汇总目标 SolidWorks 进程、其子进程树与 SolidWorks 许可/激活辅助进程 PID 集合。"""
+    explicit_targets: Optional[set] = None
+    if target_pids is not None:
+        explicit_targets = {
+            int(p)
+            for p in target_pids
+            if isinstance(p, int) and not isinstance(p, bool) and p > 0
+        }
+
+    root_pids = set()
+    companion_pids = set()
+    for pid, (proc_name, _ppid) in process_map.items():
+        low = (proc_name or "").casefold()
+        if explicit_targets is None:
+            if low == "sldworks.exe" or _is_sw_companion_process_name(low):
+                root_pids.add(int(pid))
+        else:
+            if int(pid) in explicit_targets:
+                root_pids.add(int(pid))
+            elif low != "sldworks.exe" and _is_sw_companion_process_name(low):
+                companion_pids.add(int(pid))
+
+    if explicit_targets is not None:
+        root_pids.update(explicit_targets)
+
+    related = set(root_pids) | set(companion_pids)
+    if not root_pids:
+        return related
+
+    # 向下/向上追溯最多 4 层父进程，捕获 SLDWORKS.exe 派生的激活/许可向导子进程
+    for pid, (_proc_name, ppid) in process_map.items():
+        if pid in related:
+            continue
+        cur = ppid
+        depth = 0
+        seen = {pid}
+        while cur and cur not in seen and depth < 4:
+            if cur in root_pids:
+                related.add(int(pid))
+                break
+            seen.add(cur)
+            parent_info = process_map.get(cur)
+            if not parent_info:
+                break
+            cur = parent_info[1]
+            depth += 1
+
+    return related
+
+
+def _match_blocking_keyword(title: str) -> Optional[str]:
+    low = (title or "").casefold()
+    for kw in _BLOCKING_DIALOG_KEYWORDS:
+        if kw.casefold() in low:
+            return kw
+    return None
+
+
+def _classify_blocking_modal_window(
+    win: Dict[str, Any],
+    *,
+    sw_related_pids: set,
+    process_map: Dict[int, Tuple[str, int]],
+    scoped_target_pids: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    判定单个顶层窗口是否为真实阻塞性 SolidWorks 模态弹窗。
+    严防误杀无标题窗、无 WS_CAPTION 的 Splash 启动画面及 SolidWorks 主框架窗口（Afx:）。
+    """
+    if not bool(win.get("visible", False)) or not bool(win.get("enabled", False)):
+        return None
+
+    title = str(win.get("title") or "").strip()
+    if not title:
+        return None
+
+    if "has_caption" in win:
+        has_caption = bool(win["has_caption"])
+    elif "style" in win:
+        has_caption = bool((int(win["style"]) & _WS_CAPTION) == _WS_CAPTION)
+    else:
+        has_caption = False
+    if not has_caption:
+        return None
+
+    class_name = str(win.get("class_name") or "").strip()
+    cls_low = class_name.casefold()
+    # 绝不误杀 SolidWorks MFC 主框架窗口 (Afx:...) 或显式 Splash 窗口类
+    if cls_low.startswith("afx:") or "splash" in cls_low:
+        return None
+
+    pid = int(win.get("pid") or 0)
+    hwnd = int(win.get("hwnd") or 0)
+    proc_info = process_map.get(pid)
+    process_name = str(win.get("process_name") or (proc_info[0] if proc_info else "") or "")
+    proc_low = process_name.casefold()
+    if scoped_target_pids:
+        is_sw_proc = (pid in sw_related_pids) or (
+            proc_low != "sldworks.exe" and _is_sw_companion_process_name(process_name)
+        )
+    else:
+        is_sw_proc = (pid in sw_related_pids) or _is_sw_companion_process_name(process_name)
+    matched_kw = _match_blocking_keyword(title)
+
+    reason: Optional[str] = None
+    # 类型 (a)：归属 SLDWORKS.exe 或其子进程/许可激活进程的 #32770 带标题标准模态对话框
+    if is_sw_proc and class_name == "#32770":
+        reason = f"sw_modal_dialog+keyword:{matched_kw}" if matched_kw else "sw_modal_dialog"
+    # 类型 (b)：标题命中明确阻断关键词的可见顶层对话框（排除常规浏览器/编辑器/终端主窗）
+    elif matched_kw is not None:
+        is_std_dialog = class_name == "#32770"
+        title_mentions_sw = ("solidworks" in title.casefold()) or ("3dexperience" in title.casefold())
+        is_non_dialog_shell = cls_low in _NON_DIALOG_WINDOW_CLASSES
+        if is_sw_proc or is_std_dialog or (title_mentions_sw and not is_non_dialog_shell):
+            reason = f"blocking_keyword_dialog:{matched_kw}"
+
+    if reason is None:
+        return None
+
+    return {
+        "pid": pid,
+        "process_name": process_name,
+        "hwnd": hwnd,
+        "class_name": class_name,
+        "title": title,
+        "reason": reason,
+    }
+
+
+def detect_blocking_modal_dialogs(target_pids=None) -> List[Dict[str, Any]]:
+    """
+    纯 Win32 只读探测阻塞 SolidWorks 冷启动或 COM 就绪的模态弹窗（如激活/许可/警告对话框）。
+
+    参数:
+        target_pids: 可选目标 PID 集合/列表；为 None 时扫描全部 SLDWORKS.exe 及其子进程与许可激活进程。
+
+    返回:
+        [{ pid, process_name, hwnd, class_name, title, reason }]
+    """
+    if os.name != "nt":
+        return []
+
+    if target_pids is not None:
+        normalized_targets = {
+            int(p)
+            for p in target_pids
+            if isinstance(p, int) and not isinstance(p, bool) and p > 0
+        }
+        if not normalized_targets:
+            return []
+    else:
+        normalized_targets = None
+
+    process_map = _snapshot_process_table()
+    windows = _enumerate_top_level_windows()
+    if not windows:
+        return []
+
+    sw_related_pids = _resolve_sw_related_pids(process_map, target_pids=normalized_targets)
+    results: List[Dict[str, Any]] = []
+    for win in windows:
+        classified = _classify_blocking_modal_window(
+            win,
+            sw_related_pids=sw_related_pids,
+            process_map=process_map,
+            scoped_target_pids=(normalized_targets is not None),
+        )
+        if classified is not None:
+            results.append(classified)
+    return results
+
+
 def get_solidworks_window_context(target_pid: Optional[int] = None) -> Dict[str, Any]:
     """
     纯 Win32 无 COM 探测 SolidWorks 窗口上下文、可见 #32770 模态弹窗与 UIPI 提权风险。

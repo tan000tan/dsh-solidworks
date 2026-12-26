@@ -3215,7 +3215,11 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
 
             payload["file_load_warnings"] = exc.warnings
 
-        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL"}:
+        diagnostics = getattr(exc, "diagnostics", None)
+        if isinstance(diagnostics, dict) and diagnostics:
+            payload["diagnostics"] = diagnostics
+
+        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_BLOCKING_MODAL_DIALOG"}:
 
             payload["status"] = "blocked"
 
@@ -3228,6 +3232,7 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
 _CONNECTION_PRECHECK_ERROR_CODES = frozenset({
     "SW_LAUNCH_PROHIBITED",
     "SW_LAUNCH_FAILED",
+    "SW_BLOCKING_MODAL_DIALOG",
     "SW_INSTANCE_NOT_READY",
     "SW_PROCESS_STATE_UNAVAILABLE",
     "SW_TARGET_PID_MISMATCH",

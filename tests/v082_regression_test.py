@@ -1750,5 +1750,452 @@ class TestV082ReviewHardeningFixes(unittest.TestCase):
         self.assertEqual(desc["direction"], (0.0, 0.0, 1.0))
 
 
+class TestB0ColdLaunchBlockingModalFastFail(unittest.TestCase):
+    """验证 v0.8.2 B-0：Win32 阻塞模态弹窗探测、冷启动快败、防误杀 Splash/瞬态窗与原有 SW_LAUNCH_FAILED 保留。"""
+
+    def test_b0_detect_blocking_modal_dialogs_classification_and_splash_exclusions(self):
+        import scripts.sw_process as sw_process
+
+        WS_CAPTION = sw_process._WS_CAPTION
+        WS_POPUP = 0x80000000
+
+        fake_procs = {
+            1000: ("SLDWORKS.exe", 500),
+            1001: ("swlmwiz.exe", 1000),
+            1002: ("3dx_child.exe", 1000),
+            2000: ("SLDWORKS.exe", 500),
+            3000: ("chrome.exe", 500),
+            3001: ("notepad.exe", 500),
+            4000: ("flexnet_helper.exe", 500),
+        }
+        fake_windows = [
+            # 1) 真实阻塞：SLDWORKS.exe 所属 #32770 激活对话框 -> 命中
+            {
+                "hwnd": 101,
+                "pid": 1000,
+                "class_name": "#32770",
+                "title": "SOLIDWORKS 产品激活",
+                "style": WS_CAPTION | WS_POPUP,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 2) 真实阻塞：swlmwiz.exe 子进程 #32770 许可证对话框 -> 命中
+            {
+                "hwnd": 102,
+                "pid": 1001,
+                "class_name": "#32770",
+                "title": "SOLIDWORKS License Activation",
+                "style": WS_CAPTION | WS_POPUP,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 3) 真实阻塞：SLDWORKS 子进程非 #32770 登录弹窗 -> 命中关键词
+            {
+                "hwnd": 103,
+                "pid": 1002,
+                "class_name": "HwndWrapper[3dx]",
+                "title": "3DEXPERIENCE Sign In",
+                "style": WS_CAPTION,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 4) 真实阻塞：外部进程 #32770 标题命中 SOLIDWORKS 错误 -> 命中
+            {
+                "hwnd": 104,
+                "pid": 4000,
+                "class_name": "#32770",
+                "title": "SOLIDWORKS 错误",
+                "style": WS_CAPTION | WS_POPUP,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 5) 严禁误杀：无标题 #32770 窗口
+            {
+                "hwnd": 201,
+                "pid": 1000,
+                "class_name": "#32770",
+                "title": "   ",
+                "style": WS_CAPTION | WS_POPUP,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 6) 严禁误杀：无 WS_CAPTION 的纯 Splash 启动画面
+            {
+                "hwnd": 202,
+                "pid": 1000,
+                "class_name": "#32770",
+                "title": "SOLIDWORKS 2026",
+                "style": WS_POPUP,
+                "visible": True,
+                "enabled": True,
+                "has_caption": False,
+            },
+            # 7) 严禁误杀：显式 Splash 类名
+            {
+                "hwnd": 203,
+                "pid": 1000,
+                "class_name": "SolidWorksSplashWnd",
+                "title": "SOLIDWORKS 2026 Trial",
+                "style": WS_CAPTION,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 8) 严禁误杀：SolidWorks MFC 主框架窗口 (Afx:)，即使文档名含 Trial/License
+            {
+                "hwnd": 204,
+                "pid": 1000,
+                "class_name": "Afx:00007FF612340000:8:00010003:00000000:00000000",
+                "title": "SOLIDWORKS 2026 SP4.1 - [License_Trial.SLDPRT]",
+                "style": WS_CAPTION,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 9) 严禁误杀：不可见或禁用窗口
+            {
+                "hwnd": 205,
+                "pid": 1000,
+                "class_name": "#32770",
+                "title": "产品激活",
+                "style": WS_CAPTION,
+                "visible": False,
+                "enabled": True,
+                "has_caption": True,
+            },
+            {
+                "hwnd": 206,
+                "pid": 1000,
+                "class_name": "#32770",
+                "title": "产品激活",
+                "style": WS_CAPTION,
+                "visible": True,
+                "enabled": False,
+                "has_caption": True,
+            },
+            # 10) 严禁误杀：浏览器 / 记事本等常规桌面应用窗口
+            {
+                "hwnd": 207,
+                "pid": 3000,
+                "class_name": "Chrome_WidgetWin_1",
+                "title": "Sign In - GitHub - Google Chrome",
+                "style": WS_CAPTION,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            {
+                "hwnd": 208,
+                "pid": 3001,
+                "class_name": "Notepad",
+                "title": "License.txt - 记事本",
+                "style": WS_CAPTION,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            # 11) 另一未选中实例 PID=2000 的普通 #32770 对话框（供 target_pids 范围检验）
+            {
+                "hwnd": 105,
+                "pid": 2000,
+                "class_name": "#32770",
+                "title": "SOLIDWORKS 提示",
+                "style": WS_CAPTION | WS_POPUP,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+        ]
+
+        with mock.patch.object(sw_process.os, "name", "nt"), \
+             mock.patch.object(sw_process, "_snapshot_process_table", return_value=fake_procs), \
+             mock.patch.object(sw_process, "_enumerate_top_level_windows", return_value=fake_windows):
+            all_hits = sw_process.detect_blocking_modal_dialogs()
+            self.assertEqual([h["hwnd"] for h in all_hits], [101, 102, 103, 104, 105])
+            for h in all_hits:
+                self.assertEqual(set(h.keys()), {"pid", "process_name", "hwnd", "class_name", "title", "reason"})
+            self.assertEqual(all_hits[0]["process_name"], "SLDWORKS.exe")
+            self.assertIn("sw_modal_dialog", all_hits[0]["reason"])
+            self.assertEqual(all_hits[1]["process_name"], "swlmwiz.exe")
+            self.assertIn("blocking_keyword_dialog", all_hits[2]["reason"])
+
+            # 指定 target_pids={1000} 时不误抓 PID=2000 的普通弹窗 (105)
+            scoped_hits = sw_process.detect_blocking_modal_dialogs(target_pids={1000})
+            self.assertEqual([h["hwnd"] for h in scoped_hits], [101, 102, 103, 104])
+
+    def test_b0_cold_launch_fast_fails_on_persisting_activation_modal_dialog(self):
+        import threading
+        import time
+        import scripts.sw_connect as sw_connect
+        import server as sw_server
+
+        class _SameThreadWorker:
+            def __init__(self):
+                self._thread = threading.current_thread()
+
+            def execute(self, fn):
+                return fn()
+
+        dispatch_release = threading.Event()
+
+        def _hanging_dispatch(_prog_id):
+            # 模拟 Windows COM SCM 120s+ 阻塞；测试结束时立即释放防止线程残留
+            dispatch_release.wait(timeout=10.0)
+            return mock.MagicMock()
+
+        activation_dialog = {
+            "pid": 43210,
+            "process_name": "swlmwiz.exe",
+            "hwnd": 987654,
+            "class_name": "#32770",
+            "title": "SOLIDWORKS 产品激活",
+            "reason": "sw_modal_dialog+keyword:产品激活",
+        }
+
+        class _NullLaunchGuard:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        try:
+            t0 = time.monotonic()
+            with mock.patch.object(sw_connect, "get_sta_worker", return_value=_SameThreadWorker()), \
+                 mock.patch.object(sw_connect, "ensure_solidworks_installed"), \
+                 mock.patch.object(sw_connect, "init_orphan_guard"), \
+                 mock.patch.object(sw_connect, "_LaunchGuard", _NullLaunchGuard), \
+                 mock.patch.object(sw_connect, "solidworks_processes", return_value={}), \
+                 mock.patch.object(sw_connect, "list_solidworks_instances", return_value=[]), \
+                 mock.patch.object(sw_connect, "_get_active_object", side_effect=RuntimeError("no active instance")), \
+                 mock.patch.object(sw_connect, "detect_blocking_modal_dialogs", return_value=[activation_dialog]), \
+                 mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=_hanging_dispatch):
+                with self.assertRaises(sw_connect.SolidWorksConnectionError) as ctx_err:
+                    sw_connect.connect_solidworks(
+                        allow_launch=True,
+                        wait_seconds=30,
+                        modal_fast_fail_grace_s=0.05,
+                    )
+            elapsed = time.monotonic() - t0
+        finally:
+            dispatch_release.set()
+
+        exc = ctx_err.exception
+        self.assertEqual(exc.code, "SW_BLOCKING_MODAL_DIALOG")
+        self.assertEqual(exc.stage, "launch")
+        # 毫秒级快败，绝不进入 30s / 140s 盲等
+        self.assertLess(elapsed, 1.5)
+        msg = str(exc)
+        self.assertIn("SOLIDWORKS 产品激活", msg)
+        self.assertIn("#32770", msg)
+        self.assertIn("43210", msg)
+        self.assertIn("手动", msg)
+        self.assertEqual(exc.diagnostics["title"], "SOLIDWORKS 产品激活")
+        self.assertEqual(exc.diagnostics["class_name"], "#32770")
+        self.assertEqual(exc.diagnostics["pid"], 43210)
+        self.assertGreaterEqual(exc.diagnostics["waited_seconds"], 0.04)
+        self.assertGreaterEqual(exc.diagnostics["persisted_seconds"], 0.05)
+
+        # 验证 server._tool_error 输出结构化 blocked 诊断载荷
+        err_payload = json.loads(sw_server._tool_error(exc, sw_server.ResponseFormat.JSON))
+        self.assertEqual(err_payload["status"], "blocked")
+        self.assertEqual(err_payload["error_code"], "SW_BLOCKING_MODAL_DIALOG")
+        self.assertEqual(err_payload["diagnostics"]["pid"], 43210)
+        self.assertEqual(err_payload["diagnostics"]["class_name"], "#32770")
+
+        # 验证环境变量 DSH_SW_MODAL_FAST_FAIL_GRACE_S 覆盖解析
+        with mock.patch.dict(os.environ, {"DSH_SW_MODAL_FAST_FAIL_GRACE_S": "0.12"}):
+            self.assertAlmostEqual(sw_connect._resolve_modal_fast_fail_grace_s(None), 0.12)
+
+    def test_b0_splash_and_transient_modal_never_false_fail_and_com_succeeds(self):
+        import threading
+        import time
+        import scripts.sw_connect as sw_connect
+        import scripts.sw_process as sw_process
+
+        class _SameThreadWorker:
+            def __init__(self):
+                self._thread = threading.current_thread()
+
+            def execute(self, fn):
+                return fn()
+
+        class _NullLaunchGuard:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        fake_sw = mock.MagicMock()
+        fake_sw.GetProcessID.return_value = 5150
+        fake_sw.RevisionNumber.return_value = "34.4.1"
+        fake_sw.ActiveDoc = None
+
+        # 子场景 A：仅存在无标题/无 WS_CAPTION 的正常 Splash 画面，COM 在 0.06s 后就绪（> 0.03s 阈值）-> 绝不误杀
+        splash_only_windows = [
+            {
+                "hwnd": 501,
+                "pid": 5150,
+                "class_name": "#32770",
+                "title": "",
+                "style": sw_process._WS_CAPTION,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+            {
+                "hwnd": 502,
+                "pid": 5150,
+                "class_name": "#32770",
+                "title": "SOLIDWORKS 2026",
+                "style": 0x80000000,
+                "visible": True,
+                "enabled": True,
+                "has_caption": False,
+            },
+            {
+                "hwnd": 503,
+                "pid": 5150,
+                "class_name": "Afx:00007FF600000000:8:00010003:00000000:00000000",
+                "title": "SOLIDWORKS 2026 SP4.1",
+                "style": sw_process._WS_CAPTION,
+                "visible": True,
+                "enabled": True,
+                "has_caption": True,
+            },
+        ]
+
+        def _slow_ok_dispatch(_prog_id):
+            time.sleep(0.06)
+            return fake_sw
+
+        orig_guard_flag = sw_connect._GUARD_RECOVERED_ONCE
+        try:
+            sw_connect._GUARD_RECOVERED_ONCE = True
+            with mock.patch.object(sw_connect, "get_sta_worker", return_value=_SameThreadWorker()), \
+                 mock.patch.object(sw_connect, "ensure_solidworks_installed"), \
+                 mock.patch.object(sw_connect, "init_orphan_guard"), \
+                 mock.patch.object(sw_connect, "_LaunchGuard", _NullLaunchGuard), \
+                 mock.patch.object(sw_connect, "solidworks_processes", return_value={}), \
+                 mock.patch.object(sw_connect, "list_solidworks_instances", return_value=[]), \
+                 mock.patch.object(sw_connect, "_get_active_object", side_effect=RuntimeError("not ready")), \
+                 mock.patch.object(sw_connect, "_get_process_create_time", return_value=12345.0), \
+                 mock.patch.object(sw_process.os, "name", "nt"), \
+                 mock.patch.object(sw_process, "_snapshot_process_table", return_value={5150: ("SLDWORKS.exe", 1)}), \
+                 mock.patch.object(sw_process, "_enumerate_top_level_windows", return_value=splash_only_windows), \
+                 mock.patch.object(sw_connect, "detect_blocking_modal_dialogs", side_effect=sw_process.detect_blocking_modal_dialogs), \
+                 mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=_slow_ok_dispatch):
+                sw_out, _ = sw_connect.connect_solidworks(
+                    allow_launch=True,
+                    wait_seconds=3,
+                    modal_fast_fail_grace_s=0.03,
+                )
+            self.assertIs(sw_out, fake_sw)
+
+            # 子场景 B：一闪而过的瞬态 #32770 弹窗（仅存在前 0.02s < 0.15s 阈值）-> 绝不误杀，COM 正常连接
+            t_start = time.monotonic()
+            transient_dlg = {
+                "pid": 5150,
+                "process_name": "SLDWORKS.exe",
+                "hwnd": 777,
+                "class_name": "#32770",
+                "title": "SOLIDWORKS 初始化提示",
+                "reason": "sw_modal_dialog",
+            }
+
+            def _transient_detect(target_pids=None):
+                return [transient_dlg] if (time.monotonic() - t_start) < 0.025 else []
+
+            def _dispatch_after_transient(_prog_id):
+                time.sleep(0.08)
+                return fake_sw
+
+            with mock.patch.object(sw_connect, "get_sta_worker", return_value=_SameThreadWorker()), \
+                 mock.patch.object(sw_connect, "ensure_solidworks_installed"), \
+                 mock.patch.object(sw_connect, "init_orphan_guard"), \
+                 mock.patch.object(sw_connect, "_LaunchGuard", _NullLaunchGuard), \
+                 mock.patch.object(sw_connect, "solidworks_processes", return_value={}), \
+                 mock.patch.object(sw_connect, "list_solidworks_instances", return_value=[]), \
+                 mock.patch.object(sw_connect, "_get_active_object", side_effect=RuntimeError("not ready")), \
+                 mock.patch.object(sw_connect, "_get_process_create_time", return_value=12345.0), \
+                 mock.patch.object(sw_connect, "detect_blocking_modal_dialogs", side_effect=_transient_detect), \
+                 mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=_dispatch_after_transient):
+                sw_out2, _ = sw_connect.connect_solidworks(
+                    allow_launch=True,
+                    wait_seconds=3,
+                    modal_fast_fail_grace_s=0.15,
+                )
+            self.assertIs(sw_out2, fake_sw)
+
+            # 子场景 C：Dispatch 返回后 _wait_until_ready 期间遇持久弹窗快败，且绝不误调 ExitApp 杀掉弹窗
+            busy_sw = mock.MagicMock()
+            busy_sw.GetProcessID.return_value = 6160
+            busy_sw.RevisionNumber.side_effect = RuntimeError("RPC_E_CALL_REJECTED")
+            with mock.patch.object(sw_connect, "get_sta_worker", return_value=_SameThreadWorker()), \
+                 mock.patch.object(sw_connect, "ensure_solidworks_installed"), \
+                 mock.patch.object(sw_connect, "init_orphan_guard"), \
+                 mock.patch.object(sw_connect, "_LaunchGuard", _NullLaunchGuard), \
+                 mock.patch.object(sw_connect, "solidworks_processes", return_value={}), \
+                 mock.patch.object(sw_connect, "list_solidworks_instances", return_value=[]), \
+                 mock.patch.object(sw_connect, "_get_active_object", side_effect=RuntimeError("not ready")), \
+                 mock.patch.object(sw_connect, "detect_blocking_modal_dialogs", return_value=[transient_dlg]), \
+                 mock.patch.object(sw_connect, "close_owned_solidworks") as m_close_owned, \
+                 mock.patch.object(sw_connect.win32com_client, "Dispatch", return_value=busy_sw):
+                with self.assertRaises(sw_connect.SolidWorksConnectionError) as ctx_ready:
+                    sw_connect.connect_solidworks(
+                        allow_launch=True,
+                        wait_seconds=10,
+                        modal_fast_fail_grace_s=0.04,
+                    )
+            self.assertEqual(ctx_ready.exception.code, "SW_BLOCKING_MODAL_DIALOG")
+            m_close_owned.assert_not_called()
+        finally:
+            sw_connect._GUARD_RECOVERED_ONCE = orig_guard_flag
+
+    def test_b0_no_modal_dialog_preserves_sw_launch_failed_path(self):
+        import threading
+        import scripts.sw_connect as sw_connect
+
+        class _SameThreadWorker:
+            def __init__(self):
+                self._thread = threading.current_thread()
+
+            def execute(self, fn):
+                return fn()
+
+        class _NullLaunchGuard:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with mock.patch.object(sw_connect, "get_sta_worker", return_value=_SameThreadWorker()), \
+             mock.patch.object(sw_connect, "ensure_solidworks_installed"), \
+             mock.patch.object(sw_connect, "init_orphan_guard"), \
+             mock.patch.object(sw_connect, "_LaunchGuard", _NullLaunchGuard), \
+             mock.patch.object(sw_connect, "solidworks_processes", return_value={}), \
+             mock.patch.object(sw_connect, "list_solidworks_instances", return_value=[]), \
+             mock.patch.object(sw_connect, "_get_active_object", side_effect=RuntimeError("not running")), \
+             mock.patch.object(sw_connect, "detect_blocking_modal_dialogs", return_value=[]), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=RuntimeError("REGDB_E_CLASSNOTREG")):
+            with self.assertRaises(sw_connect.SolidWorksConnectionError) as ctx_fail:
+                sw_connect.connect_solidworks(
+                    allow_launch=True,
+                    wait_seconds=5,
+                    modal_fast_fail_grace_s=0.05,
+                )
+
+        self.assertEqual(ctx_fail.exception.code, "SW_LAUNCH_FAILED")
+        self.assertEqual(ctx_fail.exception.stage, "launch")
+        self.assertIn("REGDB_E_CLASSNOTREG", str(ctx_fail.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
