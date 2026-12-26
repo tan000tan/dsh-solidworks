@@ -2420,7 +2420,9 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None,
                 if isinstance(raw_ap, str) and raw_ap.strip():
                     active_path_norm = _canonical_doc_path(raw_ap.strip())[0]
 
-            reclaimable = []
+            tier1_clean_saved = []
+            tier2_unsaved_drafts = []
+            tier2_dirty_saved = []
             for doc in docs:
                 if doc is active_doc:
                     continue
@@ -2437,21 +2439,64 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None,
                         continue
                 except Exception:
                     continue
-                if not dp:
-                    continue
+
                 save_flag = get_com_member(doc, "GetSaveFlag", default=None)
-                if save_flag is None or bool(save_flag):
-                    continue
-                reclaimable.append(doc)
+                if dp:
+                    if not validate_path_against_allowed_roots(dp):
+                        continue
+                    if save_flag is None:
+                        continue
+                    if not bool(save_flag):
+                        tier1_clean_saved.append((doc, dt or dp))
+                    else:
+                        tier2_dirty_saved.append((doc, dt or dp))
+                else:
+                    # 无物理路径的本会话新建未保存草稿（is_document_owned 已严格校验所有权）
+                    tier2_unsaved_drafts.append((doc, dt or "<unnamed_draft>"))
 
             current_count = len(preexisting_titles)
-            for doc in reclaimable:
-                if current_count < budget:
-                    break
-                close_res = close_document_verified(sw, model=doc)
-                if close_res.get("closed"):
+
+            def _reclaim_doc(target_doc, label: str, tier_tag: str) -> bool:
+                nonlocal preexisting_titles, current_count
+                before_n = current_count
+                try:
+                    closed_ok = bool(close_document(sw, target_doc, force_discard=True))
+                except Exception as exc:
+                    print(f"[SW_DOCUMENT_BUDGET][{tier_tag}] 跳过不可回收文档 '{label}': {exc}")
+                    return False
+                if closed_ok:
                     preexisting_titles = snapshot_open_documents(sw, strict=True)
                     current_count = len(preexisting_titles)
+                    if current_count >= before_n:
+                        verify_res = close_document_verified(sw, model=target_doc)
+                        if verify_res.get("closed"):
+                            preexisting_titles = snapshot_open_documents(sw, strict=True)
+                            current_count = len(preexisting_titles)
+                    if current_count < before_n:
+                        print(
+                            f"[SW_DOCUMENT_BUDGET][{tier_tag}] 已回收非活动自有文档 '{label}' "
+                            f"({before_n} -> {current_count}/{budget})"
+                        )
+                        return True
+                return False
+
+            # Tier 1（优先）：位于 allowedRoots 内且未标脏的非活动自有文档
+            for doc, label in tier1_clean_saved:
+                if current_count < budget:
+                    break
+                _reclaim_doc(doc, label, "Tier1-CleanSaved")
+
+            # Tier 2（仅当 Tier 1 回收完仍达预算上限时触发）：
+            # ① 本会话新建未保存草稿（dp == ""）；② allowedRoots 内已落盘但因内存测量/展开标脏的非活动自有文档
+            if current_count >= budget:
+                for doc, label in tier2_unsaved_drafts:
+                    if current_count < budget:
+                        break
+                    _reclaim_doc(doc, label, "Tier2-UnsavedDraft")
+                for doc, label in tier2_dirty_saved:
+                    if current_count < budget:
+                        break
+                    _reclaim_doc(doc, label, "Tier2-DirtySaved")
 
     if budget < 1 or len(preexisting_titles) >= budget:
 

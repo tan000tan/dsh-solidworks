@@ -370,6 +370,7 @@ def select_edge_by_semantics(
     max_length_mm: Optional[float] = None,
     circular: Optional[bool] = None,
     diameter_mm: Optional[float] = None,
+    diameter_tolerance_mm: float = 0.05,
     convex_only: bool = False,
     concave_only: bool = False,
     body_index: Optional[int] = None,
@@ -389,6 +390,7 @@ def select_edge_by_semantics(
         max_length_mm=max_length_mm,
         circular=circular,
         diameter_mm=diameter_mm,
+        diameter_tolerance_mm=diameter_tolerance_mm,
         convex_only=convex_only,
         concave_only=concave_only,
     )

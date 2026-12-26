@@ -482,6 +482,47 @@ if (approvedExporter) {
         check(hit !== undefined, 'v0.8.1-P2: auditLog recorded auto_approved_in_allowed_roots via policy-auto-approve')
       }
     }
+
+    // (v0.8.2-r4-hell / DEF-10) solidworks_set_custom_properties with physical units ("2700 kg/m3") + save:true
+    // auto-approves without PATH_OUTSIDE_ALLOWED_ROOTS, while solidworks_close_documents remains strictly approval-gated.
+    const propsTool = autoCtx.registered.get('solidworks_set_custom_properties')
+    check(propsTool !== undefined, 'v0.8.2-r4-hell: solidworks_set_custom_properties is published in full mode')
+    if (propsTool) {
+      const propRes = await propsTool.execute(
+        { properties: { Density: '2700 kg/m3', YieldStrength: '275 N/mm2' }, save: true },
+        {
+          session: { header: { id: 'auto-sess', cwd: autoTmp } },
+          agent: { session: { header: { id: 'auto-sess', cwd: autoTmp } } },
+        },
+      )
+      let propPayload = null
+      try { propPayload = JSON.parse(propRes?.text ?? '') } catch { /* non-JSON server error is fine */ }
+      check(
+        approvalCalls === 0
+          && propPayload?.code !== 'PATH_OUTSIDE_ALLOWED_ROOTS'
+          && propPayload?.code !== 'CONFIRMATION_REQUIRED'
+          && propPayload?.code !== 'APPROVAL_REJECTED',
+        `v0.8.2-r4-hell: custom_properties("2700 kg/m3", save:true) passed policy without path false-positive or approval deadlock (code=${propPayload?.code})`,
+      )
+    }
+
+    const closeTool = autoCtx.registered.get('solidworks_close_documents')
+    check(closeTool !== undefined, 'v0.8.2-r4-hell: solidworks_close_documents is published in full mode')
+    if (closeTool) {
+      const closeRes = await closeTool.execute(
+        { document_path: join(autoTmp, 'auto_part.SLDPRT') },
+        {
+          session: { header: { id: 'auto-sess', cwd: autoTmp } },
+          agent: { session: { header: { id: 'auto-sess', cwd: autoTmp } } },
+        },
+      )
+      let closePayload = null
+      try { closePayload = JSON.parse(closeRes?.text ?? '') } catch { /* ignore */ }
+      check(
+        approvalCalls >= 1 && closePayload?.code === 'APPROVAL_REJECTED',
+        `v0.8.2-r4-hell: solidworks_close_documents stays locked in AUTO_APPROVE_NEVER_TOOLS (calls=${approvalCalls}, code=${closePayload?.code})`,
+      )
+    }
   } finally {
     try { fs.rmSync(autoTmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }

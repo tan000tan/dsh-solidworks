@@ -10,8 +10,8 @@
 | 基线分支 / Commit | `main` @ `b85308c` (`v0.8.1` 封版基线) |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | **`0.8.1`（`feat/v0.8.2` 开发中，尚未升版打 Tag）** |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） -> `v0.8.1` |
-| 当前微循环 | **v0.8.2 离线三连微循环 + 审计缺陷（2 P0 + 5 P1 + 3 P2）全绿收口** |
-| 门禁状态 | `[v0.8.2 4 道离线门禁全绿（20/20 JS 258 断言 + 59/59 Python 488 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
+| 当前微循环 | **v0.8.2 R4-HELL A 层 12 项缺陷（DEF-01 ~ DEF-12）定点清零收口** |
+| 门禁状态 | `[v0.8.2 4 道离线门禁 + .venv-dsh-sw 双解释器全绿（20/20 JS 263 断言 + 59/59 Python 498 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -140,3 +140,12 @@
   2. **MC-2**：`sw_self_heal.py` 收紧无 spec 时 `geom_ok` 防坍缩/报错假绿并改为局部修饰特征（圆角/倒角/孔/切除）优先收敛、`sw_brep.py` + `sw_edge_select.py` 双文件修复 `PlaneParams[0:3]` + `FaceInSurfaceSense()`、闭合圆边 `None` 顶点守卫与 `CircleParams` 圆心回填、`describe_convexity` 改用微分几何 $s = (\mathbf{n}_0 \times \mathbf{t}_0) \cdot \mathbf{n}_1$（彻底删除 `GetBox()` 兜底）、2D 工程图缺 `PyMuPDF` 且 PDF 已落盘时降级为 `warn`、`sw_delivery.py` BOM 空白属性 `.strip()` 回退文件名；
   3. **MC-3**：`sw_review.py` + `server.py` 新增 2×2 四视图 PNG 角标拼图与四阶 `<= 256 KB` 自适应压缩（缺 Pillow 优雅降级）并清除 `sw_review.py:561` 硬编码 `GetActiveObject`、`sw_process.py` + `sw_connect.py` 实现 Win32 `EnumWindows` Z-Order 排序与 ROT Moniker `!SolidWorks_PID_<pid>` 真多实例绑定、`sw_connect.py` + `server.py` 接入只读 Z-up/Y-up 坐标系与 `MMGS` 单位制检测及模板最新年份公制优先排序；
   4. **步骤 5 审计清零（2 P0 + 5 P1 + 3 P2）**：`lib/index.js` 修复 `projectContent` 对无图/报错结果返回 `undefined` 防抹空、`isRemoteHostInfo` 适配真实 DSH `{ id, cwd }` 远端契约（Fail-Closed）、多模态能力探测 `llm.resolveModelInfo().inputModalities`（纯文本模型跳过 `saveImages`）、`cleanup()` 超时与 `startClientWithRoots`/`setup` 并发防孤儿进程泄露、空 `effectiveRoots` 不覆盖共享活跃子进程白名单；`path_security.py` 拒绝空 `roots: []` 并新增单锁原子快照 `read_runtime_roots_snapshot()`；`sw_self_heal.py` 联合 `boss_depths_mm` 与草图跨度防误杀正常细长件/薄板并在 `adjustment_applied=False` 时提前 `break`；`sw_connect.py` 按 `SolidWorks.Interop.swconst.dll` 反射权威值修正 `swUnitSystem=263`/`swUnitsLinear=47` 与 `swUnitSystem_e`/`swLengthUnit_e`；`sw_brep.py` 移除危险 `PlaneParams[3:6]` 回退。
+  5. **R4-HELL A 层 12 项缺陷定点清零（DEF-01 ~ DEF-12）**：
+     - `DEF-01/02/10`：`server.py` 非自愈 `verification_failed` 强制回收新建未保存草稿；`sw_connect.py:new_document` 两级严格自有文档预算回收（Tier 1 干净已落盘 -> Tier 2 未保存草稿与 `allowedRoots` 标脏件，绝不触碰外部文档与活动文档）；`lib/policy.js` 与 `path_security.py` 双层免误报物理单位文本（如 `"2700 kg/m3"`），`solidworks_create_configuration`/`solidworks_set_custom_properties` 受控纳入 `AUTO_APPROVE_PATHLESS_ALLOWED_TOOLS` 且 Python 侧 `save=True` 二次校验所有权与 `DSH_ALLOWED_ROOTS`（`solidworks_close_documents` 仍严锁 `AUTO_APPROVE_NEVER_TOOLS`）；
+     - `DEF-03`：`sw_manufacturing.py:sheet_metal_edge_flange` 删除 14 参分支，严格按 13 参真实 COM 签名调用 `InsertSheetMetalEdgeFlange2` 并经 `CreateCustomBendAllowance()` 注入 `Type=2`/`KFactor=0.5`；
+     - `DEF-04`：`server.py:solidworks_document_units` 修正 `263/47/49/51` 与 `rad=3`/`mil=9`/`in_micro=10`，改用文档级 `model.Extension.Get/SetUserPreferenceInteger(pref, 0)` 且写入前先切 `swUnitSystem_Custom (4)`；
+     - `DEF-05`：`sw_self_heal.py` 新增零 COM `validate_verification_spec`，在 `server.py` 与 `execute_graph_with_self_healing` 入口第一时间 Fail-Fast 拦截非法规范；
+     - `DEF-06/12`：`dimension_manager.py` 修改前扫描 `EquationMgr` 拦停 `EQUATION_LOCKED`，重建后回读偏差 `> 1e-3 mm` 报 `DIMENSION_NOOP_REVERTED`；`inspect_dimension_impact` 剥离 `@Part.Part` 后缀精准命中 `owner_feature`；
+     - `DEF-07/08`：`sw_edge_select.py` 修复直边 `direction = _normalize(cp[3:6] - cp[0:3])` 与中点回填；`_faces_topologically_same` 移除不存在的 `ext.IsSame`，按 `is` -> `IFace2.IsSame` -> `GetPersistReference3`/`IsSamePersistentID` -> `GetFaceId() > 0` 判同并兼容裸 `PyIDispatch`；
+     - `DEF-09`：`sw_native_wire.py` 默认禁用 PS 桥接时 `import` 自动走纯 COM `open_document`（`LoadFile4`）+ `save_document`；
+     - `DEF-11`：`cad_graph_executor.py` `CHAMFER` 支持 `distance_mm`、`HOLE_WIZARD` 遍历全部 `positions`、`sw_brep.py:select_edge_by_semantics` 透传 `diameter_tolerance_mm`、`sw_self_heal.py` `shell` 自愈改为缩减壁厚（`× 0.75`，下限 `0.5 mm`）。

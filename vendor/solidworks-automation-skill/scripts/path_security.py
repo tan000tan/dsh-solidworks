@@ -459,7 +459,63 @@ def _is_symbolic_dim_expr(key: str, trimmed: str) -> bool:
     return has_numeric_or_call
 
 
-def _is_path_like(key: str, val: str) -> bool:
+_PHYSICAL_UNIT_TOKEN_RE = re.compile(
+    r"^(?:kg|g|mg|t|lb|lbs|oz|N|kN|MN|Pa|kPa|MPa|GPa|bar|psi|J|kJ|MJ|W|kW|MW|V|mV|A|mA|Hz|kHz|MHz|"
+    r"m|mm|cm|dm|km|um|µm|in|ft|s|ms|min|h|hr|deg|rad|r|rev|rpm|K|C|°C|mol|L|mL|cc|pcs|ea|cycle|cycles)"
+    r"(?:[23²³]|-[123])?$"
+)
+_KNOWN_FILE_EXT_RE = re.compile(
+    r"\.(sldprt|sldasm|slddrw|step|stp|iges|igs|dxf|dwg|json|pdf|stl|csv|txt|exe|py|js|mjs|cjs|so|out|dll|sh|bat|ps1|yml|yaml|env)$",
+    re.IGNORECASE,
+)
+
+
+def _is_physical_unit_text(key: str, trimmed: str) -> bool:
+    """与 lib/policy.js:isPhysicalUnitText 同源：豁免如 '2700 kg/m3'、'275 N/mm2'、'12 m/s' 的物理单位文本。"""
+    if _is_explicit_path_key(key) or _BARE_NAME_KEY_RE.match(key or "") or _SYMBOLIC_DIM_KEY_RE.search(key or ""):
+        return False
+    if not trimmed or len(trimmed) > 128:
+        return False
+    if (
+        any(tok in trimmed for tok in ("\\", "..", ":", "~", "%", "$", "//"))
+        or trimmed.startswith("/")
+        or trimmed.endswith("/")
+        or _KNOWN_FILE_EXT_RE.search(trimmed)
+        or has_forbidden_path_syntax(trimmed)
+    ):
+        return False
+    m = re.match(
+        r"^(?:[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s+)?([A-Za-z°µ]+(?:[23²³]|-[123])?)/([A-Za-z°µ]+(?:[23²³]|-[123])?)$",
+        trimmed,
+    )
+    if not m:
+        return False
+    return bool(_PHYSICAL_UNIT_TOKEN_RE.match(m.group(1)) and _PHYSICAL_UNIT_TOKEN_RE.match(m.group(2)))
+
+
+def _is_custom_property_path_value(key: str, trimmed: str) -> bool:
+    if _is_explicit_path_key(key):
+        return True
+    if has_forbidden_path_syntax(trimmed):
+        return True
+    if (
+        trimmed.lower().startswith("file:")
+        or re.match(r"^[a-zA-Z]:", trimmed)
+        or trimmed.startswith("\\\\")
+        or trimmed.startswith("/")
+        or "\\" in trimmed
+        or ".." in trimmed
+        or "//" in trimmed
+        or _ENV_VAR_RE.search(trimmed)
+        or _TILDE_RE.match(trimmed)
+    ):
+        return True
+    if _KNOWN_FILE_EXT_RE.search(trimmed) and ("/" in trimmed or bool(key and re.search(r"(file|model|drawing|spec|target|path|doc)", key, re.IGNORECASE))):
+        return True
+    return False
+
+
+def _is_path_like(key: str, val: str, *, in_custom_properties: bool = False) -> bool:
     trimmed = val.strip()
     if not trimmed:
         return bool(key and _EXPLICIT_PATH_KEY_RE.match(key))
@@ -472,7 +528,11 @@ def _is_path_like(key: str, val: str) -> bool:
         )
     if _is_explicit_path_key(key):
         return True
+    if in_custom_properties:
+        return _is_custom_property_path_value(key, trimmed)
     if _is_symbolic_dim_expr(key, trimmed):
+        return False
+    if _is_physical_unit_text(key, trimmed):
         return False
     if trimmed.lower().startswith("file:") or re.match(r"^[a-zA-Z]:", trimmed) or trimmed.startswith("\\\\") or trimmed.startswith("/"):
         return True
@@ -489,8 +549,10 @@ def validate_nested_tool_paths(
     obj: Any,
     *,
     allowed_roots: Optional[Iterable[str]] = None,
+    tool_name: str = "",
     _depth: int = 0,
     _key: str = "",
+    _in_custom_properties: bool = False,
 ) -> None:
     """
     Recursively validate every path-like string in MCP tool arguments (`BaseModel` or nested `dict`/`list`),
@@ -508,12 +570,27 @@ def validate_nested_tool_paths(
                 raise PermissionError(f"Access denied: invalid drawing_filename '{drw_name}'")
             require_allowed_path(os.path.join(out_dir.strip(), drw_name.strip()), label="drawing_output_path", allowed_roots=allowed_roots)
         for k, v in obj.items():
-            validate_nested_tool_paths(v, allowed_roots=allowed_roots, _depth=_depth + 1, _key=str(k))
+            next_in_props = _in_custom_properties or (tool_name == "solidworks_set_custom_properties" and str(k) == "properties")
+            validate_nested_tool_paths(
+                v,
+                allowed_roots=allowed_roots,
+                tool_name=tool_name,
+                _depth=_depth + 1,
+                _key=str(k),
+                _in_custom_properties=next_in_props,
+            )
         return
     if isinstance(obj, (list, tuple)):
         for item in obj:
-            validate_nested_tool_paths(item, allowed_roots=allowed_roots, _depth=_depth + 1, _key=_key)
+            validate_nested_tool_paths(
+                item,
+                allowed_roots=allowed_roots,
+                tool_name=tool_name,
+                _depth=_depth + 1,
+                _key=_key,
+                _in_custom_properties=_in_custom_properties,
+            )
         return
     if isinstance(obj, str):
-        if _is_path_like(_key, obj):
+        if _is_path_like(_key, obj, in_custom_properties=_in_custom_properties):
             require_allowed_path(obj, label=_key or "path", allowed_roots=allowed_roots)

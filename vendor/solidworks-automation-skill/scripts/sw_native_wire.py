@@ -65,6 +65,45 @@ class DeleteInput(Target):
     feature_name: str = Field(default='ReviewedBodyExclusion',pattern=r'^[A-Za-z][A-Za-z0-9_]*$')
 
 
+def _import_step_via_com(sw, step_path: str, output_path: str) -> dict:
+    """纯 COM 路径导入 STEP（复用 sw_connect.open_document 的 GetImportFileData + LoadFile4 + DumbDispatch）并保存。"""
+    from scripts.sw_connect import (
+        get_com_member as get,
+        open_document,
+        register_owned_document,
+        save_document,
+        validate_path_against_allowed_roots,
+    )
+
+    if not validate_path_against_allowed_roots(step_path):
+        raise PermissionError(f"Access denied: step_path '{step_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)")
+    if not validate_path_against_allowed_roots(output_path):
+        raise PermissionError(f"Access denied: output_path '{output_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)")
+
+    model = open_document(sw, step_path, read_only=False, silent=False, raise_on_error=True, activate=True)
+    if model is None:
+        raise RuntimeError(f"STEP 纯 COM 导入返回空文档对象: {step_path}")
+
+    register_owned_document(model)
+    saved = bool(save_document(model, output_path))
+    if not saved:
+        raise RuntimeError(f"导入 STEP 后保存 SLDPRT 失败: {output_path}")
+
+    bodies = get(model, 'GetBodies2', 0, False, default=None)
+    body_count = len(bodies) if isinstance(bodies, (list, tuple)) else None
+    title_raw = get(model, 'GetTitle', default='')
+    doc_title = title_raw.strip() if isinstance(title_raw, str) else ''
+    return {
+        'status': 'ok',
+        'mode': 'pure_com_loadfile4',
+        'step_path': str(step_path),
+        'output_path': str(output_path),
+        'saved': True,
+        'document_title': doc_title,
+        'solid_body_count': body_count,
+    }
+
+
 def invoke_native(sw, target, action, **values):
     """仅由 MCP 在持锁期间调用；不提供任意代码或方法执行。"""
     from scripts.sw_connect import get_com_member as get
@@ -91,6 +130,15 @@ def invoke_native(sw, target, action, **values):
             vp = str(values[val_key])
             if not validate_path_against_allowed_roots(vp):
                 raise PermissionError(f"Access denied: {val_key} '{vp}' is outside allowed roots (DSH_ALLOWED_ROOTS)")
+
+    # DEF-09: 默认禁用 PowerShell 桥接时，STEP 导入自动走已在 SW2026 验证通过的纯 COM LoadFile4 路径
+    if action == 'import' and os.environ.get('DSH_ALLOW_NATIVE_PS_BRIDGE', '0').strip() != '1':
+        step_p = str(values.get('step_path') or '')
+        out_p = str(values.get('output_path') or '')
+        if not step_p or not out_p:
+            raise ValueError('step_path and output_path are required for STEP import')
+        return _import_step_via_com(sw, step_p, out_p)
+
     install=Path(discover_installation('solidworks')['executable']).parent
     interop=next((p for p in [install/'api/redist',install] if (p/'SolidWorks.Interop.sldworks.dll').is_file()),None)
     if not interop: raise FileNotFoundError('Installed SOLIDWORKS PIA not found')

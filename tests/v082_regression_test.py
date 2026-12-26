@@ -842,5 +842,539 @@ class TestAuditPathSecurityRootsAndSnapshot(unittest.TestCase):
                 )
 
 
+class TestR4HellLayerAFixes(unittest.TestCase):
+    """R4-HELL A 层 12 项缺陷（DEF-01 ~ DEF-12）定向 TDD 回归矩阵。"""
+
+    def test_def01_verification_failed_reclaims_unsaved_draft_regardless_of_close_on_finish(self):
+        import server as sw_server
+
+        with tempfile.TemporaryDirectory(prefix="dsh_r4_def01_") as td:
+            sw_mock = mock.MagicMock()
+            sw_mock.GetDocuments.return_value = []
+            doc_mock = mock.MagicMock()
+            doc_mock.GetTitle.return_value = "FailedDraft.SLDPRT"
+            doc_mock.GetPathName.return_value = ""
+            exec_mock = mock.MagicMock()
+            exec_mock._sw_app = sw_mock
+            exec_mock.last_model_doc = doc_mock
+            res_obj = mock.MagicMock()
+            res_obj.to_dict.return_value = {
+                "success": True,
+                "status": "COMPLETED",
+                "saved_file_path": None,
+                "created_document": {"title": "FailedDraft.SLDPRT", "is_newly_created": True},
+                "mass_properties": {"volume_mm3": 100.0},
+                "created_features": ["Boss1"],
+                "succeeded_nodes": ["boss1"],
+            }
+            exec_mock.execute.return_value = res_obj
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch("scripts.cad_graph_executor.CADGraphExecutor", return_value=exec_mock), \
+                 mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)):
+                inp = sw_server.FeatureGraphExecuteInput(
+                    graph={"nodes": {}},
+                    output_path=None,
+                    self_heal=False,
+                    close_on_finish=False,
+                    verification_spec={"min_volume_mm3": 5000.0},
+                )
+                payload = json.loads(sw_server.solidworks_execute_feature_graph(inp))
+
+            self.assertEqual(payload["status"], "verification_failed")
+            sw_mock.CloseDoc.assert_called_once_with("FailedDraft.SLDPRT")
+            self.assertTrue(payload["diagnostics"]["close_verified"]["closed"])
+
+    def test_def02_new_document_two_tier_owned_reclaim_never_touches_external_docs(self):
+        import scripts.sw_connect as sw_connect
+
+        with tempfile.TemporaryDirectory(prefix="dsh_r4_def02_") as td:
+            root = Path(td)
+            def _mk_doc(title, doc_path, dirty):
+                d = mock.MagicMock()
+                d.GetTitle.return_value = title
+                d.GetPathName.return_value = doc_path
+                d.GetSaveFlag.return_value = dirty
+                return d
+
+            active_doc = _mk_doc("Active.SLDPRT", str(root / "active.SLDPRT"), False)
+            ext_doc = _mk_doc("UserExternal.SLDPRT", str(root / "external.SLDPRT"), False)
+            draft_doc = _mk_doc("PartDraft1", "", True)
+            dirty_saved_doc = _mk_doc("MeasuredOwned.SLDPRT", str(root / "measured.SLDPRT"), True)
+            new_doc = _mk_doc("FreshPart", "", False)
+
+            # 场景 A：无 Tier 1 可回收文档，触发 Tier 2 回收无路径未保存草稿，绝不触碰外部用户文档与活动文档
+            open_docs = [active_doc, ext_doc, draft_doc, dirty_saved_doc]
+            closed_log = []
+
+            def _fake_close(title):
+                closed_log.append(title)
+                open_docs[:] = [d for d in open_docs if d.GetTitle() != title and d.GetPathName() != title]
+
+            sw = mock.MagicMock()
+            sw.ActiveDoc = active_doc
+            sw.GetDocuments.side_effect = lambda: list(open_docs)
+            sw.CloseDoc.side_effect = _fake_close
+            sw.NewDocument.side_effect = lambda *a: (open_docs.append(new_doc), new_doc)[1]
+
+            def _is_owned(doc_or_title, *_a, **_kw):
+                return doc_or_title is not ext_doc
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([str(root)]), "SW_MAX_DOCUMENTS": "4"}), \
+                 mock.patch.object(sw_connect, "find_template", return_value=str(root / "part.prtdot")), \
+                 mock.patch.object(sw_connect, "is_document_owned", side_effect=_is_owned):
+                created = sw_connect.new_document(sw, "part")
+
+            self.assertIs(created, new_doc)
+            self.assertEqual(closed_log, ["PartDraft1"])
+            self.assertIn(ext_doc, open_docs)
+            self.assertIn(active_doc, open_docs)
+
+            # 场景 B：仅剩已落盘标脏的非活动自有文档 -> Tier 2 ② force_discard=True 回收，不覆盖磁盘
+            open_docs_b = [active_doc, ext_doc, dirty_saved_doc]
+            closed_log_b = []
+            sw_b = mock.MagicMock()
+            sw_b.ActiveDoc = active_doc
+            sw_b.GetDocuments.side_effect = lambda: list(open_docs_b)
+            sw_b.CloseDoc.side_effect = lambda t: (closed_log_b.append(t), open_docs_b.__setitem__(slice(None), [d for d in open_docs_b if d.GetTitle() != t]))
+            sw_b.NewDocument.side_effect = lambda *a: (open_docs_b.append(new_doc), new_doc)[1]
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([str(root)]), "SW_MAX_DOCUMENTS": "3"}), \
+                 mock.patch.object(sw_connect, "find_template", return_value=str(root / "part.prtdot")), \
+                 mock.patch.object(sw_connect, "is_document_owned", side_effect=_is_owned):
+                created_b = sw_connect.new_document(sw_b, "part")
+
+            self.assertIs(created_b, new_doc)
+            self.assertEqual(closed_log_b, ["MeasuredOwned.SLDPRT"])
+            self.assertIn(ext_doc, open_docs_b)
+            dirty_saved_doc.SaveAs3.assert_not_called()
+
+            # 场景 C：全为外部非自有文档 + 活动文档 -> 绝不关闭任何文档，严格抛出 SW_DOCUMENT_BUDGET
+            ext2 = _mk_doc("UserExternal2.SLDPRT", str(root / "ext2.SLDPRT"), False)
+            sw_c = mock.MagicMock()
+            sw_c.ActiveDoc = active_doc
+            sw_c.GetDocuments.return_value = [active_doc, ext_doc, ext2]
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([str(root)]), "SW_MAX_DOCUMENTS": "3"}), \
+                 mock.patch.object(sw_connect, "find_template", return_value=str(root / "part.prtdot")), \
+                 mock.patch.object(sw_connect, "is_document_owned", return_value=False):
+                with self.assertRaises(sw_connect.SolidWorksConnectionError) as ctx:
+                    sw_connect.new_document(sw_c, "part")
+            self.assertEqual(ctx.exception.code, "SW_DOCUMENT_BUDGET")
+            sw_c.CloseDoc.assert_not_called()
+
+    def test_def03_edge_flange_real_13_arg_com_signature_and_custom_bend_allowance(self):
+        import sw_manufacturing
+
+        model = mock.MagicMock()
+        model.SketchManager.ActiveSketch = None
+        edge = mock.MagicMock()
+        body = mock.MagicMock()
+        body.GetEdges.return_value = [edge]
+        model.GetBodies2.return_value = [body]
+        model.SelectionManager.GetSelectedObjectCount2.return_value = 1
+        model.SelectionManager.GetSelectedObject6.return_value = edge
+
+        cba = mock.MagicMock()
+        model.FeatureManager.CreateCustomBendAllowance.return_value = cba
+        fake_feat = mock.MagicMock()
+        model.FeatureManager.InsertSheetMetalEdgeFlange2.return_value = fake_feat
+
+        feat = sw_manufacturing.sheet_metal_edge_flange(model, length_m=0.025, angle_deg=90.0)
+        self.assertIs(feat, fake_feat)
+        model.FeatureManager.CreateCustomBendAllowance.assert_called_once()
+        self.assertEqual(cba.Type, 2)
+        self.assertAlmostEqual(cba.KFactor, 0.5)
+
+        model.FeatureManager.InsertSheetMetalEdgeFlange2.assert_called_once()
+        call_args = model.FeatureManager.InsertSheetMetalEdgeFlange2.call_args.args
+        self.assertEqual(len(call_args), 13)
+        self.assertEqual(call_args[2], 1 | 2)
+        self.assertAlmostEqual(call_args[6], 0.025)
+        self.assertEqual(call_args[7], 1)
+        self.assertEqual(call_args[11], 0)
+        self.assertIs(call_args[12], cba)
+        # 检查第 1/2 参 VARIANT 结构（Windows 有 pythoncom 时校验 VT，无 pythoncom 时校验退化值）
+        if hasattr(call_args[0], "value"):
+            self.assertEqual(call_args[0].value, [edge])
+        else:
+            self.assertEqual(call_args[0], [edge])
+        if hasattr(call_args[1], "value"):
+            self.assertIsNone(call_args[1].value)
+        else:
+            self.assertIsNone(call_args[1])
+
+    def test_def04_document_units_uses_extension_and_swconst_263_47_49_51_rad3(self):
+        import server as sw_server
+
+        # 校验权威 swconst 枚举常量
+        self.assertEqual(sw_server.SW_UNIT_SYSTEM_PREF, 263)
+        self.assertEqual(sw_server.SW_UNITS_LINEAR_PREF, 47)
+        self.assertEqual(sw_server.SW_UNITS_LINEAR_DECIMALS_PREF, 49)
+        self.assertEqual(sw_server.SW_UNITS_ANGULAR_PREF, 51)
+        self.assertEqual(sw_server._ANGULAR_UNIT_ENUM, {"deg": 0, "rad": 3})
+        self.assertEqual(sw_server._LINEAR_UNIT_ENUM["mil"], 9)
+        self.assertEqual(sw_server._LINEAR_UNIT_ENUM["in_micro"], 10)
+
+        prefs = {263: 5, 47: 0, 51: 0, 49: 2}
+        set_calls = []
+        sw_mock = mock.MagicMock()
+        model_mock = mock.MagicMock()
+        model_mock.GetTitle.return_value = "UnitsPart.SLDPRT"
+        model_mock.GetPathName.return_value = "C:/work/UnitsPart.SLDPRT"
+        model_mock.GetType.return_value = 1
+
+        def _get_pref(pref, opt):
+            self.assertEqual(opt, 0)
+            return prefs[pref]
+
+        def _set_pref(pref, opt, val):
+            self.assertEqual(opt, 0)
+            set_calls.append((pref, opt, val))
+            prefs[pref] = val
+            return True
+
+        model_mock.Extension.GetUserPreferenceInteger.side_effect = _get_pref
+        model_mock.Extension.SetUserPreferenceInteger.side_effect = _set_pref
+
+        with mock.patch.object(sw_server, "_active_model_required", return_value=(sw_mock, model_mock)), \
+             mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)):
+            raw = sw_server.solidworks_document_units(
+                sw_server.SolidWorksUnitsInput(linear_unit="in", angular_unit="rad", decimals=4)
+            )
+            payload = json.loads(raw)
+
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["units_before"]["linear_unit"], "mm")
+        self.assertEqual(payload["units_before"]["angular_unit"], "deg")
+        # 必须先切 swUnitSystem=263 -> swUnitSystem_Custom=4，再写 47/51/49
+        self.assertEqual(set_calls, [(263, 0, 4), (47, 0, 3), (51, 0, 3), (49, 0, 4)])
+        self.assertEqual(payload["units_after"]["linear_unit"], "in")
+        self.assertEqual(payload["units_after"]["angular_unit"], "rad")
+        self.assertEqual(payload["units_after"]["decimals"], 4)
+        sw_mock.GetUserPreferenceIntegerValue.assert_not_called()
+        sw_mock.SetUserPreferenceIntegerValue.assert_not_called()
+
+    def test_def05_validate_verification_spec_fail_fast_zero_com(self):
+        import server as sw_server
+        import sw_self_heal
+
+        # 纯静态校验各类非法规范
+        self.assertFalse(sw_self_heal.validate_verification_spec({})["passed"])
+        self.assertIn("NO_ASSERTIONS_EXECUTED", sw_self_heal.validate_verification_spec({})["error_codes"])
+        self.assertIn("UNKNOWN_SPEC_KEYS", sw_self_heal.validate_verification_spec({"min_volume_mm3": 10.0, "foo": 1})["error_codes"])
+        self.assertIn("NO_ASSERTIONS_EXECUTED", sw_self_heal.validate_verification_spec({"bbox_tolerance_mm": 0.5})["error_codes"])
+        self.assertIn("INVALID_SPEC_RANGE", sw_self_heal.validate_verification_spec({"min_volume_mm3": 100.0, "max_volume_mm3": 50.0})["error_codes"])
+        self.assertTrue(sw_self_heal.validate_verification_spec({"min_volume_mm3": 10.0, "expected_solid_bodies": 1})["passed"])
+
+        # execute_graph_with_self_healing 零 COM 前置拦截
+        exec_spy = mock.MagicMock()
+        heal_res = sw_self_heal.execute_graph_with_self_healing(
+            executor=exec_spy,
+            graph_dict={"nodes": {}},
+            verification_spec={},
+        )
+        self.assertEqual(heal_res["status"], "verification_failed")
+        self.assertTrue(heal_res["pre_com_rejected"])
+        exec_spy.execute.assert_not_called()
+
+        # server.solidworks_execute_feature_graph 零 COM 前置拦截（连 _run_locked 都无需进）
+        with mock.patch.object(sw_server, "_run_locked", side_effect=AssertionError("must not enter COM lock")):
+            inp = sw_server.FeatureGraphExecuteInput(
+                graph={"nodes": {}},
+                self_heal=False,
+                verification_spec={"unknown_assert": 42},
+            )
+            payload = json.loads(sw_server.solidworks_execute_feature_graph(inp))
+        self.assertEqual(payload["status"], "verification_failed")
+        self.assertTrue(payload["pre_com_rejected"])
+        self.assertIn("UNKNOWN_SPEC_KEYS", payload["error_codes"])
+
+    def test_def06_and_def12_equation_locked_noop_reverted_and_part_suffix_impact(self):
+        import dimension_manager
+
+        # 1. DEF-12: inspect_dimension_impact 解析 D1@Boss_Base_32mm@g3_param_family.Part
+        f1 = mock.MagicMock()
+        f1.Name = "Sketch1"
+        f1.GetTypeName2.return_value = "ProfileFeature"
+        f1.GetFirstSubFeature.return_value = None
+        f2 = mock.MagicMock()
+        f2.Name = "Boss_Base_32mm"
+        f2.GetTypeName2.return_value = "Extrusion"
+        f2.GetFirstSubFeature.return_value = None
+        f3 = mock.MagicMock()
+        f3.Name = "Fillet1"
+        f3.GetTypeName2.return_value = "Fillet"
+        f3.GetFirstSubFeature.return_value = None
+        f1.GetNextFeature.return_value = f2
+        f2.GetNextFeature.return_value = f3
+        f3.GetNextFeature.return_value = None
+
+        model = mock.MagicMock()
+        model.GetTitle.return_value = "g3_param_family.SLDPRT"
+        model.FirstFeature.return_value = f1
+
+        impact = dimension_manager.inspect_dimension_impact(model, "D1@Boss_Base_32mm@g3_param_family.Part")
+        self.assertEqual(impact["owner_feature"], "Boss_Base_32mm")
+        self.assertEqual(impact["owner_feature_index"], 1)
+        self.assertEqual(impact["potential_impacted_features"], ["Fillet1"])
+        self.assertEqual(impact["impact_count"], 1)
+
+        # 2. DEF-06a: 方程 LHS 锁定尺寸 -> 立即返回 status="error", error_code="EQUATION_LOCKED"
+        dim_locked = mock.MagicMock()
+        dim_locked.SystemValue = 0.032
+        eq_mgr = mock.MagicMock()
+        eq_mgr.GetCount.return_value = 1
+        eq_mgr.Suppression.return_value = False
+        eq_mgr.Equation.return_value = '"D1@Boss_Base_32mm" = "base_h"'
+        model.GetEquationMgr.return_value = eq_mgr
+        model.Parameter.return_value = dim_locked
+
+        res_locked = dimension_manager.modify_dimensions_safe(
+            model,
+            {"D1@Boss_Base_32mm@g3_param_family.Part": 50.0},
+            save=False,
+        )
+        self.assertEqual(res_locked["status"], "error")
+        self.assertEqual(res_locked["error_code"], "EQUATION_LOCKED")
+        self.assertAlmostEqual(res_locked["before_mm"]["D1@Boss_Base_32mm@g3_param_family.Part"], 32.0)
+        self.assertAlmostEqual(res_locked["requested_mm"]["D1@Boss_Base_32mm@g3_param_family.Part"], 50.0)
+        self.assertAlmostEqual(res_locked["after_mm"]["D1@Boss_Base_32mm@g3_param_family.Part"], 32.0)
+        dim_locked.SetSystemValue3.assert_not_called()
+
+        # 3. DEF-06b: ForceRebuild3 后尺寸被静默弹回 -> 返回 status="error", error_code="DIMENSION_NOOP_REVERTED"
+        eq_mgr_empty = mock.MagicMock()
+        eq_mgr_empty.GetCount.return_value = 0
+        model.GetEquationMgr.return_value = eq_mgr_empty
+        model.EditRebuild3.return_value = True
+        dim_revert = mock.MagicMock()
+        dim_revert.SystemValue = 0.032
+        dim_revert.SetSystemValue3.return_value = 0  # COM 报告成功但重建后仍维持 32mm
+        model.Parameter.return_value = dim_revert
+
+        res_revert = dimension_manager.modify_dimensions_safe(
+            model,
+            {"D1@Boss_Base_32mm": 50.0},
+            save=True,
+        )
+        self.assertEqual(res_revert["status"], "error")
+        self.assertEqual(res_revert["error_code"], "DIMENSION_NOOP_REVERTED")
+        self.assertAlmostEqual(res_revert["requested_mm"]["D1@Boss_Base_32mm"], 50.0)
+        self.assertAlmostEqual(res_revert["after_mm"]["D1@Boss_Base_32mm"], 32.0)
+        self.assertFalse(res_revert["save_success"])
+
+    def test_def07_and_def08_straight_edge_direction_midpoint_and_iface_issame_convexity(self):
+        import sw_edge_select
+
+        # 1. DEF-08: 无顶点时 GetCurveParams2=[startX,startY,startZ, endX,endY,endZ] 计算方向与中点
+        edge = mock.MagicMock()
+        curve = mock.MagicMock()
+        curve.IsLine.return_value = True
+        curve.IsCircle.return_value = False
+        edge.GetCurve.return_value = curve
+        # 起点 (0.01, 0.02, 0.0), 终点 (0.01, 0.02, 0.05) -> 方向应为 (0,0,1)，旧代码误取 cp[3:6] 会给出斜向量
+        edge.GetCurveParams2.return_value = [0.01, 0.02, 0.0, 0.01, 0.02, 0.05]
+        edge.GetLength.return_value = 0.05
+        edge.GetStartVertex.return_value = None
+        edge.GetEndVertex.return_value = None
+
+        desc = sw_edge_select.describe_edge(edge, index=3)
+        self.assertEqual(desc["errors"], [])
+        self.assertEqual(desc["direction"], (0.0, 0.0, 1.0))
+        self.assertEqual(desc["mid_point_mm"], [10.0, 20.0, 25.0])
+
+        # 2. DEF-07: IFace2.IsSame 判同 + IsSamePersistentID 回退 + GetFaceId=0 绝不误判 + 永不调用 ext.IsSame
+        f_a = _make_plane_face((0.0, 0.0, 1.0), sense=False, persist_ref=b"", face_id=0)
+        f_b = _make_plane_face((0.0, 0.0, 1.0), sense=False, persist_ref=b"", face_id=0)
+        f_a.IsSame.return_value = True
+        model_no_ext_issame = mock.MagicMock()
+        model_no_ext_issame.Extension.IsSame.side_effect = AssertionError("must never call nonexistent ext.IsSame")
+        self.assertTrue(sw_edge_select._faces_topologically_same(f_a, f_b, model=model_no_ext_issame))
+
+        # GetFaceId 同为 0 且 IsSame=False 且无 PersistRef -> 必须返回 False
+        f_c = _make_plane_face((0.0, 0.0, 1.0), sense=False, persist_ref=b"", face_id=0)
+        f_d = _make_plane_face((0.0, -1.0, 0.0), sense=False, persist_ref=b"", face_id=0)
+        f_c.IsSame.return_value = False
+        model_no_ext_issame.Extension.GetPersistReference3.return_value = b""
+        model_no_ext_issame.Extension.IsSamePersistentID.return_value = False
+        self.assertFalse(sw_edge_select._faces_topologically_same(f_c, f_d, model=model_no_ext_issame))
+
+        # IsSamePersistentID 回退命中
+        f_e = _make_plane_face((0.0, 0.0, 1.0), sense=False, face_id=0)
+        f_f = _make_plane_face((0.0, 0.0, 1.0), sense=False, face_id=0)
+        f_e.IsSame.return_value = None
+        pid_obj_1, pid_obj_2 = object(), object()
+        model_pid = mock.MagicMock()
+        model_pid.Extension.IsSame.side_effect = AssertionError("must never call ext.IsSame")
+        model_pid.Extension.GetPersistReference3.side_effect = lambda obj: pid_obj_1 if obj is f_e else pid_obj_2
+        model_pid.Extension.IsSamePersistentID.return_value = 1
+        self.assertTrue(sw_edge_select._faces_topologically_same(f_e, f_f, model=model_pid))
+
+    def test_def09_import_step_part_defaults_to_pure_com_loadfile4(self):
+        import scripts.sw_native_wire as sw_native_wire
+        import scripts.sw_connect as sw_connect
+
+        with tempfile.TemporaryDirectory(prefix="dsh_r4_def09_") as td:
+            step_file = Path(td) / "dummy.step"
+            step_file.write_text("ISO-10303-21;", encoding="utf-8")
+            out_part = Path(td) / "imported.SLDPRT"
+
+            fake_sw = mock.MagicMock()
+            fake_model = mock.MagicMock()
+            fake_model.GetTitle.return_value = "dummy.SLDPRT"
+            fake_model.GetPathName.return_value = ""
+            fake_model.GetBodies2.return_value = [mock.MagicMock()]
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td]), "DSH_ALLOW_NATIVE_PS_BRIDGE": "0"}), \
+                 mock.patch.object(sw_connect, "open_document", return_value=fake_model) as m_open, \
+                 mock.patch.object(sw_connect, "save_document", return_value=True) as m_save, \
+                 mock.patch.object(sw_connect, "register_owned_document"):
+                res = sw_native_wire.invoke_native(
+                    fake_sw,
+                    str(out_part),
+                    "import",
+                    step_path=str(step_file),
+                    output_path=str(out_part),
+                )
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["mode"], "pure_com_loadfile4")
+            self.assertTrue(res["saved"])
+            self.assertEqual(res["solid_body_count"], 1)
+            m_open.assert_called_once()
+            m_save.assert_called_once_with(fake_model, str(out_part))
+
+            # 非 import 动作在 PS 桥接禁用时仍必须抛出 PermissionError(NATIVE_SHELL_DISABLED)
+            class _ActiveDocStub:
+                def GetPathName(self):
+                    return str(out_part)
+
+                def GetTitle(self):
+                    return out_part.name
+
+            class _SwStub:
+                def __init__(self, doc):
+                    self.ActiveDoc = doc
+
+                def GetProcessID(self):
+                    return 1234
+
+            fake_sw_inspect = _SwStub(_ActiveDocStub())
+            fake_pia_dir = Path(td) / "sw_inst"
+            fake_pia_dir.mkdir()
+            (fake_pia_dir / "SolidWorks.Interop.sldworks.dll").write_bytes(b"dll")
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td]), "DSH_ALLOW_NATIVE_PS_BRIDGE": "0"}), \
+                 mock.patch.object(sw_connect, "is_document_owned", return_value=True), \
+                 mock.patch("scripts.cad_installation.discover_installation", return_value={"executable": str(fake_pia_dir / "SLDWORKS.exe")}):
+                with self.assertRaises(PermissionError) as ctx:
+                    sw_native_wire.invoke_native(fake_sw_inspect, str(out_part), "inspect")
+                self.assertIn("NATIVE_SHELL_DISABLED", str(ctx.exception))
+
+    def test_def10_python_side_save_gate_refuses_outside_roots_for_config_and_properties(self):
+        import server as sw_server
+
+        with tempfile.TemporaryDirectory(prefix="dsh_r4_def10_py_") as td_allowed, \
+             tempfile.TemporaryDirectory(prefix="dsh_r4_def10_out_") as td_outside:
+            outside_part = str(Path(td_outside) / "escape.SLDPRT")
+            fake_sw = mock.MagicMock()
+            fake_model = mock.MagicMock()
+            fake_model.GetPathName.return_value = outside_part
+            fake_model.GetTitle.return_value = "escape.SLDPRT"
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td_allowed])}), \
+                 mock.patch.object(sw_server, "_active_model_required", return_value=(fake_sw, fake_model)), \
+                 mock.patch("scripts.sw_connect.is_document_owned", return_value=True), \
+                 mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: op()):
+                with self.assertRaises(PermissionError):
+                    sw_server.solidworks_create_configuration(
+                        sw_server.SolidWorksConfigurationCreateInput(configuration_name="CfgX", save=True)
+                    )
+                with self.assertRaises(PermissionError):
+                    sw_server.solidworks_set_custom_properties(
+                        sw_server.SolidWorksCustomPropertiesInput(properties={"Density": "2700 kg/m3"}, save=True)
+                    )
+
+    def test_def11_chamfer_mm_hole_wizard_multi_positions_diameter_tol_and_shell_shrink(self):
+        import cad_graph_executor
+        import feature_graph_ir
+        import sw_brep
+        import sw_self_heal
+
+        # 1. CHAMFER 支持 distance_mm
+        model = mock.MagicMock()
+        model.SelectionManager.GetSelectedObjectCount2.return_value = 1
+        fake_chamfer_feat = mock.MagicMock()
+        fake_chamfer_feat.Name = "ChamferMM"
+        ir_ch = feature_graph_ir.compile_feature_graph_from_dict({
+            "part_name": "ChamferMMPart",
+            "nodes": {
+                "ch1": {"type": "chamfer", "name": "ChamferMM", "parameters": {"distance_mm": 2.5, "angle_deg": 45.0}},
+            },
+        })
+        ex_ch = cad_graph_executor.CADGraphExecutor(ir_ch)
+        with mock.patch.object(cad_graph_executor, "chamfer", return_value=fake_chamfer_feat) as m_ch:
+            out_name = ex_ch._dispatch_feature(model, ir_ch.nodes["ch1"], {})
+        self.assertEqual(out_name, "ChamferMM")
+        m_ch.assert_called_once_with(model, 0.0025, angle_deg=45.0)
+
+        # 2. HOLE_WIZARD 遍历全部 positions，不再丢弃 positions[1:]
+        ir_hw = feature_graph_ir.compile_feature_graph_from_dict({
+            "part_name": "MultiHolePart",
+            "nodes": {
+                "hw1": {
+                    "type": "hole_wizard",
+                    "name": "M6_Cbore",
+                    "parameters": {
+                        "hole_type": "counterbore",
+                        "depth_mm": 15.0,
+                        "hole_dia_mm": 6.6,
+                        "positions": [
+                            {"x_mm": 10.0, "y_mm": 10.0, "z_mm": 0.0},
+                            {"x_mm": -10.0, "y_mm": 10.0, "z_mm": 0.0},
+                            [0.0, -0.015, 0.0],
+                        ],
+                    },
+                },
+            },
+        })
+        ex_hw = cad_graph_executor.CADGraphExecutor(ir_hw)
+        created_coords = []
+
+        def _fake_hw(_m, **kw):
+            created_coords.append((round(kw["x_m"], 6), round(kw["y_m"], 6), round(kw["z_m"], 6)))
+            f = mock.MagicMock()
+            f.Name = f"Hole_{len(created_coords)}"
+            return f
+
+        with mock.patch("sw_manufacturing.create_hole_wizard_native", side_effect=_fake_hw):
+            ex_hw._dispatch_feature(model, ir_hw.nodes["hw1"], {})
+        self.assertEqual(created_coords, [(0.01, 0.01, 0.0), (-0.01, 0.01, 0.0), (0.0, -0.015, 0.0)])
+
+        # 3. select_edge_by_semantics 显式接收并透传 diameter_tolerance_mm
+        mock_desc = [{"index": 0, "edge": mock.MagicMock(), "is_circle": True, "diameter_mm": 10.2}]
+        with mock.patch.object(sw_brep, "iter_model_edges", return_value=(mock_desc, [])), \
+             mock.patch.object(sw_brep, "filter_edges", return_value=([], [])) as m_filter:
+            sw_brep.select_edge_by_semantics(model, circular=True, diameter_mm=10.0, diameter_tolerance_mm=0.35)
+        self.assertEqual(m_filter.call_args.kwargs["diameter_tolerance_mm"], 0.35)
+
+        # 4. shell 自愈改为缩减壁厚（x 0.75，下限 0.5 mm），彻底修复反向 x 1.25
+        shell_graph = {
+            "nodes": {
+                "sh": {"type": "shell", "parameters": {"thickness_mm": 2.0}},
+            }
+        }
+        adj1 = sw_self_heal.default_graph_adjust_fn(shell_graph, 1, "shell rebuild failed")
+        self.assertAlmostEqual(adj1["nodes"]["sh"]["parameters"]["thickness_mm"], 1.5)
+        adj_floor = sw_self_heal.default_graph_adjust_fn(
+            {"nodes": {"sh": {"type": "shell", "parameters": {"thickness_mm": 0.6}}}},
+            2,
+            "shell rebuild failed",
+        )
+        self.assertAlmostEqual(adj_floor["nodes"]["sh"]["parameters"]["thickness_mm"], 0.5)
+        # 触底 0.5 mm 后不再继续缩减
+        adj_stop = sw_self_heal.default_graph_adjust_fn(adj_floor, 3, "shell rebuild failed")
+        self.assertAlmostEqual(adj_stop["nodes"]["sh"]["parameters"]["thickness_mm"], 0.5)
+        self.assertFalse(adj_stop["metadata"]["self_heal_adjustments"][-1]["adjustment_applied"])
+
+
 if __name__ == "__main__":
     unittest.main()

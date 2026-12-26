@@ -549,12 +549,13 @@ def _guarded_mcp_tool(*t_args, **t_kwargs):
             finally:
                 fn.__annotations__ = orig_fn_ann
 
+        tool_name = str(t_kwargs.get("name") or getattr(fn, "__name__", "") or "")
         if inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def _async_direct(*f_args, **f_kwargs):
                 try:
-                    validate_nested_tool_paths(f_args)
-                    validate_nested_tool_paths(f_kwargs)
+                    validate_nested_tool_paths(f_args, tool_name=tool_name)
+                    validate_nested_tool_paths(f_kwargs, tool_name=tool_name)
                 except PermissionError as exc:
                     return _tool_error(exc, _extract_fmt(f_args, f_kwargs))
                 return await fn(*f_args, **f_kwargs)
@@ -570,8 +571,8 @@ def _guarded_mcp_tool(*t_args, **t_kwargs):
         @functools.wraps(fn)
         def _sync_direct(*f_args, **f_kwargs):
             try:
-                validate_nested_tool_paths(f_args)
-                validate_nested_tool_paths(f_kwargs)
+                validate_nested_tool_paths(f_args, tool_name=tool_name)
+                validate_nested_tool_paths(f_kwargs, tool_name=tool_name)
             except PermissionError as exc:
                 return _tool_error(exc, _extract_fmt(f_args, f_kwargs))
             return fn(*f_args, **f_kwargs)
@@ -609,27 +610,33 @@ DEFAULT_LOCK_WAIT_TIMEOUT_SECONDS = max(1.0, min(300.0, _env_lock_wait))
 
 
 
-# swUserPreferenceIntegerValue_e：文档单位相关偏好项。
+# swUserPreferenceIntegerValue_e：文档单位相关偏好项（按 SolidWorks.Interop.swconst.dll 反射值校准）。
 
-SW_UNITS_LINEAR_PREF = 46
+SW_UNIT_SYSTEM_PREF = 263            # swUnitSystem
 
-SW_UNITS_ANGULAR_PREF = 47
+SW_UNIT_SYSTEM_CUSTOM = 4            # swUnitSystem_Custom
 
-SW_UNITS_DECIMALS_PREF = 48
+SW_UNITS_LINEAR_PREF = 47            # swUnitsLinear
+
+SW_UNITS_LINEAR_DECIMALS_PREF = 49   # swUnitsLinearDecimalPlaces
+
+SW_UNITS_DECIMALS_PREF = SW_UNITS_LINEAR_DECIMALS_PREF
+
+SW_UNITS_ANGULAR_PREF = 51           # swUnitsAngular
 
 
 
-# swLengthUnit_e / swAngleUnit_e 枚举值。
+# swLengthUnit_e / swAngleUnit_e 枚举值（按 SolidWorks.Interop.swconst.dll 反射值校准）。
 
 _LINEAR_UNIT_ENUM = {
 
-    "mm": 0, "cm": 1, "m": 2, "in": 3, "ft": 4, "in_micro": 5, "mil": 6,
+    "mm": 0, "cm": 1, "m": 2, "in": 3, "ft": 4, "mil": 9, "in_micro": 10,
 
 }
 
 _LINEAR_UNIT_BY_ENUM = {value: key for key, value in _LINEAR_UNIT_ENUM.items()}
 
-_ANGULAR_UNIT_ENUM = {"deg": 0, "rad": 1}
+_ANGULAR_UNIT_ENUM = {"deg": 0, "rad": 3}
 
 _ANGULAR_UNIT_BY_ENUM = {value: key for key, value in _ANGULAR_UNIT_ENUM.items()}
 
@@ -4823,6 +4830,21 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
 
     """Execute a Feature Graph IR DAG in live SolidWorks."""
 
+    if params.verification_spec is not None:
+        from scripts.sw_self_heal import validate_verification_spec
+        pre_spec = validate_verification_spec(params.verification_spec)
+        if not pre_spec.get("passed"):
+            return _result(
+                {
+                    "status": "verification_failed",
+                    "spec_verification": pre_spec,
+                    "error_codes": pre_spec["error_codes"],
+                    "failures": pre_spec["failures"],
+                    "pre_com_rejected": True,
+                },
+                params.response_format,
+            )
+
     def _resolve_safe_review_dir() -> str:
         from scripts.sw_connect import validate_path_against_allowed_roots
 
@@ -4996,7 +5018,19 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                         out["visual_review"] = {"status": "error", "error": str(rev_err)}
             return out
         finally:
-            if params.close_on_finish and keep_open_for_post and isinstance(out, dict):
+            should_close_post = bool(params.close_on_finish and keep_open_for_post)
+            should_reclaim_failed_draft = bool(
+                isinstance(out, dict)
+                and out.get("status") == "verification_failed"
+                and out.get("saved_file_path") is None
+            )
+            already_closed = bool(
+                isinstance(out, dict)
+                and isinstance(out.get("diagnostics"), dict)
+                and isinstance(out["diagnostics"].get("close_verified"), dict)
+                and out["diagnostics"]["close_verified"].get("closed")
+            )
+            if (should_close_post or should_reclaim_failed_draft) and isinstance(out, dict) and not already_closed:
                 created_doc_info = out.get("created_document") or {}
                 if bool(created_doc_info.get("is_newly_created")) and not bool(out.get("rollback_occurred")):
                     target_model = getattr(executor, "last_model_doc", None)
@@ -6463,7 +6497,7 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
     def op():
 
-        sw, model = _active_model_required()
+        _sw, model = _active_model_required()
 
         changes = []
 
@@ -6471,23 +6505,65 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
         def read_pref(preference):
 
-            try:
+            ext = getattr(model, "Extension", None)
 
-                return sw.GetUserPreferenceIntegerValue(preference)
+            if ext is not None and callable(getattr(ext, "GetUserPreferenceInteger", None)):
 
-            except Exception as exc:
+                try:
 
-                return f"<unreadable: {exc}>"
+                    val = ext.GetUserPreferenceInteger(preference, 0)
+
+                    if isinstance(val, int) and not isinstance(val, bool):
+
+                        return val
+
+                except Exception:
+
+                    pass
+
+            if callable(getattr(model, "GetUserPreferenceIntegerValue", None)):
+
+                try:
+
+                    val = model.GetUserPreferenceIntegerValue(preference)
+
+                    if isinstance(val, int) and not isinstance(val, bool):
+
+                        return val
+
+                except Exception as exc:
+
+                    return f"<unreadable: {exc}>"
+
+            return "<unreadable: GetUserPreferenceInteger unavailable>"
+
+
+
+        def write_pref(preference, value):
+
+            ext = getattr(model, "Extension", None)
+
+            if ext is not None and callable(getattr(ext, "SetUserPreferenceInteger", None)):
+
+                return ext.SetUserPreferenceInteger(preference, 0, int(value))
+
+            if callable(getattr(model, "SetUserPreferenceIntegerValue", None)):
+
+                return model.SetUserPreferenceIntegerValue(preference, int(value))
+
+            raise RuntimeError("Document Extension.SetUserPreferenceInteger unavailable")
 
 
 
         before = {
 
+            "unit_system_enum": read_pref(SW_UNIT_SYSTEM_PREF),
+
             "linear_unit_enum": read_pref(SW_UNITS_LINEAR_PREF),
 
             "angular_unit_enum": read_pref(SW_UNITS_ANGULAR_PREF),
 
-            "decimals": read_pref(SW_UNITS_DECIMALS_PREF),
+            "decimals": read_pref(SW_UNITS_LINEAR_DECIMALS_PREF),
 
         }
 
@@ -6497,29 +6573,51 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
 
 
+        linear_enum = None
+
         if params.linear_unit is not None:
 
-            enum_value = _LINEAR_UNIT_ENUM.get(params.linear_unit)
+            linear_enum = _LINEAR_UNIT_ENUM.get(params.linear_unit)
 
-            if enum_value is None:
+            if linear_enum is None:
 
                 return {"status": "error", "suggestion": f"Unsupported linear_unit {params.linear_unit!r}."}
 
-            sw.SetUserPreferenceIntegerValue(SW_UNITS_LINEAR_PREF, enum_value)
+
+
+        angular_enum = None
+
+        if params.angular_unit is not None:
+
+            angular_enum = _ANGULAR_UNIT_ENUM.get(params.angular_unit)
+
+            if angular_enum is None:
+
+                return {"status": "error", "suggestion": f"Unsupported angular_unit {params.angular_unit!r}."}
+
+
+
+        has_write = (linear_enum is not None) or (angular_enum is not None) or (params.decimals is not None)
+
+        if has_write:
+
+            # 先切换文档为 swUnitSystem_Custom (4)，确保 SolidWorks 不忽略单项线性/角度/小数修改
+
+            write_pref(SW_UNIT_SYSTEM_PREF, SW_UNIT_SYSTEM_CUSTOM)
+
+
+
+        if linear_enum is not None:
+
+            write_pref(SW_UNITS_LINEAR_PREF, linear_enum)
 
             changes.append(f"linear_unit -> {params.linear_unit}")
 
 
 
-        if params.angular_unit is not None:
+        if angular_enum is not None:
 
-            enum_value = _ANGULAR_UNIT_ENUM.get(params.angular_unit)
-
-            if enum_value is None:
-
-                return {"status": "error", "suggestion": f"Unsupported angular_unit {params.angular_unit!r}."}
-
-            sw.SetUserPreferenceIntegerValue(SW_UNITS_ANGULAR_PREF, enum_value)
+            write_pref(SW_UNITS_ANGULAR_PREF, angular_enum)
 
             changes.append(f"angular_unit -> {params.angular_unit}")
 
@@ -6527,7 +6625,7 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
         if params.decimals is not None:
 
-            sw.SetUserPreferenceIntegerValue(SW_UNITS_DECIMALS_PREF, int(params.decimals))
+            write_pref(SW_UNITS_LINEAR_DECIMALS_PREF, int(params.decimals))
 
             changes.append(f"decimals -> {params.decimals}")
 
@@ -6539,11 +6637,13 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
             after = {
 
+                "unit_system_enum": read_pref(SW_UNIT_SYSTEM_PREF),
+
                 "linear_unit_enum": read_pref(SW_UNITS_LINEAR_PREF),
 
                 "angular_unit_enum": read_pref(SW_UNITS_ANGULAR_PREF),
 
-                "decimals": read_pref(SW_UNITS_DECIMALS_PREF),
+                "decimals": read_pref(SW_UNITS_LINEAR_DECIMALS_PREF),
 
             }
 
@@ -7630,6 +7730,28 @@ def solidworks_create_configuration(params: SolidWorksConfigurationCreateInput) 
 
         _sw, model = _active_model_required()
 
+        if params.save:
+
+            from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
+
+            active_path = str(get_com_member(model, "GetPathName") or "").strip()
+
+            if not is_document_owned(model, path=active_path or None):
+
+                raise PermissionError(
+
+                    "DEF-SEC-01: Active document is not owned by current automation session. Refusing save."
+
+                )
+
+            if active_path and not validate_path_against_allowed_roots(active_path):
+
+                raise PermissionError(
+
+                    f"Access denied: active document path '{active_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
+
+                )
+
         result = create_configuration(
 
             model,
@@ -7919,6 +8041,28 @@ def solidworks_set_custom_properties(params: SolidWorksCustomPropertiesInput) ->
     def op():
 
         _sw, model = _active_model_required()
+
+        if params.save:
+
+            from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
+
+            active_path = str(get_com_member(model, "GetPathName") or "").strip()
+
+            if not is_document_owned(model, path=active_path or None):
+
+                raise PermissionError(
+
+                    "DEF-SEC-01: Active document is not owned by current automation session. Refusing save."
+
+                )
+
+            if active_path and not validate_path_against_allowed_roots(active_path):
+
+                raise PermissionError(
+
+                    f"Access denied: active document path '{active_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
+
+                )
 
         result = set_custom_properties(
 

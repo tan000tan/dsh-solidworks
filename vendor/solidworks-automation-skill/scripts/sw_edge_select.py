@@ -39,13 +39,35 @@ _AXIS_VECTORS = {
 }
 
 
+def _wrap_com_object(obj):
+    """@brief 若 COM 对象为裸 PyIDispatch，经 win32com.client.Dispatch 包装以暴露成员方法与属性。"""
+    if obj is None:
+        return None
+    tname = type(obj).__name__
+    tmod = getattr(type(obj), "__module__", "") or ""
+    if tname == "PyIDispatch" or (tmod in ("pythoncom", "pywintypes") and hasattr(obj, "Invoke")):
+        try:
+            import win32com.client
+            return win32com.client.Dispatch(obj)
+        except Exception:
+            return obj
+    return obj
+
+
 def _safe(obj, name, *args, default=None):
-    """@brief 安全读取 COM 成员。"""
-    try:
-        member = getattr(obj, name)
-        value = member(*args) if args or callable(member) else member
-    except Exception:
+    """@brief 安全读取 COM 成员，统一经 get_com_member 兼容静态代理与裸 PyIDispatch。"""
+    if obj is None:
         return default
+    wrapped = _wrap_com_object(obj)
+    try:
+        value = get_com_member(wrapped, name, *args, default=None)
+    except Exception:
+        value = None
+    if value is None and wrapped is not obj:
+        try:
+            value = get_com_member(obj, name, *args, default=None)
+        except Exception:
+            value = None
     return default if value is None else value
 
 
@@ -205,10 +227,26 @@ def describe_edge(edge, index=0):
                 except (TypeError, ValueError):
                     pass
 
-    if not descriptor["is_circle"] and descriptor["direction"] is None and curve_params and len(curve_params) >= 7:
-        descriptor["direction"] = _normalize(
-            [float(curve_params[3 + axis]) for axis in range(3)]
-        )
+    # IEdge.GetCurveParams2() 返回 [startX, startY, startZ, endX, endY, endZ, ...]（单位米）。
+    # 当顶点读取为空且 len(curve_params) >= 6 时，按起止点差值计算直边方向并回填中点，绝不直接拿 cp[3:6] 当方向。
+    if not descriptor["is_circle"] and (start_mm is None or end_mm is None) and curve_params and len(curve_params) >= 6:
+        try:
+            cp_start_mm = [float(curve_params[axis]) * _MM_PER_M for axis in range(3)]
+            cp_end_mm = [float(curve_params[3 + axis]) * _MM_PER_M for axis in range(3)]
+            if descriptor["direction"] is None:
+                descriptor["direction"] = _normalize(
+                    [float(curve_params[3 + axis]) - float(curve_params[axis]) for axis in range(3)]
+                )
+            if descriptor["mid_point_mm"] is None:
+                descriptor["mid_point_mm"] = [
+                    round((cp_start_mm[axis] + cp_end_mm[axis]) / 2.0, 6) for axis in range(3)
+                ]
+            if descriptor["length_mm"] is None:
+                seg_len = math.sqrt(sum((cp_end_mm[axis] - cp_start_mm[axis]) ** 2 for axis in range(3)))
+                if seg_len > 1e-9:
+                    descriptor["length_mm"] = round(seg_len, 6)
+        except (TypeError, ValueError):
+            pass
 
     if descriptor["length_mm"] is None and not descriptor["errors"]:
         descriptor["errors"].append("读取边长失败: GetLength 及兜底几何均返回 None")
@@ -350,14 +388,44 @@ def _face_outward_normal_at_point(face, point_m=None):
 
 
 def _faces_topologically_same(face_a, face_b, model=None):
-    """通过 GetPersistReference3 / IsSame / GetFaceId 判定两个 COM 面代理是否指向同一拓扑面。"""
+    """
+    判定两个 COM 面代理是否指向同一拓扑面（严格顺序，移除不存在的 ext.IsSame）：
+    1. 对象身份 face_a is face_b；
+    2. IFace2.IsSame(FaceIn) 返回 True / 1；
+    3. model.Extension.GetPersistReference3 字节/序列直接比对，或 IsSamePersistentID(pid_a, pid_b)；
+    4. GetFaceId() 仅在两者均 > 0 时参与比对（避免未标记面同为 0 误判相等）。
+    """
     if face_a is None or face_b is None:
         return False
+    if face_a is face_b:
+        return True
+
+    wa = _wrap_com_object(face_a)
+    wb = _wrap_com_object(face_b)
+    if wa is wb:
+        return True
+
+    try:
+        same_face = get_com_member(wa, "IsSame", wb, default=None)
+        if same_face is None and wb is not face_b:
+            same_face = get_com_member(wa, "IsSame", face_b, default=None)
+    except Exception:
+        same_face = None
+    if isinstance(same_face, bool):
+        return same_face
+    if isinstance(same_face, int):
+        return same_face == 1
+
     if model is not None:
         ext = getattr(model, "Extension", None)
+        if ext is not None and callable(ext) and not hasattr(ext, "GetPersistReference3") and not hasattr(ext, "IsSamePersistentID"):
+            try:
+                ext = ext()
+            except Exception:
+                ext = None
         if ext is not None:
-            ref_a = _safe(ext, "GetPersistReference3", face_a)
-            ref_b = _safe(ext, "GetPersistReference3", face_b)
+            ref_a = _safe(ext, "GetPersistReference3", wa)
+            ref_b = _safe(ext, "GetPersistReference3", wb)
             if isinstance(ref_a, (bytes, bytearray, memoryview)) and isinstance(ref_b, (bytes, bytearray, memoryview)):
                 if len(ref_a) > 0 and len(ref_b) > 0:
                     return bytes(ref_a) == bytes(ref_b)
@@ -366,17 +434,21 @@ def _faces_topologically_same(face_a, face_b, model=None):
                 and len(ref_a) > 0 and len(ref_b) > 0
             ):
                 return tuple(ref_a) == tuple(ref_b)
-            same_val = _safe(ext, "IsSame", face_a, face_b)
-            if isinstance(same_val, int) and not isinstance(same_val, bool):
-                return same_val == 1
-    fid_a = _safe(face_a, "GetFaceId")
-    fid_b = _safe(face_b, "GetFaceId")
+            if ref_a is not None and ref_b is not None:
+                pid_same = _safe(ext, "IsSamePersistentID", ref_a, ref_b)
+                if isinstance(pid_same, bool):
+                    return pid_same
+                if isinstance(pid_same, int):
+                    return pid_same == 1
+
+    fid_a = _safe(wa, "GetFaceId")
+    fid_b = _safe(wb, "GetFaceId")
     if (
-        isinstance(fid_a, int) and not isinstance(fid_a, bool) and fid_a != 0
-        and isinstance(fid_b, int) and not isinstance(fid_b, bool) and fid_b != 0
+        isinstance(fid_a, int) and not isinstance(fid_a, bool) and fid_a > 0
+        and isinstance(fid_b, int) and not isinstance(fid_b, bool) and fid_b > 0
     ):
         return fid_a == fid_b
-    return face_a is face_b
+    return False
 
 
 def _coedge_tangent_at_midpoint(coedge, edge):
@@ -421,24 +493,26 @@ def describe_convexity(edge, model=None):
         s > +1e-4 => "concave"
         其余或无法取得可靠切向/法向 => None（严禁使用不可靠的 GetBox 兜底）。
     """
+    edge_wrapped = _wrap_com_object(edge)
     try:
-        faces = list(get_com_member(edge, "GetTwoAdjacentFaces2") or [])
+        faces = [_wrap_com_object(f) for f in (get_com_member(edge_wrapped, "GetTwoAdjacentFaces2", default=None) or [])]
     except Exception:
         return None
     if len(faces) < 2:
         return None
 
     f0, f1 = faces[0], faces[1]
-    coedges = list(_safe(edge, "GetCoEdges") or [])
+    raw_coedges = _safe(edge_wrapped, "GetCoEdges")
+    coedges = [_wrap_com_object(c) for c in (raw_coedges or [])]
     if not coedges:
         return None
 
     coedge_0 = None
     for ce in coedges:
-        loop = _safe(ce, "GetLoop")
+        loop = _wrap_com_object(_safe(ce, "GetLoop"))
         if loop is None:
-            loop = _safe(ce, "GetLoop2")
-        ce_face = _safe(loop, "GetFace") if loop is not None else None
+            loop = _wrap_com_object(_safe(ce, "GetLoop2"))
+        ce_face = _wrap_com_object(_safe(loop, "GetFace")) if loop is not None else None
         if _faces_topologically_same(ce_face, f0, model=model):
             coedge_0 = ce
             break
@@ -446,8 +520,8 @@ def describe_convexity(edge, model=None):
     if coedge_0 is None:
         return None
 
-    p_mid_m = _sample_edge_midpoint_m(edge, coedge=coedge_0)
-    t0 = _coedge_tangent_at_midpoint(coedge_0, edge)
+    p_mid_m = _sample_edge_midpoint_m(edge_wrapped, coedge=coedge_0)
+    t0 = _coedge_tangent_at_midpoint(coedge_0, edge_wrapped)
     if t0 is None:
         return None
 

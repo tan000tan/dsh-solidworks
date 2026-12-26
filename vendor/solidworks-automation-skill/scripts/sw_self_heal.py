@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Callable, Dict, List, Optional
 
 
@@ -28,6 +29,154 @@ _KNOWN_SPEC_KEYS = frozenset({
     "max_interference_count",
     "required_features",
 })
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def validate_verification_spec(spec: Any) -> Dict[str, Any]:
+    """
+    纯静态无 COM 的 verification_spec 前置校验器（Fail-Fast）。
+    在进入 COM / new_document 之前拦截空规范、未知键、零可执行断言与非法数值边界，
+    避免白耗建图时间与文档槽位。
+    """
+    failures: List[Dict[str, Any]] = []
+
+    def _fail(code: str, message: str, expected: Any, actual: Any) -> None:
+        failures.append({
+            "code": code,
+            "message": message,
+            "expected": expected,
+            "actual": actual,
+        })
+
+    if not isinstance(spec, dict) or len(spec) == 0:
+        _fail(
+            "NO_ASSERTIONS_EXECUTED",
+            "验收规范必须为非空字典且至少包含一项有效几何断言",
+            "非空 dict（至少一项可执行断言）",
+            spec,
+        )
+        return {
+            "passed": False,
+            "error_codes": [f["code"] for f in failures],
+            "failures": failures,
+            "failed_assertions": failures,
+        }
+
+    unknown_keys = sorted(str(k) for k in spec.keys() if k not in _KNOWN_SPEC_KEYS)
+    if unknown_keys:
+        _fail(
+            "UNKNOWN_SPEC_KEYS",
+            f"验收规范包含未识别的键: {unknown_keys}",
+            sorted(_KNOWN_SPEC_KEYS),
+            unknown_keys,
+        )
+
+    executable_count = 0
+
+    min_vol = spec.get("min_volume_mm3")
+    max_vol = spec.get("max_volume_mm3")
+    if min_vol is not None:
+        executable_count += 1
+        if not _is_finite_number(min_vol) or float(min_vol) < 0.0:
+            _fail("INVALID_SPEC_VALUE", f"min_volume_mm3 必须为非负有限数值: {min_vol!r}", ">= 0", min_vol)
+    if max_vol is not None:
+        if min_vol is None:
+            executable_count += 1
+        if not _is_finite_number(max_vol) or float(max_vol) < 0.0:
+            _fail("INVALID_SPEC_VALUE", f"max_volume_mm3 必须为非负有限数值: {max_vol!r}", ">= 0", max_vol)
+    if (
+        min_vol is not None
+        and max_vol is not None
+        and _is_finite_number(min_vol)
+        and _is_finite_number(max_vol)
+        and float(min_vol) > float(max_vol)
+    ):
+        _fail(
+            "INVALID_SPEC_RANGE",
+            f"min_volume_mm3 ({min_vol}) 不得大于 max_volume_mm3 ({max_vol})",
+            "min_volume_mm3 <= max_volume_mm3",
+            {"min_volume_mm3": min_vol, "max_volume_mm3": max_vol},
+        )
+
+    bbox_tol = spec.get("bbox_tolerance_mm")
+    if bbox_tol is not None:
+        if not _is_finite_number(bbox_tol) or float(bbox_tol) < 0.0:
+            _fail("INVALID_SPEC_VALUE", f"bbox_tolerance_mm 必须为非负有限数值: {bbox_tol!r}", ">= 0", bbox_tol)
+
+    expected_bbox = spec.get("expected_bbox_mm")
+    if expected_bbox is not None:
+        executable_count += 1
+        if (
+            not isinstance(expected_bbox, (list, tuple))
+            or len(expected_bbox) != 3
+            or not all(_is_finite_number(x) and float(x) > 0.0 for x in expected_bbox)
+        ):
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"expected_bbox_mm 必须为 3 个正有限数值: {expected_bbox!r}",
+                "[dx_mm > 0, dy_mm > 0, dz_mm > 0]",
+                expected_bbox,
+            )
+
+    expected_bodies = spec.get("expected_solid_bodies")
+    if expected_bodies is not None:
+        executable_count += 1
+        if not isinstance(expected_bodies, int) or isinstance(expected_bodies, bool) or expected_bodies < 0:
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"expected_solid_bodies 必须为非负整数: {expected_bodies!r}",
+                "int >= 0",
+                expected_bodies,
+            )
+
+    max_interf = spec.get("max_interference_count")
+    if max_interf is not None:
+        executable_count += 1
+        if not isinstance(max_interf, int) or isinstance(max_interf, bool) or max_interf < 0:
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"max_interference_count 必须为非负整数: {max_interf!r}",
+                "int >= 0",
+                max_interf,
+            )
+
+    req_features = spec.get("required_features")
+    if req_features is not None:
+        if not isinstance(req_features, (list, tuple)):
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"required_features 必须为字符串列表: {req_features!r}",
+                "list[str]",
+                req_features,
+            )
+        else:
+            if len(req_features) > 0:
+                executable_count += 1
+                if not all(isinstance(item, str) and item.strip() for item in req_features):
+                    _fail(
+                        "INVALID_SPEC_VALUE",
+                        f"required_features 中包含空或非字符串项: {req_features!r}",
+                        "非空字符串列表",
+                        req_features,
+                    )
+
+    if executable_count == 0:
+        _fail(
+            "NO_ASSERTIONS_EXECUTED",
+            "验收规范未触发任何有效几何断言",
+            "至少包含一项有效验收指标",
+            sorted(str(k) for k in spec.keys()),
+        )
+
+    return {
+        "passed": len(failures) == 0,
+        "error_codes": [f["code"] for f in failures],
+        "failures": failures,
+        "failed_assertions": failures,
+    }
 
 
 def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -481,11 +630,11 @@ def default_graph_adjust_fn(
     def _floor_for_key(key: str) -> float:
         kl = key.lower()
         if kl.endswith("_mm"):
-            if "dia" in kl or "depth" in kl:
+            if "dia" in kl or "depth" in kl or "thick" in kl:
                 return 0.5
             return 0.2
         if kl.endswith("_m"):
-            if "dia" in kl or "depth" in kl:
+            if "dia" in kl or "depth" in kl or "thick" in kl:
                 return 0.0005
             return 0.0002
         return 0.0
@@ -552,7 +701,7 @@ def default_graph_adjust_fn(
                         did_local = True
             elif ntype == "shell":
                 for k in ("thickness_m", "thickness_mm"):
-                    if _scale_param(node_key, ntype, params, k, 1.25, use_floor=False):
+                    if _scale_param(node_key, ntype, params, k, 0.75, use_floor=True):
                         did_local = True
         return did_local
 
@@ -575,6 +724,10 @@ def default_graph_adjust_fn(
         elif ntype == "rib" and ("rib" in err_low or "筋" in err_low or "thin" in err_low):
             for k in ("thickness_m", "thickness_mm"):
                 if _scale_param(node_key, ntype, params, k, scale_rib):
+                    adjusted_any = True
+        elif ntype == "shell" and ("shell" in err_low or "抽壳" in err_low or "thick" in err_low):
+            for k in ("thickness_m", "thickness_mm"):
+                if _scale_param(node_key, ntype, params, k, 0.75, use_floor=True):
                     adjusted_any = True
         elif ntype in ("hole_wizard", "extrude_cut") and ("hole" in err_low or "孔" in err_low):
             for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm", "radius_m", "radius_mm"):
@@ -733,6 +886,20 @@ def execute_graph_with_self_healing(
     - 当 review_fn 或几何断言失败且单轮未自动清理时，触发回滚回调/特征清理/关闭新建失败文档后再进入下一轮；
     - 可选接入多视角视觉评审 sw_review.run_review 或外部注入 review_fn。
     """
+    if verification_spec is not None:
+        pre_spec = validate_verification_spec(verification_spec)
+        if not pre_spec.get("passed"):
+            return {
+                "status": "verification_failed",
+                "rounds": 0,
+                "history": [],
+                "spec_verification": pre_spec,
+                "error_codes": pre_spec["error_codes"],
+                "failures": pre_spec["failures"],
+                "pre_com_rejected": True,
+                "execution": {},
+            }
+
     loop = SelfHealingCadLoop(max_rounds=max_rounds)
     effective_adjust = adjust_fn or default_graph_adjust_fn
     last_exec_dict: Dict[str, Any] = {}

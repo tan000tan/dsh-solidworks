@@ -262,8 +262,9 @@ def sheet_metal_edge_flange(
     edge_index: int = 0,
     edge_semantics: Optional[Dict[str, Any]] = None,
 ):
-    """原生钣金边线法兰（InsertSheetMetalEdgeFlange2）。支持按 edge_semantics 语义选边或回退 edge_index。"""
+    """原生钣金边线法兰（InsertSheetMetalEdgeFlange2 真实 13 参 COM 签名）。支持按 edge_semantics 语义选边或回退 edge_index。"""
     _exit_sketch_if_active(model)
+    selected_edge_obj = None
     if edge_semantics:
         try:
             from .sw_brep import select_edge_by_semantics
@@ -286,6 +287,7 @@ def sheet_metal_edge_flange(
 
         model.ClearSelection2(True)
         target_edge = edges[edge_index]
+        selected_edge_obj = target_edge
         try:
             sd = model.SelectionManager.CreateSelectData()
             sd.Mark = 1
@@ -293,8 +295,16 @@ def sheet_metal_edge_flange(
         except Exception:
             target_edge.Select2(False, 1)
 
+    if selected_edge_obj is None:
+        try:
+            sm = getattr(model, "SelectionManager", None)
+            if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)):
+                if int(sm.GetSelectedObjectCount2(-1)) > 0:
+                    selected_edge_obj = sm.GetSelectedObject6(1, -1)
+        except Exception:
+            selected_edge_obj = None
+
     angle_rad = math.radians(float(angle_deg))
-    # 统一 14 参主路径与 13 参回退路径的默认折弯/释压参数
     flange_radius = 0.002
     bend_position = 1
     relief_type = 1
@@ -303,59 +313,54 @@ def sheet_metal_edge_flange(
     relief_depth = 0.001
     sharp_type = 0
 
-    feat = None
-    should_fallback_13 = False
-    # SolidWorks 2026 原生 COM 中 InsertSheetMetalEdgeFlange2 要求传入选中的 IEdge 数组（14 参数）
-    selected_edge_obj = None
     try:
-        sm = getattr(model, "SelectionManager", None)
-        if sm is not None and callable(getattr(sm, "GetSelectedObjectCount2", None)):
-            if int(sm.GetSelectedObjectCount2(-1)) > 0:
-                selected_edge_obj = sm.GetSelectedObject6(1, -1)
-    except Exception:
-        selected_edge_obj = None
-
-    if selected_edge_obj is not None:
-        try:
-            import pythoncom
-            import win32com.client
+        import pythoncom
+        import win32com.client
+        if selected_edge_obj is not None:
             edge_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [selected_edge_obj])
-            sk_arr = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [])
-        except Exception as var_err:
-            logger.warning("构建 14 参数 VARIANT 失败，回退 13 参数调用: %s", var_err)
-            should_fallback_13 = True
         else:
-            try:
-                # 14-arg SolidWorks API signature:
-                # InsertSheetMetalEdgeFlange2(FlangeEdges, SketchFeats, BooleanOptions, FlangeAngle, FlangeRadius,
-                #   BendPosition, FlangeLength, ReliefType, FlangeOffsetDist, ReliefRatio, ReliefWidth, ReliefDepth,
-                #   FlangeSharpType, CustomBendAllowance)
-                feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
-                    edge_arr, sk_arr, 1 | 2, angle_rad, flange_radius, bend_position,
-                    float(length_m), relief_type, 0.0, relief_ratio, relief_width, relief_depth,
-                    sharp_type, _callout_variant(),
-                )
-            except TypeError as exc:
-                logger.warning("InsertSheetMetalEdgeFlange2 14 参数签名不匹配，回退 13 参数: %s", exc)
-                should_fallback_13 = True
-            except Exception as exc:
-                msg = str(exc).lower()
-                err_code = getattr(exc, "hresult", None)
-                if err_code == -2147352562 or "badparamcount" in msg or "parameter" in msg or "argument" in msg:
-                    logger.warning("InsertSheetMetalEdgeFlange2 14 参数 COM 参数数不匹配，回退 13 参数: %s", exc)
-                    should_fallback_13 = True
-                else:
-                    logger.warning("InsertSheetMetalEdgeFlange2 14 参数调用失败: %s", exc)
-                    raise
-    else:
-        should_fallback_13 = True
+            edge_arr = _callout_variant()
+        sk_arr = win32com.client.VARIANT(pythoncom.VT_EMPTY, None)
+    except Exception:
+        edge_arr = [selected_edge_obj] if selected_edge_obj is not None else _callout_variant()
+        sk_arr = None
 
-    if should_fallback_13:
-        feat = model.FeatureManager.InsertSheetMetalEdgeFlange2(
-            _callout_variant(), _callout_variant(), 1 | 2, angle_rad, flange_radius, bend_position,
-            float(length_m), relief_type, relief_ratio, relief_width, relief_depth,
-            sharp_type, _callout_variant(),
-        )
+    fm = model.FeatureManager
+    custom_bend_allowance = None
+    create_cba = getattr(fm, "CreateCustomBendAllowance", None)
+    if callable(create_cba):
+        try:
+            custom_bend_allowance = create_cba()
+        except Exception:
+            custom_bend_allowance = None
+    if custom_bend_allowance is not None:
+        try:
+            custom_bend_allowance.Type = 2  # swBendAllowanceKFactor
+            custom_bend_allowance.KFactor = 0.5
+        except Exception:
+            pass
+    else:
+        custom_bend_allowance = _callout_variant()
+
+    # SolidWorks.Interop.sldworks.dll 反射确认的真实 13 参 COM 签名：
+    # InsertSheetMetalEdgeFlange2(FlangeEdges, SketchFeats, BooleanOptions, FlangeAngle, FlangeRadius,
+    #   BendPosition, FlangeOffsetDist, ReliefType, FlangeReliefRatio, FlangeReliefWidth, FlangeReliefDepth,
+    #   FlangeSharpType, CustomBendAllowance)
+    feat = fm.InsertSheetMetalEdgeFlange2(
+        edge_arr,
+        sk_arr,
+        1 | 2,
+        angle_rad,
+        flange_radius,
+        bend_position,
+        float(length_m),
+        relief_type,
+        relief_ratio,
+        relief_width,
+        relief_depth,
+        sharp_type,
+        custom_bend_allowance,
+    )
 
     if feat is None or feat is False:
         raise RuntimeError(
