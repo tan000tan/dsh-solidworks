@@ -68,6 +68,7 @@ class DeleteInput(Target):
 def _import_step_via_com(sw, step_path: str, output_path: str) -> dict:
     """纯 COM 路径导入 STEP（复用 sw_connect.open_document 的 GetImportFileData + LoadFile4 + DumbDispatch）并保存。"""
     from scripts.sw_connect import (
+        close_document,
         get_com_member as get,
         open_document,
         register_owned_document,
@@ -85,8 +86,19 @@ def _import_step_via_com(sw, step_path: str, output_path: str) -> dict:
         raise RuntimeError(f"STEP 纯 COM 导入返回空文档对象: {step_path}")
 
     register_owned_document(model)
-    saved = bool(save_document(model, output_path))
+    try:
+        saved = bool(save_document(model, output_path))
+    except Exception:
+        try:
+            close_document(sw, model, force_discard=True)
+        except Exception:
+            pass
+        raise
     if not saved:
+        try:
+            close_document(sw, model, force_discard=True)
+        except Exception:
+            pass
         raise RuntimeError(f"导入 STEP 后保存 SLDPRT 失败: {output_path}")
 
     bodies = get(model, 'GetBodies2', 0, False, default=None)

@@ -2863,6 +2863,20 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
 
             model = dynamic_sw.LoadFile4(file_path, "r", import_data, errors)
 
+        if isinstance(model, (tuple, list)):
+
+            values = list(model)
+
+            model = values[0] if values else None
+
+            if len(values) > 1 and values[1] is not None:
+
+                val_err = getattr(values[1], "value", values[1])
+
+                if val_err is not None:
+
+                    errors.value = int(val_err)
+
         warnings.value = 0
 
     else:

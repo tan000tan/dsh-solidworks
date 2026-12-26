@@ -1033,8 +1033,10 @@ class TestR4HellLayerAFixes(unittest.TestCase):
             prefs[pref] = val
             return True
 
-        model_mock.Extension.GetUserPreferenceInteger.side_effect = _get_pref
-        model_mock.Extension.SetUserPreferenceInteger.side_effect = _set_pref
+        ext_mock = mock.NonCallableMock()
+        ext_mock.GetUserPreferenceInteger = mock.MagicMock(side_effect=_get_pref)
+        ext_mock.SetUserPreferenceInteger = mock.MagicMock(side_effect=_set_pref)
+        model_mock.Extension = ext_mock
 
         with mock.patch.object(sw_server, "_active_model_required", return_value=(sw_mock, model_mock)), \
              mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)):
@@ -1374,6 +1376,378 @@ class TestR4HellLayerAFixes(unittest.TestCase):
         adj_stop = sw_self_heal.default_graph_adjust_fn(adj_floor, 3, "shell rebuild failed")
         self.assertAlmostEqual(adj_stop["nodes"]["sh"]["parameters"]["thickness_mm"], 0.5)
         self.assertFalse(adj_stop["metadata"]["self_heal_adjustments"][-1]["adjustment_applied"])
+
+
+class TestV082ReviewHardeningFixes(unittest.TestCase):
+    """步骤 5 复盘 P1-01~03 与 P2-06/07 定向 TDD 回归。"""
+
+    def test_p1_01_config_and_props_fail_closed_before_memory_mutation(self):
+        import server as sw_server
+
+        with tempfile.TemporaryDirectory(prefix="dsh_p1_01_") as td:
+            fake_sw = mock.MagicMock()
+
+            # 1. save=True 且活动文档为无路径未落盘草稿（即使已登记自有）-> 修改内存前直接 Fail-Closed
+            unsaved_draft = mock.MagicMock()
+            unsaved_draft.GetPathName.return_value = ""
+            unsaved_draft.GetTitle.return_value = "PartDraft1"
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(sw_server, "_active_model_required", return_value=(fake_sw, unsaved_draft)), \
+                 mock.patch("scripts.sw_connect.is_document_owned", return_value=True), \
+                 mock.patch.object(sw_server, "create_configuration", create=True) as m_cfg, \
+                 mock.patch.object(sw_server, "set_custom_properties", create=True) as m_props, \
+                 mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: op()):
+                with self.assertRaises(PermissionError):
+                    sw_server.solidworks_create_configuration(
+                        sw_server.SolidWorksConfigurationCreateInput(configuration_name="CfgDraft", save=True)
+                    )
+                with self.assertRaises(PermissionError):
+                    sw_server.solidworks_set_custom_properties(
+                        sw_server.SolidWorksCustomPropertiesInput(properties={"Material": "Al6061"}, save=True)
+                    )
+                m_cfg.assert_not_called()
+                m_props.assert_not_called()
+
+            # 2. save=False 且活动文档为非自有外部文档 -> Fail-Closed 抛出 PermissionError，禁止静默标脏
+            external_doc = mock.MagicMock()
+            external_doc.GetPathName.return_value = str(Path(td) / "user_external.SLDPRT")
+            external_doc.GetTitle.return_value = "user_external.SLDPRT"
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(sw_server, "_active_model_required", return_value=(fake_sw, external_doc)), \
+                 mock.patch("scripts.sw_connect.is_document_owned", return_value=False), \
+                 mock.patch.object(sw_server, "create_configuration", create=True) as m_cfg2, \
+                 mock.patch.object(sw_server, "set_custom_properties", create=True) as m_props2, \
+                 mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: op()):
+                with self.assertRaises(PermissionError):
+                    sw_server.solidworks_create_configuration(
+                        sw_server.SolidWorksConfigurationCreateInput(configuration_name="CfgExt", save=False)
+                    )
+                with self.assertRaises(PermissionError):
+                    sw_server.solidworks_set_custom_properties(
+                        sw_server.SolidWorksCustomPropertiesInput(properties={"Note": "Dirty"}, save=False)
+                    )
+                m_cfg2.assert_not_called()
+                m_props2.assert_not_called()
+
+            # 3. save=False 且活动文档为已登记自有草稿 -> 允许内存修改
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(sw_server, "_active_model_required", return_value=(fake_sw, unsaved_draft)), \
+                 mock.patch("scripts.sw_connect.is_document_owned", return_value=True), \
+                 mock.patch.object(sw_server, "create_configuration", return_value={"success": True}, create=True) as m_cfg3, \
+                 mock.patch.object(sw_server, "set_custom_properties", return_value={"success": True}, create=True) as m_props3, \
+                 mock.patch.object(sw_server, "_model_summary", return_value={"title": "PartDraft1"}), \
+                 mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: op()):
+                res_cfg = sw_server.solidworks_create_configuration(
+                    sw_server.SolidWorksConfigurationCreateInput(configuration_name="CfgOwned", save=False)
+                )
+                res_props = sw_server.solidworks_set_custom_properties(
+                    sw_server.SolidWorksCustomPropertiesInput(properties={"Author": "Bot"}, save=False)
+                )
+                self.assertTrue(res_cfg["success"])
+                self.assertTrue(res_props["success"])
+                m_cfg3.assert_called_once()
+                m_props3.assert_called_once()
+
+    def test_p1_02_document_units_callable_extension_write_false_and_readback_mismatch(self):
+        import server as sw_server
+
+        sw_mock = mock.MagicMock()
+
+        # 1. 可调用 Extension 属性经 get_com_member 路由正常读写
+        class _CallableExt:
+            def __init__(self, prefs, *, force_false_pref=None, ignore_writes=False):
+                self.prefs = dict(prefs)
+                self.force_false_pref = force_false_pref
+                self.ignore_writes = ignore_writes
+
+            def GetUserPreferenceInteger(self, pref, opt):
+                assert opt == 0
+                return self.prefs[pref]
+
+            def SetUserPreferenceInteger(self, pref, opt, val):
+                assert opt == 0
+                if self.force_false_pref == pref:
+                    return False
+                if not self.ignore_writes:
+                    self.prefs[pref] = val
+                return True
+
+        class _CallableExtModel:
+            def __init__(self, ext_obj):
+                self._ext = ext_obj
+
+            def Extension(self):
+                return self._ext
+
+            def GetTitle(self):
+                return "UnitsCallable.SLDPRT"
+
+            def GetPathName(self):
+                return "C:/work/UnitsCallable.SLDPRT"
+
+            def GetType(self):
+                return 1
+
+        ext_ok = _CallableExt({263: 5, 47: 0, 51: 0, 49: 2})
+        model_ok = _CallableExtModel(ext_ok)
+        with mock.patch.object(sw_server, "_active_model_required", return_value=(sw_mock, model_ok)), \
+             mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)):
+            res_ok = json.loads(
+                sw_server.solidworks_document_units(
+                    sw_server.SolidWorksUnitsInput(linear_unit="cm", angular_unit="rad", decimals=3)
+                )
+            )
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertEqual(res_ok["units_after"]["linear_unit"], "cm")
+        self.assertEqual(res_ok["units_after"]["angular_unit"], "rad")
+        self.assertEqual(res_ok["units_after"]["decimals"], 3)
+
+        # 2. SetUserPreferenceInteger 显式返回 False -> 绝不返回 ok，返回 UNIT_UPDATE_NOT_APPLIED 与 write_failures
+        ext_false = _CallableExt({263: 5, 47: 0, 51: 0, 49: 2}, force_false_pref=47)
+        model_false = _CallableExtModel(ext_false)
+        with mock.patch.object(sw_server, "_active_model_required", return_value=(sw_mock, model_false)), \
+             mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)):
+            res_false = json.loads(
+                sw_server.solidworks_document_units(
+                    sw_server.SolidWorksUnitsInput(linear_unit="in")
+                )
+            )
+        self.assertEqual(res_false["status"], "error")
+        self.assertEqual(res_false["error_code"], "UNIT_UPDATE_NOT_APPLIED")
+        self.assertTrue(any(f["field"] == "linear_unit" for f in res_false["write_failures"]))
+        self.assertEqual(res_false["units_before"]["linear_unit"], "mm")
+        self.assertEqual(res_false["units_after"]["linear_unit"], "mm")
+
+        # 3. 写入返回 True 但回读值未变（静默忽略）-> 同样返回 UNIT_UPDATE_NOT_APPLIED
+        ext_noop = _CallableExt({263: 5, 47: 0, 51: 0, 49: 2}, ignore_writes=True)
+        model_noop = _CallableExtModel(ext_noop)
+        with mock.patch.object(sw_server, "_active_model_required", return_value=(sw_mock, model_noop)), \
+             mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)):
+            res_noop = json.loads(
+                sw_server.solidworks_document_units(
+                    sw_server.SolidWorksUnitsInput(linear_unit="in", angular_unit="rad", decimals=4)
+                )
+            )
+        self.assertEqual(res_noop["status"], "error")
+        self.assertEqual(res_noop["error_code"], "UNIT_UPDATE_NOT_APPLIED")
+        self.assertEqual(res_noop["write_failures"], [])
+        self.assertEqual(len(res_noop["readback_mismatches"]), 3)
+        self.assertEqual(res_noop["units_after"]["linear_unit"], "mm")
+
+        # 4. 无 Extension 时安全回退至 model.Get/SetUserPreferenceIntegerValue
+        fallback_prefs = {263: 5, 47: 0, 51: 0, 49: 2}
+
+        class _NoExtModel:
+            Extension = None
+
+            def GetTitle(self):
+                return "Fallback.SLDPRT"
+
+            def GetPathName(self):
+                return ""
+
+            def GetType(self):
+                return 1
+
+            def GetUserPreferenceIntegerValue(self, pref):
+                return fallback_prefs[pref]
+
+            def SetUserPreferenceIntegerValue(self, pref, val):
+                fallback_prefs[pref] = val
+                return True
+
+        with mock.patch.object(sw_server, "_active_model_required", return_value=(sw_mock, _NoExtModel())), \
+             mock.patch.object(sw_server, "_run_locked", side_effect=lambda op, fmt, **_kw: json.dumps(op(), ensure_ascii=False)):
+            res_fb = json.loads(
+                sw_server.solidworks_document_units(
+                    sw_server.SolidWorksUnitsInput(linear_unit="m", decimals=3)
+                )
+            )
+        self.assertEqual(res_fb["status"], "ok")
+        self.assertEqual(res_fb["units_after"]["linear_unit"], "m")
+        self.assertEqual(res_fb["units_after"]["decimals"], 3)
+
+    def test_p1_03_sheet_metal_edge_flange_wraps_pyidispatch_and_rejects_type0_failure(self):
+        import types
+        import sw_manufacturing
+
+        def _make_flange_model(cba_obj):
+            model = mock.MagicMock()
+            model.SketchManager.ActiveSketch = None
+            edge = mock.MagicMock()
+            body = mock.MagicMock()
+            body.GetEdges.return_value = [edge]
+            model.GetBodies2.return_value = [body]
+            model.SelectionManager.GetSelectedObjectCount2.return_value = 1
+            model.SelectionManager.GetSelectedObject6.return_value = edge
+            model.FeatureManager.CreateCustomBendAllowance.return_value = cba_obj
+            model.FeatureManager.InsertSheetMetalEdgeFlange2.return_value = mock.MagicMock(Name="EdgeFlangeOK")
+            return model
+
+        # 1. 裸 PyIDispatch 经 win32com.client.Dispatch 包装后正常写入 Type=2 / KFactor=0.5
+        class PyIDispatch:
+            def Invoke(self, *_a, **_kw):
+                return None
+
+        class _WrappedCba:
+            def __init__(self):
+                self.Type = 0
+                self.KFactor = 0.0
+
+        raw_cba = PyIDispatch()
+        wrapped_cba = _WrappedCba()
+        fake_win32 = types.ModuleType("win32com")
+        fake_win32_client = types.ModuleType("win32com.client")
+        fake_win32_client.Dispatch = mock.MagicMock(return_value=wrapped_cba)
+        fake_win32_client.VARIANT = lambda _vt, val: val
+        fake_win32.client = fake_win32_client
+
+        model_wrap = _make_flange_model(raw_cba)
+        with mock.patch.dict(sys.modules, {"win32com": fake_win32, "win32com.client": fake_win32_client}):
+            feat = sw_manufacturing.sheet_metal_edge_flange(model_wrap, length_m=0.02, angle_deg=90.0)
+        self.assertIsNotNone(feat)
+        fake_win32_client.Dispatch.assert_called_once_with(raw_cba)
+        self.assertEqual(wrapped_cba.Type, 2)
+        self.assertAlmostEqual(wrapped_cba.KFactor, 0.5)
+        self.assertIs(model_wrap.FeatureManager.InsertSheetMetalEdgeFlange2.call_args.args[12], wrapped_cba)
+
+        # 2. 属性赋值抛异常且 Type 仍为 0 -> 严禁静默放行，必须抛出 RuntimeError 且绝不调 InsertSheetMetalEdgeFlange2
+        class _ReadOnlyType0Cba:
+            @property
+            def Type(self):
+                return 0
+
+            @property
+            def KFactor(self):
+                return 0.0
+
+        model_ro = _make_flange_model(_ReadOnlyType0Cba())
+        with self.assertRaises(RuntimeError) as ctx_ro:
+            sw_manufacturing.sheet_metal_edge_flange(model_ro, length_m=0.02, angle_deg=90.0)
+        self.assertIn("ICustomBendAllowance", str(ctx_ro.exception))
+        model_ro.FeatureManager.InsertSheetMetalEdgeFlange2.assert_not_called()
+
+        # 3. CreateCustomBendAllowance 返回 None -> 抛出 RuntimeError 且绝不调 InsertSheetMetalEdgeFlange2
+        model_none = _make_flange_model(None)
+        with self.assertRaises(RuntimeError):
+            sw_manufacturing.sheet_metal_edge_flange(model_none, length_m=0.02, angle_deg=90.0)
+        model_none.FeatureManager.InsertSheetMetalEdgeFlange2.assert_not_called()
+
+    def test_p2_06_loadfile4_tuple_unpack_and_step_save_failure_closes_draft(self):
+        import scripts.sw_connect as sw_connect
+        import scripts.sw_native_wire as sw_native_wire
+
+        with tempfile.TemporaryDirectory(prefix="dsh_p2_06_") as td:
+            step_file = Path(td) / "bracket.step"
+            step_file.write_text("ISO-10303-21;", encoding="utf-8")
+            out_part = Path(td) / "bracket.SLDPRT"
+
+            # 1. LoadFile4 返回 (model, errors) 元组（早绑定形态）正常解包
+            fake_doc = mock.MagicMock()
+            fake_doc.GetTitle.return_value = "bracket.SLDPRT"
+            fake_doc.GetPathName.return_value = ""
+            sw_ok = mock.MagicMock()
+            sw_ok.GetOpenDocumentByName.return_value = None
+            sw_ok.GetDocuments.return_value = []
+            sw_ok.GetImportFileData.return_value = mock.MagicMock()
+            sw_ok.LoadFile4.return_value = (fake_doc, 0)
+
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(sw_connect, "ensure_default_templates"), \
+                 mock.patch.object(sw_connect, "register_owned_document"), \
+                 mock.patch.object(sw_connect, "activate_document"):
+                opened = sw_connect.open_document(sw_ok, str(step_file), raise_on_error=True, activate=False)
+            self.assertIs(opened, fake_doc)
+            sw_ok.LoadFile4.assert_called_once()
+
+            # 2. LoadFile4 返回 (None, 2) 元组时解包错误码 2 并抛 SolidWorksDocumentOpenError
+            sw_err = mock.MagicMock()
+            sw_err.GetOpenDocumentByName.return_value = None
+            sw_err.GetDocuments.return_value = []
+            sw_err.GetImportFileData.return_value = mock.MagicMock()
+            sw_err.LoadFile4.return_value = (None, 2)
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(sw_connect, "ensure_default_templates"):
+                with self.assertRaises(sw_connect.SolidWorksDocumentOpenError) as ctx_open:
+                    sw_connect.open_document(sw_err, str(step_file), raise_on_error=True, activate=False)
+            self.assertEqual(ctx_open.exception.error_code, 2)
+            sw_err.LoadFile4.assert_called_once()
+
+            # 3. _import_step_via_com: save_document 返回 False -> 关闭未保存草稿
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(sw_connect, "open_document", return_value=fake_doc), \
+                 mock.patch.object(sw_connect, "register_owned_document"), \
+                 mock.patch.object(sw_connect, "save_document", return_value=False), \
+                 mock.patch.object(sw_connect, "close_document", return_value=True) as m_close_false:
+                with self.assertRaises(RuntimeError):
+                    sw_native_wire._import_step_via_com(sw_ok, str(step_file), str(out_part))
+            m_close_false.assert_called_once_with(sw_ok, fake_doc, force_discard=True)
+
+            # 4. _import_step_via_com: save_document 抛异常 -> 仍关闭未保存草稿并原样重抛
+            with mock.patch.dict(os.environ, {"DSH_ALLOWED_ROOTS": json.dumps([td])}), \
+                 mock.patch.object(sw_connect, "open_document", return_value=fake_doc), \
+                 mock.patch.object(sw_connect, "register_owned_document"), \
+                 mock.patch.object(sw_connect, "save_document", side_effect=OSError("disk full")), \
+                 mock.patch.object(sw_connect, "close_document", return_value=True) as m_close_exc:
+                with self.assertRaises(OSError):
+                    sw_native_wire._import_step_via_com(sw_ok, str(step_file), str(out_part))
+            m_close_exc.assert_called_once_with(sw_ok, fake_doc, force_discard=True)
+
+    def test_p2_07_describe_edge_wraps_bare_pyidispatch_edge_and_vertices(self):
+        import types
+        import sw_edge_select
+
+        class PyIDispatch:
+            def __init__(self, tag):
+                self.tag = tag
+
+            def Invoke(self, *_a, **_kw):
+                return None
+
+        raw_edge = PyIDispatch("edge")
+        raw_curve = PyIDispatch("curve")
+        raw_v0 = PyIDispatch("v0")
+        raw_v1 = PyIDispatch("v1")
+
+        wrapped_curve = mock.MagicMock()
+        wrapped_curve.IsLine.return_value = True
+        wrapped_curve.IsCircle.return_value = False
+
+        wrapped_v0 = mock.MagicMock()
+        wrapped_v0.GetPoint.return_value = (0.0, 0.0, 0.0)
+        wrapped_v1 = mock.MagicMock()
+        wrapped_v1.GetPoint.return_value = (0.0, 0.0, 0.04)
+
+        wrapped_edge = mock.MagicMock()
+        wrapped_edge.GetCurve.return_value = raw_curve
+        wrapped_edge.GetCurveParams2.return_value = [0.0, 0.0, 0.0, 0.0, 0.0, 0.04]
+        wrapped_edge.GetLength.return_value = 0.04
+        wrapped_edge.GetStartVertex.return_value = raw_v0
+        wrapped_edge.GetEndVertex.return_value = raw_v1
+
+        dispatch_map = {
+            raw_edge: wrapped_edge,
+            raw_curve: wrapped_curve,
+            raw_v0: wrapped_v0,
+            raw_v1: wrapped_v1,
+        }
+        fake_win32 = types.ModuleType("win32com")
+        fake_win32_client = types.ModuleType("win32com.client")
+        fake_win32_client.Dispatch = mock.MagicMock(side_effect=lambda obj: dispatch_map[obj])
+        fake_win32.client = fake_win32_client
+
+        with mock.patch.dict(sys.modules, {"win32com": fake_win32, "win32com.client": fake_win32_client}):
+            desc = sw_edge_select.describe_edge(raw_edge, index=5)
+
+        self.assertEqual(desc["errors"], [])
+        self.assertIs(desc["edge"], wrapped_edge)
+        self.assertTrue(desc["is_line"])
+        self.assertFalse(desc["is_circle"])
+        self.assertAlmostEqual(desc["length_mm"], 40.0, places=4)
+        self.assertEqual(desc["mid_point_mm"], [0.0, 0.0, 20.0])
+        self.assertEqual(desc["direction"], (0.0, 0.0, 1.0))
 
 
 if __name__ == "__main__":

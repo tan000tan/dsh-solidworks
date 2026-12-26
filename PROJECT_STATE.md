@@ -11,7 +11,7 @@
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | **`0.8.1`（`feat/v0.8.2` 开发中，尚未升版打 Tag）** |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） -> `v0.8.1` |
 | 当前微循环 | **v0.8.2 R4-HELL A 层 12 项缺陷（DEF-01 ~ DEF-12）定点清零收口** |
-| 门禁状态 | `[v0.8.2 4 道离线门禁 + .venv-dsh-sw 双解释器全绿（20/20 JS 263 断言 + 59/59 Python 498 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
+| 门禁状态 | `[v0.8.2 4 道离线门禁 + .venv-dsh-sw 双解释器全绿（20/20 JS 264 断言 + 59/59 Python 503 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -149,3 +149,10 @@
      - `DEF-07/08`：`sw_edge_select.py` 修复直边 `direction = _normalize(cp[3:6] - cp[0:3])` 与中点回填；`_faces_topologically_same` 移除不存在的 `ext.IsSame`，按 `is` -> `IFace2.IsSame` -> `GetPersistReference3`/`IsSamePersistentID` -> `GetFaceId() > 0` 判同并兼容裸 `PyIDispatch`；
      - `DEF-09`：`sw_native_wire.py` 默认禁用 PS 桥接时 `import` 自动走纯 COM `open_document`（`LoadFile4`）+ `save_document`；
      - `DEF-11`：`cad_graph_executor.py` `CHAMFER` 支持 `distance_mm`、`HOLE_WIZARD` 遍历全部 `positions`、`sw_brep.py:select_edge_by_semantics` 透传 `diameter_tolerance_mm`、`sw_self_heal.py` `shell` 自愈改为缩减壁厚（`× 0.75`，下限 `0.5 mm`）。
+  6. **步骤 5 复盘 6 项定点清零（P0-01 + P1-01~03 + P2-06/07）**：
+     - `P0-01`：`package.json` `"files"` 追加 `"!docs/plans/**"`、`.npmignore` 追加 `docs/plans/`，`tests/package.test.js` 新增 `npm pack --dry-run --json` 防回归守卫；
+     - `P1-01`：`server.py` `solidworks_create_configuration` / `solidworks_set_custom_properties` 全分支前置 `is_document_owned`，且 `save=True` 于修改内存前强制校验 `bool(active_path)` 与 `validate_path_against_allowed_roots`；
+     - `P1-02`：`server.py:solidworks_document_units` 全面经 `get_com_member` 路由 `Extension` 与偏好读写，校验 `SetUserPreferenceInteger` 显式 `False` 及 `units_after` 回读一致性，未生效时返回 `UNIT_UPDATE_NOT_APPLIED`；
+     - `P1-03`：`sw_manufacturing.py:sheet_metal_edge_flange` 经 `get_com_member` 取 `ICustomBendAllowance` 并对裸 `PyIDispatch` 尝试 `win32com.client.Dispatch` 包装，移除异常吞噬并回读校验 `Type == 2`，失败即抛 `RuntimeError`；
+     - `P2-06`：`sw_connect.py:open_document` 为 `LoadFile4` 补齐 `(model, errors)` 元组解包，`sw_native_wire.py:_import_step_via_com` 在 `save_document` 失败或抛异常时调用 `close_document(..., force_discard=True)` 回收草稿；
+     - `P2-07`：`sw_edge_select.py:describe_edge` 入口及顶点/曲线读出统一经 `_wrap_com_object` 包装裸 `PyIDispatch`。

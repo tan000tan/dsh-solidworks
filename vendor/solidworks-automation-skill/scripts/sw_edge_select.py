@@ -105,6 +105,7 @@ def describe_edge(edge, index=0):
         dict，包含 length_mm / mid_point_mm / direction / is_line / is_circle /
         diameter_mm / convexity 等字段；读取失败时 errors 非空。
     """
+    edge = _wrap_com_object(edge)
     descriptor = {
         "index": index,
         "length_mm": None,
@@ -131,7 +132,7 @@ def describe_edge(edge, index=0):
     curve = None
     curve_params = None
     try:
-        curve = get_com_member(edge, "GetCurve")
+        curve = _wrap_com_object(get_com_member(edge, "GetCurve"))
         curve_params = list(get_com_member(edge, "GetCurveParams2") or [])
         is_line_val = _safe(curve, "IsLine")
         is_circle_val = _safe(curve, "IsCircle")
@@ -162,8 +163,8 @@ def describe_edge(edge, index=0):
     # 闭合圆边无顶点（返回 None），必须守卫 None 绝不调 GetPoint()。
     start_mm = end_mm = None
     try:
-        start_v = _safe(edge, "GetStartVertex")
-        end_v = _safe(edge, "GetEndVertex")
+        start_v = _wrap_com_object(_safe(edge, "GetStartVertex"))
+        end_v = _wrap_com_object(_safe(edge, "GetEndVertex"))
         if start_v is not None and end_v is not None:
             raw_start = get_com_member(start_v, "GetPoint")
             raw_end = get_com_member(end_v, "GetPoint")
@@ -192,7 +193,7 @@ def describe_edge(edge, index=0):
             if gap_mm >= 1e-4:
                 curve_l3 = None
                 try:
-                    curve_obj = curve if curve is not None else get_com_member(edge, "GetCurve")
+                    curve_obj = curve if curve is not None else _wrap_com_object(get_com_member(edge, "GetCurve"))
                     end_params = get_com_member(curve_obj, "GetEndParams") if curve_obj is not None else None
                     if isinstance(end_params, (list, tuple)) and len(end_params) >= 2:
                         curve_l3 = _safe(curve_obj, "GetLength3", float(end_params[0]), float(end_params[1]))

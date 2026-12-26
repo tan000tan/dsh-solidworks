@@ -6501,17 +6501,19 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
         changes = []
 
+        write_failures = []
+
 
 
         def read_pref(preference):
 
-            ext = getattr(model, "Extension", None)
+            ext = get_com_member(model, "Extension", default=None)
 
-            if ext is not None and callable(getattr(ext, "GetUserPreferenceInteger", None)):
+            if ext is not None:
 
                 try:
 
-                    val = ext.GetUserPreferenceInteger(preference, 0)
+                    val = get_com_member(ext, "GetUserPreferenceInteger", preference, 0)
 
                     if isinstance(val, int) and not isinstance(val, bool):
 
@@ -6521,37 +6523,71 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
                     pass
 
-            if callable(getattr(model, "GetUserPreferenceIntegerValue", None)):
+            try:
 
-                try:
+                val = get_com_member(model, "GetUserPreferenceIntegerValue", preference)
 
-                    val = model.GetUserPreferenceIntegerValue(preference)
+                if isinstance(val, int) and not isinstance(val, bool):
 
-                    if isinstance(val, int) and not isinstance(val, bool):
+                    return val
 
-                        return val
+            except AttributeError:
 
-                except Exception as exc:
+                return "<unreadable: GetUserPreferenceInteger unavailable>"
 
-                    return f"<unreadable: {exc}>"
+            except Exception as exc:
+
+                return f"<unreadable: {exc}>"
 
             return "<unreadable: GetUserPreferenceInteger unavailable>"
 
 
 
-        def write_pref(preference, value):
+        def write_pref(preference, value, field_name):
 
-            ext = getattr(model, "Extension", None)
+            ext = get_com_member(model, "Extension", default=None)
 
-            if ext is not None and callable(getattr(ext, "SetUserPreferenceInteger", None)):
+            ok = None
 
-                return ext.SetUserPreferenceInteger(preference, 0, int(value))
+            wrote_via_ext = False
 
-            if callable(getattr(model, "SetUserPreferenceIntegerValue", None)):
+            if ext is not None:
 
-                return model.SetUserPreferenceIntegerValue(preference, int(value))
+                try:
 
-            raise RuntimeError("Document Extension.SetUserPreferenceInteger unavailable")
+                    ok = get_com_member(ext, "SetUserPreferenceInteger", preference, 0, int(value))
+
+                    wrote_via_ext = True
+
+                except AttributeError:
+
+                    wrote_via_ext = False
+
+            if not wrote_via_ext:
+
+                try:
+
+                    ok = get_com_member(model, "SetUserPreferenceIntegerValue", preference, int(value))
+
+                except AttributeError:
+
+                    raise RuntimeError("Document Extension.SetUserPreferenceInteger unavailable")
+
+            if ok is False:
+
+                write_failures.append({
+
+                    "field": field_name,
+
+                    "preference": preference,
+
+                    "requested_value": int(value),
+
+                    "reason": "SetUserPreferenceInteger returned False",
+
+                })
+
+            return ok
 
 
 
@@ -6603,13 +6639,13 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
             # 先切换文档为 swUnitSystem_Custom (4)，确保 SolidWorks 不忽略单项线性/角度/小数修改
 
-            write_pref(SW_UNIT_SYSTEM_PREF, SW_UNIT_SYSTEM_CUSTOM)
+            write_pref(SW_UNIT_SYSTEM_PREF, SW_UNIT_SYSTEM_CUSTOM, "unit_system")
 
 
 
         if linear_enum is not None:
 
-            write_pref(SW_UNITS_LINEAR_PREF, linear_enum)
+            write_pref(SW_UNITS_LINEAR_PREF, linear_enum, "linear_unit")
 
             changes.append(f"linear_unit -> {params.linear_unit}")
 
@@ -6617,7 +6653,7 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
         if angular_enum is not None:
 
-            write_pref(SW_UNITS_ANGULAR_PREF, angular_enum)
+            write_pref(SW_UNITS_ANGULAR_PREF, angular_enum, "angular_unit")
 
             changes.append(f"angular_unit -> {params.angular_unit}")
 
@@ -6625,13 +6661,15 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
         if params.decimals is not None:
 
-            write_pref(SW_UNITS_LINEAR_DECIMALS_PREF, int(params.decimals))
+            write_pref(SW_UNITS_LINEAR_DECIMALS_PREF, int(params.decimals), "decimals")
 
             changes.append(f"decimals -> {params.decimals}")
 
 
 
         after = {}
+
+        mismatches = []
 
         if changes:
 
@@ -6650,6 +6688,78 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
             after["linear_unit"] = _LINEAR_UNIT_BY_ENUM.get(after["linear_unit_enum"])
 
             after["angular_unit"] = _ANGULAR_UNIT_BY_ENUM.get(after["angular_unit_enum"])
+
+
+
+            if linear_enum is not None and after["linear_unit_enum"] != linear_enum:
+
+                mismatches.append({
+
+                    "field": "linear_unit",
+
+                    "requested": params.linear_unit,
+
+                    "requested_enum": linear_enum,
+
+                    "actual": after["linear_unit"],
+
+                    "actual_enum": after["linear_unit_enum"],
+
+                })
+
+            if angular_enum is not None and after["angular_unit_enum"] != angular_enum:
+
+                mismatches.append({
+
+                    "field": "angular_unit",
+
+                    "requested": params.angular_unit,
+
+                    "requested_enum": angular_enum,
+
+                    "actual": after["angular_unit"],
+
+                    "actual_enum": after["angular_unit_enum"],
+
+                })
+
+            if params.decimals is not None and after["decimals"] != int(params.decimals):
+
+                mismatches.append({
+
+                    "field": "decimals",
+
+                    "requested": int(params.decimals),
+
+                    "actual": after["decimals"],
+
+                })
+
+
+
+        if write_failures or mismatches:
+
+            return {
+
+                "status": "error",
+
+                "error_code": "UNIT_UPDATE_NOT_APPLIED",
+
+                "message": "Document unit preference write returned False or readback did not match requested target.",
+
+                "units_before": before,
+
+                "changes_applied": changes,
+
+                "units_after": after or None,
+
+                "write_failures": write_failures,
+
+                "readback_mismatches": mismatches,
+
+                "document": _model_summary(model),
+
+            }
 
 
 
@@ -7730,21 +7840,29 @@ def solidworks_create_configuration(params: SolidWorksConfigurationCreateInput) 
 
         _sw, model = _active_model_required()
 
+        from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
+
+        active_path = str(get_com_member(model, "GetPathName") or "").strip()
+
+        if not is_document_owned(model, path=active_path or None):
+
+            raise PermissionError(
+
+                "DEF-SEC-01: Active document is not owned by current automation session. Refusing configuration modification."
+
+            )
+
         if params.save:
 
-            from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
-
-            active_path = str(get_com_member(model, "GetPathName") or "").strip()
-
-            if not is_document_owned(model, path=active_path or None):
+            if not active_path:
 
                 raise PermissionError(
 
-                    "DEF-SEC-01: Active document is not owned by current automation session. Refusing save."
+                    "DEF-SEC-01: Active document has no saved file path (unsaved draft). Refusing save=True before modifying configuration."
 
                 )
 
-            if active_path and not validate_path_against_allowed_roots(active_path):
+            if not validate_path_against_allowed_roots(active_path):
 
                 raise PermissionError(
 
@@ -8042,21 +8160,29 @@ def solidworks_set_custom_properties(params: SolidWorksCustomPropertiesInput) ->
 
         _sw, model = _active_model_required()
 
+        from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
+
+        active_path = str(get_com_member(model, "GetPathName") or "").strip()
+
+        if not is_document_owned(model, path=active_path or None):
+
+            raise PermissionError(
+
+                "DEF-SEC-01: Active document is not owned by current automation session. Refusing custom properties modification."
+
+            )
+
         if params.save:
 
-            from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
-
-            active_path = str(get_com_member(model, "GetPathName") or "").strip()
-
-            if not is_document_owned(model, path=active_path or None):
+            if not active_path:
 
                 raise PermissionError(
 
-                    "DEF-SEC-01: Active document is not owned by current automation session. Refusing save."
+                    "DEF-SEC-01: Active document has no saved file path (unsaved draft). Refusing save=True before modifying custom properties."
 
                 )
 
-            if active_path and not validate_path_against_allowed_roots(active_path):
+            if not validate_path_against_allowed_roots(active_path):
 
                 raise PermissionError(
 
