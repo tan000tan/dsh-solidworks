@@ -56,6 +56,7 @@ namespace SwCoreHost
         private const uint PM_REMOVE = 0x0001;
 
         private readonly ConcurrentQueue<WorkItem> _queue = new ConcurrentQueue<WorkItem>();
+        private readonly object _queueLock = new object();
         private readonly AutoResetEvent _signal = new AutoResetEvent(false);
         private readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
         private readonly Thread _thread;
@@ -93,10 +94,14 @@ namespace SwCoreHost
             MessageFilterRegistered = (MessageFilterRegisterHResult == 0);
             _ready.Set();
 
-            IntPtr[] handles = new IntPtr[] { _signal.SafeWaitHandle.DangerousGetHandle() };
+            bool addedRef = false;
+            Microsoft.Win32.SafeHandles.SafeWaitHandle waitHandle = _signal.SafeWaitHandle;
 
             try
             {
+                waitHandle.DangerousAddRef(ref addedRef);
+                IntPtr[] handles = new IntPtr[] { waitHandle.DangerousGetHandle() };
+
                 while (!_stopping)
                 {
                     DrainQueue();
@@ -112,6 +117,11 @@ namespace SwCoreHost
             }
             finally
             {
+                FailRemainingQueue(new ObjectDisposedException("StaDispatcher"));
+                if (addedRef)
+                {
+                    waitHandle.DangerousRelease();
+                }
                 if (MessageFilterRegistered)
                 {
                     try
@@ -146,6 +156,22 @@ namespace SwCoreHost
             }
         }
 
+        private void FailRemainingQueue(Exception error)
+        {
+            WorkItem item;
+            while (_queue.TryDequeue(out item))
+            {
+                item.Error = error;
+                try
+                {
+                    item.Done.Set();
+                }
+                catch
+                {
+                }
+            }
+        }
+
         public static void PumpDoEvents()
         {
             NativeMsg msg;
@@ -176,8 +202,23 @@ namespace SwCoreHost
                 item.Action = delegate { result = func(); };
                 item.Done = done;
 
-                _queue.Enqueue(item);
-                _signal.Set();
+                lock (_queueLock)
+                {
+                    if (_stopping || _disposed)
+                    {
+                        throw new ObjectDisposedException("StaDispatcher");
+                    }
+                    _queue.Enqueue(item);
+                }
+
+                try
+                {
+                    _signal.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
                 done.Wait();
 
                 if (item.Error != null)
@@ -207,9 +248,13 @@ namespace SwCoreHost
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            _stopping = true;
+            lock (_queueLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _stopping = true;
+            }
+
             try
             {
                 _signal.Set();
@@ -218,12 +263,18 @@ namespace SwCoreHost
             {
             }
 
+            bool threadExited = true;
             if (_thread != null && _thread.IsAlive && Thread.CurrentThread.ManagedThreadId != StaThreadId)
             {
-                _thread.Join(2500);
+                threadExited = _thread.Join(2500);
             }
 
-            try { _signal.Dispose(); } catch { }
+            FailRemainingQueue(new ObjectDisposedException("StaDispatcher"));
+
+            if (threadExited)
+            {
+                try { _signal.Dispose(); } catch { }
+            }
             try { _ready.Dispose(); } catch { }
         }
     }

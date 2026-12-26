@@ -16,6 +16,7 @@ namespace SwCoreHost
         public const string SwTargetPidMismatch = "SW_TARGET_PID_MISMATCH";
         public const string ComError = "COM_ERROR";
         public const string InvalidParams = "INVALID_PARAMS";
+        public const string PathOutsideAllowedRoots = "PATH_OUTSIDE_ALLOWED_ROOTS";
         public const string MethodNotFound = "METHOD_NOT_FOUND";
         public const string ParseError = "PARSE_ERROR";
         public const string InternalError = "INTERNAL_ERROR";

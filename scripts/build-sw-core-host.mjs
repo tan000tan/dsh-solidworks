@@ -73,6 +73,7 @@ function resolvePiaFromInstallRoot(rootPath) {
 function probeRegistryInstallPaths() {
   if (process.platform !== 'win32') return [];
   const psScript = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     '$ErrorActionPreference = "SilentlyContinue"',
     '$paths = New-Object System.Collections.Generic.List[string]',
     '$roots = @("HKLM:\\SOFTWARE\\SolidWorks", "HKLM:\\SOFTWARE\\WOW6432Node\\SolidWorks")',
@@ -171,8 +172,9 @@ export function discoverSolidWorksPiaDir() {
 export function inspectAssemblyReferences(exePath) {
   const absExe = resolve(exePath);
   const psScript = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     '$ErrorActionPreference = "Stop"',
-    `$asm = [System.Reflection.Assembly]::ReflectionOnlyLoadFrom('${absExe.replace(/'/g, "''")}')`,
+    '$asm = [System.Reflection.Assembly]::ReflectionOnlyLoadFrom($env:SW_TARGET_EXE)',
     '$refs = @($asm.GetReferencedAssemblies() | ForEach-Object { $_.Name })',
     '$swRefs = @($refs | Where-Object { $_ -like "*SolidWorks.Interop*" })',
     '@{ referenced_assemblies = $refs; external_sw_interop_refs = $swRefs.Count; sw_interop_ref_names = $swRefs } | ConvertTo-Json -Compress',
@@ -182,6 +184,7 @@ export function inspectAssemblyReferences(exePath) {
     encoding: 'utf8',
     windowsHide: true,
     timeout: 15_000,
+    env: { ...process.env, SW_TARGET_EXE: absExe },
   });
 
   if (proc.status !== 0) {

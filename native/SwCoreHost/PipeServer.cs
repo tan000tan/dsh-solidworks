@@ -18,12 +18,15 @@ namespace SwCoreHost
 {
     internal sealed class PipeServer : IDisposable
     {
+        private const int MaxLineBytes = 32 * 1024 * 1024;
+
         private readonly string _pipeName;
         private readonly StaDispatcher _sta;
         private readonly Action _onShutdownRequested;
         private readonly Stopwatch _uptime = Stopwatch.StartNew();
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly PipeSecurity _pipeSecurity;
+        private volatile NamedPipeServerStream _activePipe;
         private Thread _acceptThread;
         private long _requestCount;
         private bool _disposed;
@@ -82,6 +85,7 @@ namespace SwCoreHost
                         65536,
                         65536,
                         _pipeSecurity);
+                    _activePipe = server;
 
                     IAsyncResult ar = server.BeginWaitForConnection(null, null);
                     int signaled = WaitHandle.WaitAny(new WaitHandle[] { ar.AsyncWaitHandle, _cts.Token.WaitHandle });
@@ -95,7 +99,7 @@ namespace SwCoreHost
                 }
                 catch (ObjectDisposedException)
                 {
-                    break;
+                    if (_cts.IsCancellationRequested) break;
                 }
                 catch (IOException)
                 {
@@ -104,9 +108,11 @@ namespace SwCoreHost
                 catch (Exception)
                 {
                     if (_cts.IsCancellationRequested) break;
+                    Thread.Sleep(100);
                 }
                 finally
                 {
+                    _activePipe = null;
                     if (server != null)
                     {
                         try { server.Dispose(); } catch { }
@@ -115,12 +121,100 @@ namespace SwCoreHost
             }
         }
 
+        private sealed class BoundedUtf8LineReader
+        {
+            private readonly Stream _stream;
+            private readonly UTF8Encoding _encoding;
+            private readonly int _maxBytes;
+            private readonly byte[] _buf = new byte[65536];
+            private int _pos;
+            private int _len;
+
+            public BoundedUtf8LineReader(Stream stream, UTF8Encoding encoding, int maxBytes)
+            {
+                _stream = stream;
+                _encoding = encoding;
+                _maxBytes = maxBytes;
+            }
+
+            public string ReadLine(out bool lineTooLong)
+            {
+                lineTooLong = false;
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    while (true)
+                    {
+                        if (_pos >= _len)
+                        {
+                            _pos = 0;
+                            _len = _stream.Read(_buf, 0, _buf.Length);
+                            if (_len == 0)
+                            {
+                                if (ms.Length == 0) return null;
+                                return DecodeTrimmedCr(ms);
+                            }
+                        }
+
+                        int nlIdx = -1;
+                        for (int i = _pos; i < _len; i++)
+                        {
+                            if (_buf[i] == (byte)'\n')
+                            {
+                                nlIdx = i;
+                                break;
+                            }
+                        }
+
+                        if (nlIdx >= 0)
+                        {
+                            int count = nlIdx - _pos;
+                            if (ms.Length + count > _maxBytes)
+                            {
+                                _pos = nlIdx + 1;
+                                lineTooLong = true;
+                                return null;
+                            }
+                            if (count > 0)
+                            {
+                                ms.Write(_buf, _pos, count);
+                            }
+                            _pos = nlIdx + 1;
+                            return DecodeTrimmedCr(ms);
+                        }
+                        else
+                        {
+                            int count = _len - _pos;
+                            if (ms.Length + count > _maxBytes)
+                            {
+                                _pos = _len;
+                                lineTooLong = true;
+                                return null;
+                            }
+                            ms.Write(_buf, _pos, count);
+                            _pos = _len;
+                        }
+                    }
+                }
+            }
+
+            private string DecodeTrimmedCr(MemoryStream ms)
+            {
+                byte[] raw = ms.GetBuffer();
+                int len = (int)ms.Length;
+                if (len > 0 && raw[len - 1] == (byte)'\r')
+                {
+                    len--;
+                }
+                return len == 0 ? "" : _encoding.GetString(raw, 0, len);
+            }
+        }
+
         private void HandleClient(NamedPipeServerStream pipe)
         {
             JavaScriptSerializer serializer = ProtocolSerializer.CreateSerializer();
             UTF8Encoding utf8NoBom = new UTF8Encoding(false);
+            BoundedUtf8LineReader reader = new BoundedUtf8LineReader(pipe, utf8NoBom, MaxLineBytes);
 
-            using (StreamReader reader = new StreamReader(pipe, utf8NoBom, false, 65536, true))
             using (StreamWriter writer = new StreamWriter(pipe, utf8NoBom, 65536, true))
             {
                 writer.AutoFlush = true;
@@ -128,14 +222,42 @@ namespace SwCoreHost
                 while (!_cts.IsCancellationRequested && pipe.IsConnected)
                 {
                     string line;
+                    bool lineTooLong;
                     try
                     {
-                        line = reader.ReadLine();
+                        line = reader.ReadLine(out lineTooLong);
                     }
                     catch (IOException)
                     {
                         break;
                     }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+
+                    if (lineTooLong)
+                    {
+                        Dictionary<string, object> errResp = ProtocolSerializer.BuildError(
+                            null,
+                            ErrorCodes.RpcInvalidRequest,
+                            ErrorCodes.InvalidParams,
+                            "Request line exceeds maximum allowed size of 32 MB.",
+                            null);
+                        try
+                        {
+                            writer.WriteLine(ProtocolSerializer.SerializeSingleLine(serializer, errResp));
+                            writer.Flush();
+                        }
+                        catch (IOException)
+                        {
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                        break;
+                    }
+
                     if (line == null) break;
                     if (line.Length == 0) continue;
 
@@ -151,6 +273,10 @@ namespace SwCoreHost
                         writer.Flush();
                     }
                     catch (IOException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
                     {
                         break;
                     }
@@ -332,6 +458,11 @@ namespace SwCoreHost
             if (_disposed) return;
             _disposed = true;
             try { _cts.Cancel(); } catch { }
+            NamedPipeServerStream active = _activePipe;
+            if (active != null)
+            {
+                try { active.Dispose(); } catch { }
+            }
             if (_acceptThread != null && _acceptThread.IsAlive)
             {
                 _acceptThread.Join(1200);

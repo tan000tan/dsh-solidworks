@@ -58,56 +58,164 @@ namespace SwCoreHost
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
-        private const uint SYNCHRONIZE = 0x00100000;
-        private const uint WAIT_TIMEOUT = 0x00000102;
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
-        public static bool IsProcessAlive(int pid)
+        private const uint SYNCHRONIZE = 0x00100000;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const uint WAIT_TIMEOUT = 0x00000102;
+        private const uint STILL_ACTIVE = 259;
+        private const int ERROR_ACCESS_DENIED = 5;
+
+        public static bool AccessDeniedFallbackActive { get; private set; }
+
+        private static bool IsProcessAliveFallbackSafe(int pid)
         {
             if (pid <= 0) return false;
-            IntPtr hProc = OpenProcess(SYNCHRONIZE, false, (uint)pid);
-            if (hProc != IntPtr.Zero)
+            IntPtr hLimited = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+            if (hLimited != IntPtr.Zero)
             {
                 try
                 {
-                    uint state = WaitForSingleObject(hProc, 0);
-                    return state == WAIT_TIMEOUT;
+                    uint exitCode;
+                    if (GetExitCodeProcess(hLimited, out exitCode))
+                    {
+                        return exitCode == STILL_ACTIVE;
+                    }
+                    return true;
                 }
                 finally
                 {
-                    CloseHandle(hProc);
+                    CloseHandle(hLimited);
                 }
+            }
+
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_ACCESS_DENIED)
+            {
+                // Process exists at a higher privilege level; never treat access denial as dead.
+                return true;
             }
 
             try
             {
                 using (Process p = Process.GetProcessById(pid))
                 {
-                    return !p.HasExited;
+                    // Reaching here means the PID still exists in the OS process table;
+                    // accessing p.HasExited on an elevated process may throw Win32Exception(5).
+                    try
+                    {
+                        return !p.HasExited;
+                    }
+                    catch (System.ComponentModel.Win32Exception wex)
+                    {
+                        if (wex.NativeErrorCode == ERROR_ACCESS_DENIED) return true;
+                        return true;
+                    }
                 }
+            }
+            catch (ArgumentException)
+            {
+                // Process with this PID does not exist.
+                return false;
             }
             catch
             {
-                return false;
+                return true;
             }
         }
 
         public static Thread StartMonitor(int parentPid, ManualResetEventSlim exitEvent, CancellationToken stopToken)
         {
+            AccessDeniedFallbackActive = false;
+            IntPtr persistentHandle = IntPtr.Zero;
+            bool useAccessDeniedFallback = false;
+
+            if (parentPid > 0)
+            {
+                persistentHandle = OpenProcess(SYNCHRONIZE, false, (uint)parentPid);
+                if (persistentHandle == IntPtr.Zero)
+                {
+                    int openErr = Marshal.GetLastWin32Error();
+                    if (openErr == ERROR_ACCESS_DENIED)
+                    {
+                        useAccessDeniedFallback = true;
+                        AccessDeniedFallbackActive = true;
+                    }
+                }
+            }
+
             Thread t = new Thread(delegate()
             {
-                while (!stopToken.IsCancellationRequested)
+                try
                 {
-                    if (!IsProcessAlive(parentPid))
+                    if (persistentHandle != IntPtr.Zero)
                     {
-                        exitEvent.Set();
-                        return;
+                        // Hold kernel handle for full lifetime to prevent PID reuse window.
+                        while (!stopToken.IsCancellationRequested)
+                        {
+                            uint state = WaitForSingleObject(persistentHandle, 0);
+                            if (state != WAIT_TIMEOUT)
+                            {
+                                exitEvent.Set();
+                                return;
+                            }
+                            stopToken.WaitHandle.WaitOne(250);
+                        }
                     }
-                    stopToken.WaitHandle.WaitOne(250);
+                    else if (useAccessDeniedFallback)
+                    {
+                        while (!stopToken.IsCancellationRequested)
+                        {
+                            if (!IsProcessAliveFallbackSafe(parentPid))
+                            {
+                                exitEvent.Set();
+                                return;
+                            }
+                            stopToken.WaitHandle.WaitOne(250);
+                        }
+                    }
+                    else
+                    {
+                        // Initial OpenProcess failed with a non-ACCESS_DENIED error; verify before exiting.
+                        if (!IsProcessAliveFallbackSafe(parentPid))
+                        {
+                            exitEvent.Set();
+                            return;
+                        }
+                        while (!stopToken.IsCancellationRequested)
+                        {
+                            if (!IsProcessAliveFallbackSafe(parentPid))
+                            {
+                                exitEvent.Set();
+                                return;
+                            }
+                            stopToken.WaitHandle.WaitOne(250);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (persistentHandle != IntPtr.Zero)
+                    {
+                        CloseHandle(persistentHandle);
+                    }
                 }
             });
             t.Name = "SwCoreHost-ParentWatchdog";
             t.IsBackground = true;
-            t.Start();
+            try
+            {
+                t.Start();
+            }
+            catch
+            {
+                if (persistentHandle != IntPtr.Zero)
+                {
+                    CloseHandle(persistentHandle);
+                }
+                throw;
+            }
             return t;
         }
     }
@@ -278,8 +386,18 @@ namespace SwCoreHost
             bool mfOk = false;
             bool mfSelfTestOk = false;
             bool winProbeOk = false;
+            bool stlPathGuardOk = false;
+            bool tessLoopOk = false;
             bool loopbackPingOk = false;
             double loopbackPingMs = 0.0;
+
+            Dictionary<string, object> stlGuardTest = ComOperations.RunBinaryStlPathGuardSelfTest();
+            stlPathGuardOk = (bool)stlGuardTest["passed"];
+            report["stl_path_guard_self_test"] = stlGuardTest;
+
+            Dictionary<string, object> tessLoopTest = ComOperations.RunTessellationLoopSelfTest();
+            tessLoopOk = (bool)tessLoopTest["passed"];
+            report["tessellation_loop_self_test"] = tessLoopTest;
 
             using (StaDispatcher sta = new StaDispatcher())
             {
@@ -335,7 +453,7 @@ namespace SwCoreHost
             }
 
             totalWatch.Stop();
-            bool allOk = (externalSwInteropCount == 0) && staOk && mfOk && mfSelfTestOk && winProbeOk && loopbackPingOk;
+            bool allOk = (externalSwInteropCount == 0) && staOk && mfOk && mfSelfTestOk && winProbeOk && stlPathGuardOk && tessLoopOk && loopbackPingOk;
             report["loopback_ping_ok"] = loopbackPingOk;
             report["loopback_ping_ms"] = loopbackPingMs;
             report["elapsed_ms"] = Math.Round(totalWatch.Elapsed.TotalMilliseconds, 3);

@@ -49,7 +49,7 @@ namespace SwCoreHost
         [DllImport("user32.dll")]
         private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
-        [DllImport("user32.dll", SetLastError = true)]
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern IntPtr SendMessageTimeout(
             IntPtr hWnd,
             uint msg,
@@ -413,16 +413,11 @@ namespace SwCoreHost
                 && (errs.Count == 1)
                 && ((int)errs[0]["target_pid"] == 24810)
                 && string.Equals((string)errs[0]["error_code"], ErrorCodes.SwBusy, StringComparison.Ordinal)
-                && ((bool)insts[0]["has_blocking_modal"] == false || (int)insts[0]["pid"] == 24810);
-
-            // Verify PID 19004 was NOT flagged as blocked by the untitled splash
-            for (int i = 0; i < insts.Count; i++)
-            {
-                if ((int)insts[i]["pid"] == 19004 && (bool)insts[i]["has_blocking_modal"])
-                {
-                    passed = false;
-                }
-            }
+                && ((int)insts[0]["pid"] == 19004)
+                && ((int)insts[1]["pid"] == 24810)
+                && ((int)insts[0]["z_order_index"] < (int)insts[1]["z_order_index"])
+                && ((bool)insts[0]["has_blocking_modal"] == false)
+                && ((bool)insts[1]["has_blocking_modal"] == true);
 
             eval["passed"] = passed;
             return eval;

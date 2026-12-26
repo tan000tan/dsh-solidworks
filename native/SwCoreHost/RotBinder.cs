@@ -230,6 +230,20 @@ namespace SwCoreHost
                                 "SolidWorks PID " + targetPid + " is blocked by an active modal dialog.",
                                 busyErr);
                         }
+                        if (!(bool)winInstances[i]["healthy"])
+                        {
+                            Dictionary<string, object> diag = new Dictionary<string, object>();
+                            diag["target_pid"] = targetPid;
+                            diag["responsive"] = winInstances[i]["responsive"];
+                            diag["enabled"] = winInstances[i]["enabled"];
+                            diag["has_blocking_modal"] = winInstances[i]["has_blocking_modal"];
+                            diag["retryable"] = true;
+                            throw new RpcException(
+                                ErrorCodes.RpcSwBusy,
+                                ErrorCodes.SwBusy,
+                                "SolidWorks PID " + targetPid + " is unhealthy (responsive=" + winInstances[i]["responsive"] + ", enabled=" + winInstances[i]["enabled"] + ").",
+                                diag);
+                        }
                         break;
                     }
                 }
@@ -352,6 +366,15 @@ namespace SwCoreHost
                 Dictionary<string, object> errData = new Dictionary<string, object>();
                 errData["com_hresult"] = "0x" + ex.ErrorCode.ToString("X8", CultureInfo.InvariantCulture);
                 errData["requested_pid"] = targetPid;
+                uint hr = unchecked((uint)ex.ErrorCode);
+                if (hr == 0x80010001u || hr == 0x8001010Au)
+                {
+                    throw new RpcException(
+                        ErrorCodes.RpcSwBusy,
+                        ErrorCodes.SwBusy,
+                        "GetProcessID() COM call rejected or busy: " + ex.Message,
+                        errData);
+                }
                 throw new RpcException(
                     ErrorCodes.RpcComError,
                     ErrorCodes.ComError,

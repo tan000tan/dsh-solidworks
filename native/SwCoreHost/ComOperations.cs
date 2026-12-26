@@ -7,10 +7,12 @@
 // 6. export_tessellation (ITessellation explicit chord/angle tolerances or high-precision binary STL)
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Web.Script.Serialization;
 
 #if NOPIA
 using SldWorksApi = SolidWorks.Interop.sldworks;
@@ -28,9 +30,9 @@ namespace SwCoreHost
         private const int SW_PREF_UNITS_ANGULAR = 51;           // swUserPreferenceIntegerValue_e.swUnitsAngular
         private const int SW_DETAILING_NO_OPTION = 0;           // swUserPreferenceOption_e.swDetailingNoOptionSpecified
 
-        // STL export system preference constants
-        private const int SW_STL_BINARY_FORMAT_TOGGLE = 126;    // swUserPreferenceToggle_e.swSTLBinaryFormat
-        private const int SW_STL_QUALITY_INT = 67;              // swUserPreferenceIntegerValue_e.swSTLQuality (2 = fine)
+        // Authoritative STL export system preference constants (SolidWorks.Interop.swconst.dll reflection)
+        private const int SW_STL_BINARY_FORMAT_TOGGLE = 69;     // swUserPreferenceToggle_e.swSTLBinaryFormat
+        private const int SW_STL_QUALITY_INT = 78;              // swUserPreferenceIntegerValue_e.swSTLQuality (2 = fine)
 
         private const int SW_DOC_PART = 1;
         private const int SW_DOC_ASSEMBLY = 2;
@@ -359,7 +361,8 @@ namespace SwCoreHost
             int edgeIndex = ProtocolSerializer.GetOptionalInt(parameters, "edge_index") ?? 0;
             double lengthMm = ProtocolSerializer.GetOptionalDouble(parameters, "length_mm") ?? 20.0;
             double angleDeg = ProtocolSerializer.GetOptionalDouble(parameters, "angle_deg") ?? 90.0;
-            double radiusMm = ProtocolSerializer.GetOptionalDouble(parameters, "radius_mm") ?? 2.0;
+            double? radiusMmParam = ProtocolSerializer.GetOptionalDouble(parameters, "radius_mm");
+            double radiusMm = radiusMmParam ?? 2.0;
             double kFactor = ProtocolSerializer.GetOptionalDouble(parameters, "k_factor") ?? 0.5;
             int bendPosition = ProtocolSerializer.GetOptionalInt(parameters, "bend_position") ?? 1;
             int reliefType = ProtocolSerializer.GetOptionalInt(parameters, "relief_type") ?? 1;
@@ -367,7 +370,9 @@ namespace SwCoreHost
             double reliefWidthMm = ProtocolSerializer.GetOptionalDouble(parameters, "relief_width_mm") ?? 1.0;
             double reliefDepthMm = ProtocolSerializer.GetOptionalDouble(parameters, "relief_depth_mm") ?? 1.0;
             int sharpType = ProtocolSerializer.GetOptionalInt(parameters, "sharp_type") ?? 0;
-            int booleanOptions = ProtocolSerializer.GetOptionalInt(parameters, "boolean_options") ?? (1 | 2);
+            int? booleanOptionsParam = ProtocolSerializer.GetOptionalInt(parameters, "boolean_options");
+            // When caller explicitly sets radius_mm without boolean_options, clear bit 1 (swInsertEdgeFlangeUseDefaultRadius)
+            int booleanOptions = booleanOptionsParam ?? (radiusMmParam.HasValue ? 2 : (1 | 2));
 
             if (lengthMm <= 0.0)
             {
@@ -475,14 +480,17 @@ namespace SwCoreHost
             string outputPath = ProtocolSerializer.GetOptionalString(parameters, "output_path", null);
             bool forceRebuild = ProtocolSerializer.GetOptionalBool(parameters, "force_rebuild") ?? true;
 
-            if (!string.Equals(mode, "itessellation", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(mode, "binary_stl", StringComparison.OrdinalIgnoreCase))
+            bool isBinaryStl = string.Equals(mode, "binary_stl", StringComparison.OrdinalIgnoreCase);
+            if (!string.Equals(mode, "itessellation", StringComparison.OrdinalIgnoreCase) && !isBinaryStl)
             {
                 throw new RpcException(ErrorCodes.RpcInvalidParams, ErrorCodes.InvalidParams, "Parameter 'mode' must be 'itessellation' or 'binary_stl'.");
             }
-            if (string.Equals(mode, "binary_stl", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(outputPath))
+
+            string validatedStlPath = null;
+            if (isBinaryStl)
             {
-                throw new RpcException(ErrorCodes.RpcInvalidParams, ErrorCodes.InvalidParams, "Parameter 'output_path' is required for binary_stl mode.");
+                // Fail-closed path validation MUST run before any COM binding or directory creation
+                validatedStlPath = ValidateBinaryStlOutputPath(outputPath, parameters);
             }
 
             using (BoundSolidWorksHandle sw = RotBinder.BindInstance(targetPid))
@@ -500,9 +508,9 @@ namespace SwCoreHost
                         ForceRebuildDoc(activeDocObj);
                     }
 
-                    if (string.Equals(mode, "binary_stl", StringComparison.OrdinalIgnoreCase))
+                    if (isBinaryStl)
                     {
-                        return ExportBinaryStl(sw, activeDocObj, outputPath);
+                        return ExportBinaryStl(sw, activeDocObj, validatedStlPath, parameters);
                     }
 
                     return ExportDirectTessellation(sw, activeDocObj, chordTolMm, angleTolDeg);
@@ -773,6 +781,7 @@ namespace SwCoreHost
                     finally
                     {
                         ComDispatch.SafeRelease(featObj);
+                        featObj = null;
                     }
                     featObj = nextFeat;
                 }
@@ -1045,7 +1054,15 @@ namespace SwCoreHost
                                 midPointMm = new double[] { Round6(cp[0] * MM_PER_M), Round6(cp[1] * MM_PER_M), Round6(cp[2] * MM_PER_M) };
                                 axisDirection = NormalizeVec3(cp[3], cp[4], cp[5]);
                                 double r = Math.Abs(cp[6]);
-                                if (r > 1e-9) diameterMm = Round6(r * 2.0 * MM_PER_M);
+                                if (r > 1e-9)
+                                {
+                                    double radiusMm = r * MM_PER_M;
+                                    diameterMm = Round6(radiusMm * 2.0);
+                                    if (!lengthMm.HasValue)
+                                    {
+                                        lengthMm = Round6(2.0 * Math.PI * radiusMm);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1056,6 +1073,38 @@ namespace SwCoreHost
                         object ic = ComDispatch.InvokeMethod(curveObj, "IsCircle");
                         isLine = il != null && Convert.ToBoolean(il, CultureInfo.InvariantCulture);
                         isCircle = ic != null && Convert.ToBoolean(ic, CultureInfo.InvariantCulture);
+                        try
+                        {
+                            object[] epArgs = new object[] { 0.0, 0.0, false, false };
+                            System.Reflection.ParameterModifier pm = new System.Reflection.ParameterModifier(4);
+                            pm[0] = true;
+                            pm[1] = true;
+                            pm[2] = true;
+                            pm[3] = true;
+                            object epRet = curveObj.GetType().InvokeMember(
+                                "GetEndParams",
+                                System.Reflection.BindingFlags.InvokeMethod | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance,
+                                null,
+                                curveObj,
+                                epArgs,
+                                new System.Reflection.ParameterModifier[] { pm },
+                                CultureInfo.InvariantCulture,
+                                null);
+                            if (epRet != null && Convert.ToBoolean(epRet, CultureInfo.InvariantCulture))
+                            {
+                                double pStart = Convert.ToDouble(epArgs[0], CultureInfo.InvariantCulture);
+                                double pEnd = Convert.ToDouble(epArgs[1], CultureInfo.InvariantCulture);
+                                object lenObj = ComDispatch.InvokeMethod(curveObj, "GetLength3", pStart, pEnd);
+                                if (lenObj != null)
+                                {
+                                    double lenM = Convert.ToDouble(lenObj, CultureInfo.InvariantCulture);
+                                    if (lenM > 0.0) lengthMm = Round6(lenM * MM_PER_M);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
                         if (isCircle)
                         {
                             double[] cp = ComDispatch.GetProperty(curveObj, "CircleParams") as double[];
@@ -1064,7 +1113,15 @@ namespace SwCoreHost
                                 midPointMm = new double[] { Round6(cp[0] * MM_PER_M), Round6(cp[1] * MM_PER_M), Round6(cp[2] * MM_PER_M) };
                                 axisDirection = NormalizeVec3(cp[3], cp[4], cp[5]);
                                 double r = Math.Abs(cp[6]);
-                                if (r > 1e-9) diameterMm = Round6(r * 2.0 * MM_PER_M);
+                                if (r > 1e-9)
+                                {
+                                    double radiusMm = r * MM_PER_M;
+                                    diameterMm = Round6(radiusMm * 2.0);
+                                    if (!lengthMm.HasValue)
+                                    {
+                                        lengthMm = Round6(2.0 * Math.PI * radiusMm);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1308,7 +1365,7 @@ namespace SwCoreHost
                         throw new RpcException(ErrorCodes.RpcComError, ErrorCodes.ComError, "CustomBendAllowance.Type readback mismatch.");
                     }
 
-                    object[] edgeArr = new object[] { targetEdge };
+                    DispatchWrapper[] edgeArr = new DispatchWrapper[] { new DispatchWrapper(targetEdge) };
                     feat = fm.InsertSheetMetalEdgeFlange2(
                         edgeArr,
                         null,
@@ -1355,8 +1412,13 @@ namespace SwCoreHost
                 }
                 ComDispatch.SetProperty(cbaRaw, "Type", SW_BEND_ALLOWANCE_KFACTOR);
                 ComDispatch.SetProperty(cbaRaw, "KFactor", kFactor);
+                object typeReadback = ComDispatch.GetProperty(cbaRaw, "Type");
+                if (typeReadback == null || Convert.ToInt32(typeReadback, CultureInfo.InvariantCulture) != SW_BEND_ALLOWANCE_KFACTOR)
+                {
+                    throw new RpcException(ErrorCodes.RpcComError, ErrorCodes.ComError, "CustomBendAllowance.Type readback mismatch.");
+                }
 
-                object[] edgeArr = new object[] { targetEdge };
+                DispatchWrapper[] edgeArr = new DispatchWrapper[] { new DispatchWrapper(targetEdge) };
                 featRaw = ComDispatch.InvokeMethod(
                     fmRaw,
                     "InsertSheetMetalEdgeFlange2",
@@ -1433,7 +1495,7 @@ namespace SwCoreHost
                             {
                                 tess.NeedFaceFacetMap = false;
                                 tess.ImprovedQuality = true;
-                                tess.MatchType = 2; // swTesselationMatchFacetTopology
+                                tess.MatchType = 0; // swTesselationMatchFacetTopology = 0
                                 tess.CurveChordTolerance = chordTolM;
                                 tess.CurveChordAngleTolerance = angleTolRad;
                                 tess.SurfacePlaneTolerance = chordTolM;
@@ -1441,11 +1503,14 @@ namespace SwCoreHost
                                 if (tess.Tessellate())
                                 {
                                     int vCount = tess.GetVertexCount();
+                                    int[] oldToNew = new int[vCount > 0 ? vCount : 0];
                                     for (int v = 0; v < vCount; v++)
                                     {
+                                        oldToNew[v] = -1;
                                         double[] pt = tess.GetVertexPoint(v) as double[];
                                         if (pt != null && pt.Length >= 3)
                                         {
+                                            oldToNew[v] = verticesMm.Count;
                                             verticesMm.Add(new double[]
                                             {
                                                 Round6(pt[0] * MM_PER_M),
@@ -1460,19 +1525,16 @@ namespace SwCoreHost
                                     {
                                         int[] fins = tess.GetFacetFins(f) as int[];
                                         if (fins == null || fins.Length < 3) continue;
-                                        List<int> tri = new List<int>(3);
+                                        List<int[]> finPairs = new List<int[]>(fins.Length);
                                         for (int k = 0; k < fins.Length; k++)
                                         {
                                             int[] fv = tess.GetFinVertices(fins[k]) as int[];
-                                            if (fv != null && fv.Length >= 1 && !tri.Contains(fv[0]))
+                                            if (fv != null && fv.Length >= 2)
                                             {
-                                                tri.Add(fv[0]);
+                                                finPairs.Add(new int[] { fv[0], fv[1] });
                                             }
                                         }
-                                        if (tri.Count >= 3)
-                                        {
-                                            triangles.Add(new int[] { tri[0], tri[1], tri[2] });
-                                        }
+                                        AppendFacetTriangles(finPairs, oldToNew, verticesMm.Count, triangles);
                                     }
                                 }
                             }
@@ -1489,7 +1551,7 @@ namespace SwCoreHost
                             {
                                 ComDispatch.SetProperty(tessObj, "NeedFaceFacetMap", false);
                                 ComDispatch.SetProperty(tessObj, "ImprovedQuality", true);
-                                ComDispatch.SetProperty(tessObj, "MatchType", 2);
+                                ComDispatch.SetProperty(tessObj, "MatchType", 0); // swTesselationMatchFacetTopology = 0
                                 ComDispatch.SetProperty(tessObj, "CurveChordTolerance", chordTolM);
                                 ComDispatch.SetProperty(tessObj, "CurveChordAngleTolerance", angleTolRad);
                                 ComDispatch.SetProperty(tessObj, "SurfacePlaneTolerance", chordTolM);
@@ -1498,11 +1560,14 @@ namespace SwCoreHost
                                 if (okTess != null && Convert.ToBoolean(okTess, CultureInfo.InvariantCulture))
                                 {
                                     int vCount = Convert.ToInt32(ComDispatch.InvokeMethod(tessObj, "GetVertexCount"), CultureInfo.InvariantCulture);
+                                    int[] oldToNew = new int[vCount > 0 ? vCount : 0];
                                     for (int v = 0; v < vCount; v++)
                                     {
+                                        oldToNew[v] = -1;
                                         double[] pt = ComDispatch.InvokeMethod(tessObj, "GetVertexPoint", v) as double[];
                                         if (pt != null && pt.Length >= 3)
                                         {
+                                            oldToNew[v] = verticesMm.Count;
                                             verticesMm.Add(new double[]
                                             {
                                                 Round6(pt[0] * MM_PER_M),
@@ -1516,19 +1581,16 @@ namespace SwCoreHost
                                     {
                                         int[] fins = ComDispatch.InvokeMethod(tessObj, "GetFacetFins", f) as int[];
                                         if (fins == null || fins.Length < 3) continue;
-                                        List<int> tri = new List<int>(3);
+                                        List<int[]> finPairs = new List<int[]>(fins.Length);
                                         for (int k = 0; k < fins.Length; k++)
                                         {
                                             int[] fv = ComDispatch.InvokeMethod(tessObj, "GetFinVertices", fins[k]) as int[];
-                                            if (fv != null && fv.Length >= 1 && !tri.Contains(fv[0]))
+                                            if (fv != null && fv.Length >= 2)
                                             {
-                                                tri.Add(fv[0]);
+                                                finPairs.Add(new int[] { fv[0], fv[1] });
                                             }
                                         }
-                                        if (tri.Count >= 3)
-                                        {
-                                            triangles.Add(new int[] { tri[0], tri[1], tri[2] });
-                                        }
+                                        AppendFacetTriangles(finPairs, oldToNew, verticesMm.Count, triangles);
                                     }
                                 }
                             }
@@ -1566,12 +1628,380 @@ namespace SwCoreHost
             return res;
         }
 
+        internal static void AppendFacetTriangles(
+            List<int[]> finPairs,
+            int[] oldToNew,
+            int vertexCount,
+            List<int[]> triangles)
+        {
+            if (finPairs == null || finPairs.Count < 3 || oldToNew == null || vertexCount < 3)
+            {
+                return;
+            }
+
+            List<int[]> edges = new List<int[]>(finPairs.Count);
+            for (int i = 0; i < finPairs.Count; i++)
+            {
+                int[] pair = finPairs[i];
+                if (pair == null || pair.Length < 2) continue;
+                int rawA = pair[0];
+                int rawB = pair[1];
+                if (rawA < 0 || rawA >= oldToNew.Length || rawB < 0 || rawB >= oldToNew.Length) continue;
+                int a = oldToNew[rawA];
+                int b = oldToNew[rawB];
+                if (a < 0 || a >= vertexCount || b < 0 || b >= vertexCount || a == b) continue;
+                edges.Add(new int[] { a, b });
+            }
+
+            if (edges.Count < 3) return;
+
+            // Chain undirected fin endpoints into a closed polygon loop (handles reversed shared fins)
+            bool[] used = new bool[edges.Count];
+            List<int> loop = new List<int>(edges.Count);
+            used[0] = true;
+            int startV = edges[0][0];
+            int prevV = startV;
+            int currV = edges[0][1];
+            loop.Add(startV);
+            loop.Add(currV);
+
+            for (int step = 1; step < edges.Count; step++)
+            {
+                int nextEdgeIdx = -1;
+                int nextV = -1;
+                for (int e = 0; e < edges.Count; e++)
+                {
+                    if (used[e]) continue;
+                    int u = edges[e][0];
+                    int v = edges[e][1];
+                    if (u == currV && v != prevV)
+                    {
+                        nextEdgeIdx = e;
+                        nextV = v;
+                        break;
+                    }
+                    if (v == currV && u != prevV)
+                    {
+                        nextEdgeIdx = e;
+                        nextV = u;
+                        break;
+                    }
+                }
+
+                if (nextEdgeIdx < 0) break;
+                used[nextEdgeIdx] = true;
+                if (nextV == startV) break;
+                if (!loop.Contains(nextV))
+                {
+                    loop.Add(nextV);
+                }
+                prevV = currV;
+                currV = nextV;
+            }
+
+            if (loop.Count < 3) return;
+
+            if (loop.Count == 3)
+            {
+                triangles.Add(new int[] { loop[0], loop[1], loop[2] });
+                return;
+            }
+
+            // Fan-triangulate >3-vertex facet loops in perimeter order
+            for (int i = 1; i < loop.Count - 1; i++)
+            {
+                int v0 = loop[0];
+                int v1 = loop[i];
+                int v2 = loop[i + 1];
+                if (v0 != v1 && v1 != v2 && v0 != v2)
+                {
+                    triangles.Add(new int[] { v0, v1, v2 });
+                }
+            }
+        }
+
+        public static Dictionary<string, object> RunTessellationLoopSelfTest()
+        {
+            // Simulated vertices with index 1 null/skipped -> oldToNew = [0, -1, 1, 2, 3]
+            int[] oldToNew = new int[] { 0, -1, 1, 2, 3 };
+            int vertexCount = 4;
+
+            // 1. Triangle with reversed middle fin: (0,2), (3,2) [reversed], (3,0) -> new indices [0, 1, 2]
+            List<int[]> triOut = new List<int[]>();
+            List<int[]> triFins = new List<int[]>
+            {
+                new int[] { 0, 2 },
+                new int[] { 3, 2 },
+                new int[] { 3, 0 }
+            };
+            AppendFacetTriangles(triFins, oldToNew, vertexCount, triOut);
+            bool triOk = (triOut.Count == 1
+                && triOut[0][0] == 0 && triOut[0][1] == 1 && triOut[0][2] == 2);
+
+            // 2. Quad with reversed fins: (0,2), (3,2), (3,4), (0,4) -> loop [0, 1, 2, 3] -> 2 fan triangles
+            List<int[]> quadOut = new List<int[]>();
+            List<int[]> quadFins = new List<int[]>
+            {
+                new int[] { 0, 2 },
+                new int[] { 3, 2 },
+                new int[] { 3, 4 },
+                new int[] { 0, 4 }
+            };
+            AppendFacetTriangles(quadFins, oldToNew, vertexCount, quadOut);
+            bool quadOk = (quadOut.Count == 2
+                && quadOut[0][0] == 0 && quadOut[0][1] == 1 && quadOut[0][2] == 2
+                && quadOut[1][0] == 0 && quadOut[1][1] == 2 && quadOut[1][2] == 3);
+
+            // 3. Out-of-range / null-mapped vertex indices must be safely ignored
+            List<int[]> badOut = new List<int[]>();
+            List<int[]> badFins = new List<int[]>
+            {
+                new int[] { 0, 1 },
+                new int[] { 1, 99 },
+                new int[] { 99, 0 }
+            };
+            AppendFacetTriangles(badFins, oldToNew, vertexCount, badOut);
+            bool badOk = (badOut.Count == 0);
+
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["reversed_fin_triangle_ok"] = triOk;
+            res["reversed_fin_quad_fan_ok"] = quadOk;
+            res["invalid_index_filtered_ok"] = badOk;
+            res["passed"] = triOk && quadOk && badOk;
+            return res;
+        }
+
+        public static string ValidateBinaryStlOutputPath(string outputPath, Dictionary<string, object> parameters)
+        {
+            string envRootsRaw = Environment.GetEnvironmentVariable("DSH_ALLOWED_ROOTS");
+            object requestedRoots = null;
+            if (parameters != null)
+            {
+                parameters.TryGetValue("allowed_roots", out requestedRoots);
+            }
+            return ValidateBinaryStlOutputPathCore(outputPath, envRootsRaw, requestedRoots);
+        }
+
+        internal static string ValidateBinaryStlOutputPathCore(string outputPath, string envRootsRaw, object requestedRootsObj)
+        {
+            if (string.IsNullOrWhiteSpace(outputPath))
+            {
+                throw new RpcException(ErrorCodes.RpcInvalidParams, ErrorCodes.InvalidParams, "Parameter 'output_path' is required for binary_stl mode.");
+            }
+            if (outputPath.IndexOf('\0') >= 0)
+            {
+                throw new RpcException(ErrorCodes.RpcInvalidParams, ErrorCodes.InvalidParams, "Parameter 'output_path' contains an illegal NUL character.");
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(outputPath);
+            }
+            catch (Exception ex)
+            {
+                throw new RpcException(ErrorCodes.RpcInvalidParams, ErrorCodes.InvalidParams, "Invalid 'output_path': " + ex.Message);
+            }
+
+            string ext = Path.GetExtension(fullPath);
+            if (!string.Equals(ext, ".stl", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new RpcException(ErrorCodes.RpcInvalidParams, ErrorCodes.InvalidParams, "Parameter 'output_path' must have a '.stl' extension.");
+            }
+
+            List<string> rawRoots;
+            bool envEnforced = !string.IsNullOrWhiteSpace(envRootsRaw);
+            if (envEnforced)
+            {
+                // Hard security boundary: when DSH_ALLOWED_ROOTS is configured, caller parameters can NEVER widen it.
+                rawRoots = ParseAllowedRootsString(envRootsRaw);
+            }
+            else
+            {
+                rawRoots = ParseAllowedRootsObject(requestedRootsObj);
+            }
+
+            List<string> normalizedPrefixes = new List<string>();
+            for (int i = 0; i < rawRoots.Count; i++)
+            {
+                string cand = rawRoots[i];
+                if (string.IsNullOrWhiteSpace(cand) || cand.IndexOf('\0') >= 0) continue;
+                try
+                {
+                    string norm = Path.GetFullPath(cand.Trim());
+                    string trimmed = norm.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (trimmed.Length == 2 && trimmed[1] == ':')
+                    {
+                        trimmed = trimmed + "\\";
+                    }
+                    string prefix = trimmed.EndsWith("\\", StringComparison.Ordinal) ? trimmed : (trimmed + "\\");
+                    normalizedPrefixes.Add(prefix);
+                }
+                catch
+                {
+                }
+            }
+
+            if (normalizedPrefixes.Count == 0)
+            {
+                Dictionary<string, object> failClosedData = new Dictionary<string, object>();
+                failClosedData["output_path"] = fullPath;
+                failClosedData["env_enforced"] = envEnforced;
+                throw new RpcException(
+                    ErrorCodes.RpcInvalidParams,
+                    ErrorCodes.PathOutsideAllowedRoots,
+                    "Binary STL export is denied (fail-closed): no allowed output root is configured via DSH_ALLOWED_ROOTS.",
+                    failClosedData);
+            }
+
+            for (int i = 0; i < normalizedPrefixes.Count; i++)
+            {
+                if (fullPath.StartsWith(normalizedPrefixes[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return fullPath;
+                }
+            }
+
+            Dictionary<string, object> outsideData = new Dictionary<string, object>();
+            outsideData["output_path"] = fullPath;
+            outsideData["env_enforced"] = envEnforced;
+            throw new RpcException(
+                ErrorCodes.RpcInvalidParams,
+                ErrorCodes.PathOutsideAllowedRoots,
+                "Binary STL output_path is outside allowed roots.",
+                outsideData);
+        }
+
+        private static List<string> ParseAllowedRootsString(string raw)
+        {
+            List<string> result = new List<string>();
+            if (string.IsNullOrWhiteSpace(raw)) return result;
+
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith("[", StringComparison.Ordinal))
+            {
+                try
+                {
+                    JavaScriptSerializer js = ProtocolSerializer.CreateSerializer();
+                    object parsed = js.DeserializeObject(trimmed);
+                    return ParseAllowedRootsObject(parsed);
+                }
+                catch
+                {
+                    return result;
+                }
+            }
+
+            string[] parts = trimmed.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string item = parts[i].Trim().Trim('"');
+                if (!string.IsNullOrEmpty(item)) result.Add(item);
+            }
+            return result;
+        }
+
+        private static List<string> ParseAllowedRootsObject(object rawObj)
+        {
+            List<string> result = new List<string>();
+            if (rawObj == null) return result;
+
+            string asString = rawObj as string;
+            if (asString != null)
+            {
+                return ParseAllowedRootsString(asString);
+            }
+
+            object[] asArray = rawObj as object[];
+            if (asArray != null)
+            {
+                for (int i = 0; i < asArray.Length; i++)
+                {
+                    string s = asArray[i] as string;
+                    if (!string.IsNullOrWhiteSpace(s)) result.Add(s.Trim());
+                }
+                return result;
+            }
+
+            ArrayList asList = rawObj as ArrayList;
+            if (asList != null)
+            {
+                for (int i = 0; i < asList.Count; i++)
+                {
+                    string s = asList[i] as string;
+                    if (!string.IsNullOrWhiteSpace(s)) result.Add(s.Trim());
+                }
+            }
+            return result;
+        }
+
+        public static Dictionary<string, object> RunBinaryStlPathGuardSelfTest()
+        {
+            string baseRoot = Path.Combine(Path.GetTempPath(), "dsh_stl_guard_root");
+            string evilSibling = Path.Combine(Path.GetTempPath(), "dsh_stl_guard_root_evil");
+            string validStl = Path.Combine(baseRoot, "sub", "part.stl");
+            string badExt = Path.Combine(baseRoot, "part.txt");
+            string nulPath = baseRoot + "\\part\0.stl";
+            string prefixBypass = Path.Combine(evilSibling, "a.stl");
+            string traversalBypass = Path.Combine(baseRoot, "..", "dsh_stl_guard_root_evil", "a.stl");
+
+            bool failClosedOk = ExpectPathGuardError(validStl, null, null, ErrorCodes.PathOutsideAllowedRoots);
+            bool badExtOk = ExpectPathGuardError(badExt, baseRoot, null, ErrorCodes.InvalidParams);
+            bool nulBlockedOk = ExpectPathGuardError(nulPath, baseRoot, null, ErrorCodes.InvalidParams);
+            bool prefixBlockedOk = ExpectPathGuardError(prefixBypass, baseRoot, null, ErrorCodes.PathOutsideAllowedRoots);
+            bool traversalBlockedOk = ExpectPathGuardError(traversalBypass, baseRoot, null, ErrorCodes.PathOutsideAllowedRoots);
+            bool envHardBoundaryOk = ExpectPathGuardError(prefixBypass, baseRoot, new object[] { evilSibling }, ErrorCodes.PathOutsideAllowedRoots);
+
+            bool jsonRootOk = false;
+            bool semiRootOk = false;
+            try
+            {
+                JavaScriptSerializer js = ProtocolSerializer.CreateSerializer();
+                string jsonRoots = js.Serialize(new string[] { baseRoot });
+                string resolvedJson = ValidateBinaryStlOutputPathCore(validStl, jsonRoots, null);
+                jsonRootOk = string.Equals(resolvedJson, Path.GetFullPath(validStl), StringComparison.OrdinalIgnoreCase);
+
+                string semiRoots = baseRoot + ";" + Path.Combine(Path.GetTempPath(), "dsh_stl_other");
+                string resolvedSemi = ValidateBinaryStlOutputPathCore(validStl, semiRoots, null);
+                semiRootOk = string.Equals(resolvedSemi, Path.GetFullPath(validStl), StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+            }
+
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["fail_closed_ok"] = failClosedOk;
+            res["non_stl_rejected_ok"] = badExtOk;
+            res["nul_rejected_ok"] = nulBlockedOk;
+            res["prefix_bypass_blocked_ok"] = prefixBlockedOk;
+            res["traversal_bypass_blocked_ok"] = traversalBlockedOk;
+            res["env_hard_boundary_ok"] = envHardBoundaryOk;
+            res["json_roots_allowed_ok"] = jsonRootOk;
+            res["semicolon_roots_allowed_ok"] = semiRootOk;
+            res["passed"] = failClosedOk && badExtOk && nulBlockedOk && prefixBlockedOk && traversalBlockedOk && envHardBoundaryOk && jsonRootOk && semiRootOk;
+            return res;
+        }
+
+        private static bool ExpectPathGuardError(string outputPath, string envRootsRaw, object requestedRootsObj, string expectedErrorCode)
+        {
+            try
+            {
+                ValidateBinaryStlOutputPathCore(outputPath, envRootsRaw, requestedRootsObj);
+                return false;
+            }
+            catch (RpcException ex)
+            {
+                return string.Equals(ex.ErrorCode, expectedErrorCode, StringComparison.Ordinal);
+            }
+        }
+
         private static Dictionary<string, object> ExportBinaryStl(
             BoundSolidWorksHandle sw,
             object docObj,
-            string outputPath)
+            string outputPath,
+            Dictionary<string, object> parameters)
         {
-            string fullPath = Path.GetFullPath(outputPath);
+            string fullPath = ValidateBinaryStlOutputPath(outputPath, parameters);
             string dir = Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
