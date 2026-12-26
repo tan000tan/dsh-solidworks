@@ -103,3 +103,9 @@ artifacts/
 /audit/v033-e2e-tmp/
 /promotion/
 /logs/
+
+# Native SwCoreHost build artifacts (never commit binaries or debug symbols)
+native/SwCoreHost/bin/
+native/SwCoreHost/obj/
+*.exe
+*.pdb

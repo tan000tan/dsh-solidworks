@@ -48,3 +48,10 @@ docs/roadmap/
 docs/self_review_engine/
 docs/system_audit_01/
 
+# Native build artifacts & binaries (never pack into npm tarball)
+native/
+native/SwCoreHost/bin/
+native/SwCoreHost/obj/
+*.exe
+*.pdb
+

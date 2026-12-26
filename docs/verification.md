@@ -75,6 +75,8 @@ dimension pipeline, tool-registry integrity (`tests/tool_registry_integrity_test
 a decorator is bound to the wrong function), v0.3.3 defect regression guards (`tests/v033_remediation_test.py`), and the fake-COM layer. A pass here means *the Python
 code behaves as specified against fakes*; it is not evidence about SolidWorks.
 
+Standalone next-gen native host offline contract suite (decoupled from the 20-suite `npm run test:all` Python MCP baseline): `tests/sw_core_host.test.js` (`node tests/sw_core_host.test.js`) verifies `.NET Framework 4.8` NoPIA/IDispatch zero-PIA compilation, isolated `--self-check`, 100-call persistent ACL named-pipe `ping` latency, JSON-RPC error recovery, parent-death anti-orphan shutdown, and clean teardown without launching SolidWorks.
+
 Mock-only coverage is labelled as such: `tests/_fake_sw_com.py` implements the COM surface used by
 the offline suites. Any behaviour that depends on the real API is listed in §4 or §5, never in this table.
 
