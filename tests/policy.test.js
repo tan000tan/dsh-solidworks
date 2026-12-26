@@ -756,3 +756,57 @@ test('v0.8.1-P1: strict boolean autoApproveHighInAllowedRoots & customTiers excl
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('v0.8.2-mc1: multi-root sessionRoots, remoteHostRejected fail-closed, and host.updateAllowedRoots blocked', () => {
+  const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-mc1-a-'));
+  const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-mc1-b-'));
+  const rootOutside = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-mc1-out-'));
+  try {
+    // 1. Multi-root sessionRoots accepted when allowedRoots is empty
+    const dynamicPolicy = new Policy({ mode: 'standard', allowedRoots: [] });
+    const allowB = dynamicPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootB, 'part.SLDPRT') },
+      { sessionCwd: rootA, sessionRoots: [rootA, rootB] },
+    );
+    assert.equal(allowB.allowed, true);
+
+    const denyOut = dynamicPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootOutside, 'part.SLDPRT') },
+      { sessionCwd: rootA, sessionRoots: [rootA, rootB] },
+    );
+    assert.equal(denyOut.allowed, false);
+    assert.equal(denyOut.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+    // 2. Explicit allowedRoots must NOT be expanded by sessionRoots
+    const explicitPolicy = new Policy({ mode: 'standard', allowedRoots: [rootA] });
+    const denyExpanded = explicitPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootB, 'part.SLDPRT') },
+      { sessionCwd: rootB, sessionRoots: [rootA, rootB] },
+    );
+    assert.equal(denyExpanded.allowed, false);
+    assert.equal(denyExpanded.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+    // 3. remoteHostRejected fails closed even if sessionCwd/sessionRoots are supplied
+    const remoteDenied = dynamicPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootA, 'part.SLDPRT') },
+      { sessionCwd: rootA, sessionRoots: [rootA], remoteHostRejected: true },
+    );
+    assert.equal(remoteDenied.allowed, false);
+    assert.equal(remoteDenied.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+    // 4. Internal host.updateAllowedRoots can never be registered or called even with allow
+    const allowInternal = new Policy({ mode: 'full', allow: ['host.updateAllowedRoots'] });
+    assert.equal(allowInternal.registerable('host.updateAllowedRoots'), false);
+    const callInternal = allowInternal.evaluate('host.updateAllowedRoots', { roots: [rootA] }, { sessionCwd: rootA });
+    assert.equal(callInternal.allowed, false);
+    assert.equal(callInternal.code, 'TOOL_DENIED');
+  } finally {
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
+    fs.rmSync(rootOutside, { recursive: true, force: true });
+  }
+});

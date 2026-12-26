@@ -487,6 +487,307 @@ if (approvedExporter) {
   }
 }
 
+// --- v0.8.2-MC1 regressions: multi-sep guard, attachments+projectContent, graceful drain, remote host & dynamic roots ---
+
+// 1. Multi-separator namespace guard (., /, :)
+{
+  const guardCtx = makeCtx()
+  const guardCleanup = await apply(guardCtx, {
+    mode: 'read-only',
+    deny: ['solidworks_fillet'],
+    pythonPath,
+    serverScript: join(here, 'stub-server.py'),
+    serverCwd: here,
+    toolTimeoutMs: 10000,
+    startTimeoutMs: 20000,
+  })
+  try {
+    const predicate = guardCtx.guards[0]
+    check(typeof predicate === 'function', 'v0.8.2-MC1: deny guard predicate installed')
+    check(typeof predicate({ name: 'sw.solidworks_fillet' }) === 'string', 'v0.8.2-MC1: guard blocks dot-namespaced denied tool')
+    check(typeof predicate({ name: 'sw/solidworks_fillet' }) === 'string', 'v0.8.2-MC1: guard blocks slash-namespaced denied tool')
+    check(typeof predicate({ name: 'sw:solidworks_fillet' }) === 'string', 'v0.8.2-MC1: guard blocks colon-namespaced denied tool')
+    check(predicate({ name: 'sw/solidworks_status' }) === undefined, 'v0.8.2-MC1: guard allows non-denied tool')
+  } finally {
+    await guardCleanup?.()
+  }
+}
+
+// 2. Real multimodal image channel: ctx.attachments + projectContent vs text-only fallback
+{
+  const imgTmp = fs.mkdtempSync(join(os.tmpdir(), 'dsh-host-mc1-img-'))
+  const imgStub = join(imgTmp, 'img-stub.py')
+  const TINY_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  fs.writeFileSync(imgStub, `
+import json, sys
+
+TINY_PNG = ${JSON.stringify(TINY_PNG_B64)}
+
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "img-stub", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [
+            {"name": "cadstudio_read_artifact", "description": "pure image", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+            {"name": "solidworks_health_check", "description": "text + valid + invalid image", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+        ]}})
+    elif method == "tools/call":
+        tname = (m.get("params") or {}).get("name")
+        if tname == "cadstudio_read_artifact":
+            send({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [
+                {"type": "image", "data": TINY_PNG, "mimeType": "image/png"},
+            ]}})
+        else:
+            send({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [
+                {"type": "text", "text": json.dumps({"status": "ok", "views": 4})},
+                {"type": "image", "data": TINY_PNG, "mimeType": "image/png"},
+                {"type": "image", "data": TINY_PNG, "mimeType": "image/svg+xml"},
+            ]}})
+    else:
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "unknown"}})
+`)
+
+  // 2a. With ctx.attachments.saveImages -> projectContent emits [{type:'text'}, {type:'image', attachment: ref}]
+  const savedPayloads = []
+  const withAttachCtx = {
+    ...makeCtx(),
+    get: (key) => key === 'attachments' ? {
+      saveImages: async (items) => {
+        savedPayloads.push(items)
+        return items.map((item, i) => ({ attachmentId: `att-${i}`, mediaType: item.mediaType, byteLength: item.data.length }))
+      },
+    } : undefined,
+  }
+  const c1 = await apply(withAttachCtx, {
+    mode: 'read-only',
+    pythonPath,
+    serverScript: imgStub,
+    serverCwd: imgTmp,
+    toolTimeoutMs: 10000,
+    startTimeoutMs: 20000,
+  })
+  try {
+    const imgOnlyTool = withAttachCtx.registered.get('cadstudio_read_artifact')
+    const exec1 = { callId: 'img-1' }
+    const res1 = await imgOnlyTool.execute({}, exec1)
+    const summary1 = JSON.parse(res1.text)
+    check(summary1.status === 'ok' && summary1.imageCount === 1, 'v0.8.2-MC1: pure-image MCP result yields structured summary instead of result:null')
+    const projected1 = imgOnlyTool.projectContent(exec1, res1)
+    check(Array.isArray(projected1) && projected1.length === 2, 'v0.8.2-MC1: projectContent emits text + attachment image block')
+    check(projected1[1]?.type === 'image' && projected1[1]?.attachment?.attachmentId === 'att-0', 'v0.8.2-MC1: image block uses attachment ref (not raw base64)')
+    check(Buffer.isBuffer(savedPayloads[0]?.[0]?.data) && savedPayloads[0][0].mediaType === 'image/png', 'v0.8.2-MC1: saveImages receives decoded Buffer and mediaType')
+    // WeakMap entry cleaned up after first projectContent read
+    const projectedAgain = imgOnlyTool.projectContent(exec1, res1)
+    check(projectedAgain.length === 1 && projectedAgain[0].type === 'text', 'v0.8.2-MC1: WeakMap entry cleared after projectContent')
+
+    // Mixed response filters out disallowed SVG mimeType
+    const mixedTool = withAttachCtx.registered.get('solidworks_health_check')
+    const exec2 = { callId: 'img-2' }
+    const res2 = await mixedTool.execute({}, exec2)
+    const projected2 = mixedTool.projectContent(exec2, res2)
+    check(projected2.length === 2 && projected2[1]?.attachment?.mediaType === 'image/png', 'v0.8.2-MC1: disallowed image MIME (svg) is filtered out')
+  } finally {
+    await c1?.()
+  }
+
+  // 2b. Without ctx.attachments -> output.render() & projectContent() strictly return [{type:'text', text}]
+  const noAttachCtx = makeCtx()
+  const c2 = await apply(noAttachCtx, {
+    mode: 'read-only',
+    pythonPath,
+    serverScript: imgStub,
+    serverCwd: imgTmp,
+    toolTimeoutMs: 10000,
+    startTimeoutMs: 20000,
+  })
+  try {
+    const imgOnlyTool = noAttachCtx.registered.get('cadstudio_read_artifact')
+    const exec3 = { callId: 'img-3' }
+    const res3 = await imgOnlyTool.execute({}, exec3)
+    const rendered = imgOnlyTool.output.render({}, res3)
+    const projected = imgOnlyTool.projectContent(exec3, res3)
+    check(rendered.length === 1 && rendered[0].type === 'text', 'v0.8.2-MC1: without attachments output.render returns text-only')
+    check(projected.length === 1 && projected[0].type === 'text', 'v0.8.2-MC1: without attachments projectContent returns text-only (no raw image block)')
+  } finally {
+    await c2?.()
+    try { fs.rmSync(imgTmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// 3. Four-step graceful drain cleanup() + idempotency + pending approval abort
+{
+  let approvalSignal = null
+  const drainCtx = {
+    ...makeCtx(),
+    get: (key) => key === 'approval' ? {
+      request: async ({ signal }) => {
+        approvalSignal = signal
+        return await new Promise((resolve) => {
+          signal.addEventListener('abort', () => resolve('cancelled'), { once: true })
+        })
+      },
+    } : undefined,
+  }
+  const drainCleanup = await apply(drainCtx, {
+    mode: 'full',
+    allow: ['stub_slow', 'stub_export'],
+    customTiers: { stub_slow: 'write', stub_export: 'high' },
+    allowedRoots: [join(root, 'tests')],
+    pythonPath,
+    serverScript: join(here, 'stub-server.py'),
+    serverCwd: here,
+    toolTimeoutMs: 20000,
+    startTimeoutMs: 20000,
+  })
+  const slowTool = drainCtx.registered.get('stub_slow')
+  const exportTool = drainCtx.registered.get('stub_export')
+  const slowPromise = slowTool.execute({ ms: 400 }, { callId: 'drain-slow' })
+  const approvalPromise = exportTool.execute({ output_path: join(root, 'tests', 'drain.step') }, { callId: 'drain-appr' })
+  await new Promise(r => setTimeout(r, 80))
+
+  // Trigger cleanup while slow call is in-flight and approval is pending; call cleanup twice for idempotency
+  const p1 = drainCleanup({ drainTimeoutMs: 4000 })
+  const p2 = drainCleanup({ drainTimeoutMs: 4000 })
+  check(p1 === p2, 'v0.8.2-MC1: cleanup() is idempotent and returns the same cleanupPromise')
+
+  // New call immediately rejected with PLUGIN_DISPOSING
+  const rejectedNew = JSON.parse((await slowTool.execute({ ms: 10 }, { callId: 'after-dispose' })).text)
+  check(rejectedNew.code === 'PLUGIN_DISPOSING', 'v0.8.2-MC1: disposing rejects new calls immediately with PLUGIN_DISPOSING')
+
+  // Pending approval aborted with PLUGIN_DISPOSING
+  const abortedApproval = JSON.parse((await approvalPromise).text)
+  check(approvalSignal?.aborted === true && abortedApproval.code === 'PLUGIN_DISPOSING', 'v0.8.2-MC1: disposing aborts pending approval cleanly')
+
+  // In-flight call completes cleanly before subprocess is closed
+  const slowRes = await slowPromise
+  check(String(slowRes?.text ?? '').includes('slept 400'), 'v0.8.2-MC1: graceful drain waits for in-flight call to complete')
+  await p1
+  check(drainCtx.registered.size === 0, 'v0.8.2-MC1: cleanup withdrew all registered tools')
+}
+
+// 4. workingDirectory.host() remote Fail-Closed
+{
+  const remoteTmp = fs.mkdtempSync(join(os.tmpdir(), 'dsh-host-mc1-remote-'))
+  const remoteCtx = {
+    ...makeCtx(),
+    get: (key) => key === 'workingDirectory' ? {
+      host: () => ({ type: 'ssh', isRemote: true }),
+      get: () => remoteTmp,
+    } : undefined,
+  }
+  const rc = await apply(remoteCtx, {
+    mode: 'standard',
+    allow: ['stub_export'],
+    customTiers: { stub_export: 'write' },
+    allowedRoots: [],
+    pythonPath,
+    serverScript: join(here, 'stub-server.py'),
+    serverCwd: here,
+    toolTimeoutMs: 10000,
+    startTimeoutMs: 20000,
+  })
+  try {
+    const tool = remoteCtx.registered.get('stub_export')
+    const res = JSON.parse((await tool.execute(
+      { output_path: join(remoteTmp, 'remote.step') },
+      { session: { header: { id: 'rs1', cwd: remoteTmp } } },
+    )).text)
+    check(res.status === 'refused' && res.code === 'PATH_OUTSIDE_ALLOWED_ROOTS', 'v0.8.2-MC1: remote workingDirectory host fails closed without falling back to header.cwd')
+  } finally {
+    await rc?.()
+    try { fs.rmSync(remoteTmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// 5. Real Python MCP server: host.updateAllowedRoots zero-restart hot-update, bad nonce rejection, & stdout_lock concurrency
+{
+  const { McpClient } = await import(pathToFileURL(join(root, 'lib', 'mcp.js')).href)
+  const serverScript = join(root, 'vendor', 'solidworks-automation-skill', 'mcp-server', 'server.py')
+  const serverCwd = join(root, 'vendor', 'solidworks-automation-skill', 'mcp-server')
+  const dirA = fs.mkdtempSync(join(os.tmpdir(), 'dsh-mc1-roots-a-'))
+  const dirB = fs.mkdtempSync(join(os.tmpdir(), 'dsh-mc1-roots-b-'))
+  const nonce = 'test-control-nonce-v082-mc1-abcdef0123456789'
+  const mcp = new McpClient({
+    command: pythonPath,
+    args: [serverScript],
+    cwd: serverCwd,
+    env: {
+      PYTHONDONTWRITEBYTECODE: '1',
+      PYTHONUTF8: '1',
+      DSH_ALLOWED_ROOTS: JSON.stringify([dirA]),
+      DSH_DEFAULT_CWD: dirA,
+      DSH_CONTROL_NONCE: nonce,
+    },
+  })
+  try {
+    await mcp.initialize({ timeoutMs: 30000 })
+    const pidBefore = mcp.pid
+    check(Number.isInteger(pidBefore) && pidBefore > 0, `v0.8.2-MC1: real Python MCP server started (pid=${pidBefore})`)
+
+    // Valid nonce updates roots without restarting PID
+    const okAck = await mcp.updateAllowedRoots({ nonce, roots: [dirA, dirB], defaultCwd: dirB, timeoutMs: 10000 })
+    check(okAck.ok === true && okAck.roots_count === 2 && mcp.pid === pidBefore, 'v0.8.2-MC1: host.updateAllowedRoots hot-updates with zero restart')
+
+    // Wrong nonce rejected with -32003
+    let badNonceCode = null
+    try {
+      await mcp.updateAllowedRoots({ nonce: 'wrong-nonce', roots: [dirA], defaultCwd: dirA, timeoutMs: 10000 })
+    } catch (err) {
+      badNonceCode = err.code
+    }
+    check(badNonceCode === -32003, `v0.8.2-MC1: wrong nonce rejected with -32003 (got ${badNonceCode})`)
+
+    // Forbidden path syntax rejected with -32602
+    let badPathCode = null
+    try {
+      await mcp.updateAllowedRoots({ nonce, roots: ['%TEMP%\\evil'], defaultCwd: dirA, timeoutMs: 10000 })
+    } catch (err) {
+      badPathCode = err.code
+    }
+    check(badPathCode === -32602, `v0.8.2-MC1: forbidden root syntax rejected with -32602 (got ${badPathCode})`)
+
+    // Concurrent stdout_lock test: mix hot-updates, bad-nonce errors, and tools/list concurrently
+    const concurrentOps = [
+      mcp.updateAllowedRoots({ nonce, roots: [dirA], defaultCwd: dirA, timeoutMs: 10000 }),
+      mcp.listTools({ timeoutMs: 10000 }),
+      mcp.updateAllowedRoots({ nonce: 'bad', roots: [dirA], defaultCwd: dirA, timeoutMs: 10000 }).catch(e => ({ errCode: e.code })),
+      mcp.updateAllowedRoots({ nonce, roots: [dirA, dirB], defaultCwd: dirB, timeoutMs: 10000 }),
+      mcp.listTools({ timeoutMs: 10000 }),
+      mcp.updateAllowedRoots({ nonce, roots: [dirB], defaultCwd: dirB, timeoutMs: 10000 }),
+    ]
+    const results = await Promise.all(concurrentOps)
+    check(
+      results[0]?.ok === true
+        && Array.isArray(results[1]) && results[1].length >= 60
+        && results[2]?.errCode === -32003
+        && results[3]?.ok === true
+        && Array.isArray(results[4]) && results[4].length >= 60
+        && results[5]?.ok === true
+        && mcp.pid === pidBefore,
+      'v0.8.2-MC1: concurrent stdout_lock operations return intact JSON-RPC frames with zero tearing',
+    )
+    check(
+      !mcp.stderrTail(50).some(line => line.includes('unparsable stdout line')),
+      'v0.8.2-MC1: zero unparsable stdout lines under concurrent stdout_lock load',
+    )
+  } finally {
+    await mcp.close()
+    try { fs.rmSync(dirA, { recursive: true, force: true }) } catch { /* best effort */ }
+    try { fs.rmSync(dirB, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILURE(S)`)
 // Exit 2 = this machine has no usable Python; exit 1 = a real regression.
 process.exit(failures.length === 0 ? 0 : environmentBlocked ? 2 : 1)

@@ -315,3 +315,54 @@ test('a crashed server is transparently respawned by the next call', async () =>
     await mcp.close();
   }
 });
+
+test('v0.8.2-mc1: McpClient.updateAllowedRoots sends host.updateAllowedRoots and close({ cancelPending: true }) sends cancellation', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-test-mc1-mcp-'));
+  try {
+    const log = path.join(tmp, 'inbound.jsonl');
+    const srv = path.join(tmp, 'srv.mjs');
+    fs.writeFileSync(srv, `
+      import fs from 'node:fs';
+      const LOG = ${JSON.stringify(log)};
+      const send = m => process.stdout.write(JSON.stringify(m) + '\\n');
+      process.stdin.setEncoding('utf8');
+      let buf = '';
+      process.stdin.on('data', chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\\n')) >= 0) {
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 1);
+          if (!line.trim()) continue;
+          fs.appendFileSync(LOG, line + '\\n');
+          const m = JSON.parse(line);
+          if (m.id === undefined) continue;
+          if (m.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'mc1', version: '1' } } });
+          } else if (m.method === 'host.updateAllowedRoots') {
+            send({ jsonrpc: '2.0', id: m.id, result: { ok: true, roots_count: m.params.roots.length, default_cwd: m.params.default_cwd } });
+          } else if (m.method === 'tools/call' && m.params?.name === 'hang') {
+            // intentionally never replies so close({ cancelPending: true }) cancels it
+          }
+        }
+      });
+    `);
+    const mcp = new McpClient({ command: process.execPath, args: [srv], cwd: tmp });
+    await mcp.initialize({ timeoutMs: 8_000 });
+    assert.ok(Number.isInteger(mcp.pid) && mcp.pid > 0, 'running client exposes child pid');
+    const ack = await mcp.updateAllowedRoots({ nonce: 'n1', roots: [tmp], defaultCwd: tmp, timeoutMs: 5_000 });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.roots_count, 1);
+
+    const pending = mcp.callTool('hang', {}, { timeoutMs: 30_000 });
+    const rejection = assert.rejects(pending, err => err instanceof McpError && err.code === 'CLOSED');
+    await new Promise(r => setTimeout(r, 80));
+    await mcp.close({ timeoutMs: 500, cancelPending: true });
+    await rejection;
+    const inbound = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+    assert.ok(inbound.some(l => l.includes('host.updateAllowedRoots')), 'must send host.updateAllowedRoots');
+    assert.ok(inbound.some(l => l.includes('notifications/cancelled')), 'must notify server on cancelPending close');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -9074,7 +9074,9 @@ _register_native_wire_tools(
 
 
 def _install_stdio_protocol_guard() -> None:
-    """Install JSON-RPC framing guard over stdio (fixes BUG-0012, BUG-0013, BUG-0024)."""
+    """Install JSON-RPC framing guard over stdio (fixes BUG-0012, BUG-0013, BUG-0024, v0.8.2 stdout_lock + host.updateAllowedRoots)."""
+    import hashlib
+    import hmac
     import re
     from contextlib import asynccontextmanager
     from io import TextIOWrapper
@@ -9083,10 +9085,16 @@ def _install_stdio_protocol_guard() -> None:
     import mcp.types as _mcp_types
     from mcp.shared.message import SessionMessage
     import mcp.server.stdio as _stdio_mod
+    try:
+        from scripts import path_security as _ps_mod
+    except ImportError:
+        import path_security as _ps_mod
     _fmcp_srv = _fmcp_srv_mod
 
     _SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"}
     _ID_RE = re.compile(r'"id"\s*:\s*(\d+|"[^"]*"|null)')
+    # 启动时将控制通道防伪令牌移出 os.environ 存入私有闭包，避免被工具读出泄露
+    _initial_control_nonce = os.environ.pop("DSH_CONTROL_NONCE", None)
 
     def _extract_id(raw_line: str):
         m = _ID_RE.search(raw_line)
@@ -9102,11 +9110,24 @@ def _install_stdio_protocol_guard() -> None:
         if not stdin:
             stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
         if not stdout:
-            stdout = anyio.wrap_file(TextIOWrapper(_MCP_STDOUT.buffer, encoding="utf-8"))
+            stdout = anyio.wrap_file(
+                TextIOWrapper(_MCP_STDOUT.buffer, encoding="utf-8"),
+                limiter=anyio.CapacityLimiter(1),
+            )
+
+        # 单写者锁：所有 stdout_writer、_send_raw_error 与 host.updateAllowedRoots 响应必须持锁原子 write+flush
+        stdout_lock = anyio.Lock()
+        env_nonce = os.environ.pop("DSH_CONTROL_NONCE", None)
+        active_nonce = env_nonce if (isinstance(env_nonce, str) and env_nonce) else _initial_control_nonce
 
         read_stream_writer, read_stream = anyio.create_memory_object_stream(0)
         write_stream, write_stream_reader = anyio.create_memory_object_stream(0)
         initialized_state = {"done": False}
+
+        async def _write_stdout_line(line: str) -> None:
+            async with stdout_lock:
+                await stdout.write(line + "\n")
+                await stdout.flush()
 
         async def _send_raw_error(req_id, code: int, msg: str):
             err_payload = {
@@ -9114,8 +9135,50 @@ def _install_stdio_protocol_guard() -> None:
                 "id": req_id if req_id is not None else 0,
                 "error": {"code": code, "message": msg},
             }
-            await stdout.write(json.dumps(err_payload) + "\n")
-            await stdout.flush()
+            await _write_stdout_line(json.dumps(err_payload))
+
+        async def _send_raw_result(req_id, result_obj: dict):
+            ok_payload = {
+                "jsonrpc": "2.0",
+                "id": req_id if req_id is not None else 0,
+                "result": result_obj,
+            }
+            await _write_stdout_line(json.dumps(ok_payload))
+
+        async def _handle_update_allowed_roots(req_id, params: Any) -> None:
+            if not isinstance(params, dict):
+                await _send_raw_error(req_id, -32602, "Invalid params: expected object")
+                return
+            provided_nonce = params.get("nonce")
+            if (
+                not active_nonce
+                or not isinstance(provided_nonce, str)
+                or not hmac.compare_digest(provided_nonce, active_nonce)
+            ):
+                await _send_raw_error(req_id, -32003, "Forbidden: invalid control nonce")
+                return
+            raw_roots = params.get("roots")
+            raw_default_cwd = params.get("default_cwd", "")
+            try:
+                updated = _ps_mod.set_runtime_allowed_roots(raw_roots, raw_default_cwd or "")
+            except Exception as exc:
+                await _send_raw_error(req_id, -32602, f"Invalid params: {exc}")
+                return
+            sig_payload = json.dumps(
+                {"roots": updated["roots"], "default_cwd": updated["default_cwd"]},
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            signature = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
+            await _send_raw_result(
+                req_id,
+                {
+                    "ok": True,
+                    "roots_count": len(updated["roots"]),
+                    "default_cwd": updated["default_cwd"],
+                    "signature": signature,
+                },
+            )
 
         async def stdin_reader():
             try:
@@ -9160,6 +9223,11 @@ def _install_stdio_protocol_guard() -> None:
                                 if req_id is not None:
                                     await _send_raw_error(req_id, -32601, "Method not found (invalid NUL byte)")
                                 continue
+                            # 宿主专属热更新控制帧（仅限 stdio，受 DSH_CONTROL_NONCE 鉴权，永不暴露给 FastMCP）
+                            if method == "host.updateAllowedRoots":
+                                if req_id is not None:
+                                    await _handle_update_allowed_roots(req_id, raw_obj.get("params"))
+                                continue
                             if not initialized_state["done"]:
                                 if method == "initialize":
                                     params = raw_obj.get("params")
@@ -9200,8 +9268,7 @@ def _install_stdio_protocol_guard() -> None:
                 async with write_stream_reader:
                     async for session_message in write_stream_reader:
                         json_str = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
-                        await stdout.write(json_str + "\n")
-                        await stdout.flush()
+                        await _write_stdout_line(json_str)
             except anyio.ClosedResourceError:
                 await anyio.lowlevel.checkpoint()
 

@@ -17,8 +17,11 @@ import ast
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+_RUNTIME_ROOTS_LOCK = threading.RLock()
 
 PROTECTED_FILENAMES_LOWER = frozenset({
     "垫圈.sldprt",
@@ -175,9 +178,47 @@ def get_final_path(target_path: Any, *, fail_on_unresolvable_reparse: bool = Fal
     return strip_win_long_prefix(os.path.abspath(raw))
 
 
+def set_runtime_allowed_roots(roots: Iterable[str], default_cwd: str = "") -> dict[str, Any]:
+    """Atomically validate and update runtime allowed roots & default CWD under a process lock."""
+    if not isinstance(roots, (list, tuple)):
+        raise ValueError("roots must be a list of path strings")
+    normalized_roots: list[str] = []
+    seen: set[str] = set()
+    for raw in roots:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("each root must be a non-empty string")
+        if has_forbidden_path_syntax(raw):
+            raise ValueError(f"forbidden root path syntax: {raw!r}")
+        resolved = strip_win_long_prefix(os.path.abspath(raw.strip()))
+        key = os.path.normcase(resolved)
+        if key not in seen:
+            seen.add(key)
+            normalized_roots.append(resolved)
+
+    normalized_cwd = ""
+    if default_cwd is not None:
+        if not isinstance(default_cwd, str):
+            raise ValueError("default_cwd must be a string")
+        stripped_cwd = default_cwd.strip()
+        if stripped_cwd:
+            if has_forbidden_path_syntax(stripped_cwd):
+                raise ValueError(f"forbidden default_cwd syntax: {stripped_cwd!r}")
+            normalized_cwd = strip_win_long_prefix(os.path.abspath(stripped_cwd))
+
+    with _RUNTIME_ROOTS_LOCK:
+        os.environ["DSH_ALLOWED_ROOTS"] = json.dumps(normalized_roots)
+        os.environ["DSH_DEFAULT_CWD"] = normalized_cwd
+
+    return {
+        "roots": normalized_roots,
+        "default_cwd": normalized_cwd,
+    }
+
+
 def parse_allowed_roots_env() -> list[str]:
     """Parse `DSH_ALLOWED_ROOTS` strictly; empty or unset returns `[]` (fail closed)."""
-    env_roots = os.environ.get("DSH_ALLOWED_ROOTS")
+    with _RUNTIME_ROOTS_LOCK:
+        env_roots = os.environ.get("DSH_ALLOWED_ROOTS")
     if env_roots is None or not str(env_roots).strip():
         return []
     try:
@@ -220,7 +261,8 @@ def validate_path_against_allowed_roots(
     if not effective_roots:
         return False
 
-    raw_default_cwd = (os.environ.get("DSH_DEFAULT_CWD") or "").strip() or None
+    with _RUNTIME_ROOTS_LOCK:
+        raw_default_cwd = (os.environ.get("DSH_DEFAULT_CWD") or "").strip() or None
     raw_str = str(target_path).strip()
     is_abs = (
         os.path.isabs(raw_str)
@@ -276,7 +318,8 @@ def require_allowed_path(
         raise PermissionError(
             f"Access denied: {label} '{target_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
         )
-    raw_default_cwd = (os.environ.get("DSH_DEFAULT_CWD") or "").strip() or None
+    with _RUNTIME_ROOTS_LOCK:
+        raw_default_cwd = (os.environ.get("DSH_DEFAULT_CWD") or "").strip() or None
     raw_str = str(target_path).strip()
     is_abs = (
         os.path.isabs(raw_str)
