@@ -47,6 +47,9 @@
   "files": [
     "lib",
     "bin",
+    "oracle",
+    "!oracle/**/__pycache__/**",
+    "!oracle/**/*.pyc",
     "vendor",
     "!vendor/**/__pycache__/**",
     "!vendor/**/*.pyc",

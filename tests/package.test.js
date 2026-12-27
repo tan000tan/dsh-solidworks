@@ -231,10 +231,11 @@ test('shipped files (docs, provenance, tests) do not leak build machine paths', 
   const scripts = walk('scripts');
   const lib = walk('lib');
   const bin = walk('bin');
+  const oracle = has('oracle') ? walk('oracle').filter((rel) => !rel.includes('__pycache__') && !rel.endsWith('.pyc')) : [];
   const vendor = walk('vendor');
   const native = walk('native').filter((rel) => !/(^|\/)(bin|obj)(\/|$)/i.test(rel));
 
-  const targets = [...roots, ...docs, ...tests, ...scripts, ...lib, ...bin, ...vendor, ...native];
+  const targets = [...roots, ...docs, ...tests, ...scripts, ...lib, ...bin, ...oracle, ...vendor, ...native];
   assert.ok(targets.length >= 20, `expected target files, found ${targets.length}`);
 
   for (const rel of targets) {
