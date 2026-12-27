@@ -592,6 +592,55 @@ class _BlockingModalTracker:
                 del self._first_seen[stale_key]
 
 
+def _release_marshal_stream(stream) -> None:
+    """消费并释放未交接的 IStream 封送引用，防止悬空 COM stub 泄漏。"""
+    if stream is None:
+        return
+    try:
+        if (
+            pythoncom is not None
+            and hasattr(pythoncom, "CoGetInterfaceAndReleaseStream")
+            and hasattr(pythoncom, "IID_IDispatch")
+        ):
+            pythoncom.CoGetInterfaceAndReleaseStream(stream, pythoncom.IID_IDispatch)
+    except Exception:
+        pass
+    finally:
+        # 无论反封送释放成功与否，均解除局部引用。
+        del stream
+
+
+def _close_desktop_handle(hdesk) -> None:
+    """安全释放桌面句柄，兼容 pywin32 PyHDESK 与整数句柄。"""
+    if not hdesk:
+        return
+    try:
+        if hasattr(hdesk, "CloseDesktop"):
+            hdesk.CloseDesktop()
+            return
+    except Exception:
+        return
+    try:
+        import win32service
+
+        close_fn = getattr(win32service, "CloseDesktop", None)
+        if callable(close_fn):
+            close_fn(hdesk)
+            return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user32.CloseDesktop.restype = wintypes.BOOL
+        user32.CloseDesktop(int(hdesk))
+    except Exception:
+        pass
+
+
 def _unmarshal_or_return_com_object(raw_obj, marshal_stream):
     if (
         marshal_stream is not None
@@ -605,7 +654,9 @@ def _unmarshal_or_return_com_object(raw_obj, marshal_stream):
                 return win32com_client.Dispatch(disp)
             return disp
         except Exception:
-            pass
+            if raw_obj is not None:
+                return raw_obj
+            raise
     return raw_obj
 
 
@@ -615,12 +666,13 @@ def _dispatch_with_modal_guard(prog_id, modal_tracker, target_pids=None):
     若同一阻塞弹窗连续存在超过阈值且 COM 仍未就绪，立即中止等待并抛出 SW_BLOCKING_MODAL_DIALOG。
     """
     done_event = threading.Event()
-    aborted_event = threading.Event()
-    state = {"obj": None, "stream": None, "error": None}
+    lock = threading.Lock()
+    state = {"obj": None, "stream": None, "error": None, "aborted": False}
 
     def _runner():
         co_inited = False
         if os.name == "nt":
+            hdesk = None
             try:
                 if not _is_default_desktop():
                     import ctypes
@@ -628,9 +680,13 @@ def _dispatch_with_modal_guard(prog_id, modal_tracker, target_pids=None):
                     import win32service
 
                     hdesk = win32service.OpenDesktop("Default", 0, False, win32con.MAXIMUM_ALLOWED)
-                    ctypes.windll.user32.SetThreadDesktop(int(hdesk))
+                    if hdesk:
+                        ctypes.windll.user32.SetThreadDesktop(int(hdesk))
             except Exception:
                 pass
+            finally:
+                if hdesk:
+                    _close_desktop_handle(hdesk)
             if pythoncom is not None and hasattr(pythoncom, "CoInitialize"):
                 try:
                     pythoncom.CoInitialize()
@@ -639,9 +695,10 @@ def _dispatch_with_modal_guard(prog_id, modal_tracker, target_pids=None):
                     pass
         try:
             obj = win32com_client.Dispatch(prog_id)
-            if aborted_event.is_set():
-                obj = None
-                return
+            with lock:
+                if state["aborted"]:
+                    obj = None
+                    return
             if (
                 os.name == "nt"
                 and pythoncom is not None
@@ -649,17 +706,36 @@ def _dispatch_with_modal_guard(prog_id, modal_tracker, target_pids=None):
                 and hasattr(pythoncom, "CoMarshalInterThreadInterfaceInStream")
                 and hasattr(pythoncom, "IID_IDispatch")
             ):
+                stream = None
                 try:
-                    state["stream"] = pythoncom.CoMarshalInterThreadInterfaceInStream(
+                    stream = pythoncom.CoMarshalInterThreadInterfaceInStream(
                         pythoncom.IID_IDispatch, obj._oleobj_
                     )
-                    obj = None
                 except Exception:
-                    state["obj"] = obj
+                    with lock:
+                        if not state["aborted"]:
+                            state["obj"] = obj
+                        obj = None
+                else:
+                    obj = None
+                    discard_stream = False
+                    with lock:
+                        if state["aborted"]:
+                            discard_stream = True
+                        else:
+                            state["stream"] = stream
+                            stream = None
+                    if discard_stream and stream is not None:
+                        _release_marshal_stream(stream)
+                        stream = None
             else:
-                state["obj"] = obj
+                with lock:
+                    if not state["aborted"]:
+                        state["obj"] = obj
+                    obj = None
         except Exception as exc:
-            state["error"] = exc
+            with lock:
+                state["error"] = exc
         finally:
             if co_inited and pythoncom is not None and hasattr(pythoncom, "CoUninitialize"):
                 try:
@@ -679,14 +755,29 @@ def _dispatch_with_modal_guard(prog_id, modal_tracker, target_pids=None):
             if modal_tracker is not None:
                 modal_tracker.check(target_pids=target_pids)
             done_event.wait(timeout=poll_interval)
-    except SolidWorksConnectionError:
-        aborted_event.set()
+    except BaseException:
+        with lock:
+            state["aborted"] = True
+            stale_stream = state["stream"]
+            state["stream"] = None
+            state["obj"] = None
+        if stale_stream is not None:
+            _release_marshal_stream(stale_stream)
         raise
 
-    if state["error"] is not None:
-        raise state["error"]
+    with lock:
+        raw_obj = state["obj"]
+        marshal_stream = state["stream"]
+        err = state["error"]
+        state["obj"] = None
+        state["stream"] = None
 
-    return _unmarshal_or_return_com_object(state["obj"], state["stream"])
+    if err is not None:
+        if marshal_stream is not None:
+            _release_marshal_stream(marshal_stream)
+        raise err
+
+    return _unmarshal_or_return_com_object(raw_obj, marshal_stream)
 
 
 

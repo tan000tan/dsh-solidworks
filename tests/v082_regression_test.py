@@ -2197,5 +2197,242 @@ class TestB0ColdLaunchBlockingModalFastFail(unittest.TestCase):
         self.assertIn("REGDB_E_CLASSNOTREG", str(ctx_fail.exception))
 
 
+class TestB5ModalDispatchP17Fixes(unittest.TestCase):
+    """验证 v0.8.2 B-5B-2 / P1-7：封送流交接竞态、反封送异常重抛与 OpenDesktop 句柄释放。"""
+
+    def test_p1_7_dispatch_abort_skips_marshal_or_releases_in_flight_stream(self):
+        import threading
+        import scripts.sw_connect as sw_connect
+
+        fake_iid = object()
+
+        class _FakeDispatchObj:
+            def __init__(self):
+                self._oleobj_ = object()
+
+        class _BlockingTracker:
+            def __init__(self, trigger_event=None, error_code="SW_BLOCKING_MODAL_DIALOG"):
+                self.grace_seconds = 0.02
+                self._trigger_event = trigger_event
+                self._error_code = error_code
+
+            def check(self, target_pids=None):
+                if self._trigger_event is not None:
+                    self._trigger_event.wait(timeout=2.0)
+                raise sw_connect.SolidWorksConnectionError(
+                    self._error_code, "launch", "blocking modal detected"
+                )
+
+        # 子场景 A：主线程已 abort 后守护线程才完成 Dispatch -> 严禁调用封送函数
+        dispatch_entered_a = threading.Event()
+        dispatch_release_a = threading.Event()
+        events_a = []
+        fake_pythoncom_a = mock.MagicMock()
+        fake_pythoncom_a.IID_IDispatch = fake_iid
+        fake_pythoncom_a.CoInitialize.side_effect = lambda: events_a.append("co_init")
+        fake_pythoncom_a.CoUninitialize.side_effect = lambda: events_a.append("co_uninit")
+        fake_pythoncom_a.CoMarshalInterThreadInterfaceInStream.side_effect = (
+            lambda *_a: (events_a.append("marshal"), object())[1]
+        )
+        fake_pythoncom_a.CoGetInterfaceAndReleaseStream.side_effect = (
+            lambda *_a: (events_a.append("release_stream"), object())[1]
+        )
+
+        def _dispatch_a(_prog_id):
+            dispatch_entered_a.set()
+            dispatch_release_a.wait(timeout=2.0)
+            return _FakeDispatchObj()
+
+        with mock.patch.object(sw_connect.os, "name", "nt"), \
+             mock.patch.object(sw_connect, "_is_default_desktop", return_value=True), \
+             mock.patch.object(sw_connect, "pythoncom", fake_pythoncom_a), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=_dispatch_a):
+            with self.assertRaises(sw_connect.SolidWorksConnectionError):
+                sw_connect._dispatch_with_modal_guard(
+                    "SldWorks.Application", _BlockingTracker(trigger_event=dispatch_entered_a)
+                )
+            dispatch_release_a.set()
+            for t in threading.enumerate():
+                if t.name == "DSH-SolidWorks-DispatchGuard":
+                    t.join(timeout=2.0)
+
+        fake_pythoncom_a.CoMarshalInterThreadInterfaceInStream.assert_not_called()
+        fake_pythoncom_a.CoGetInterfaceAndReleaseStream.assert_not_called()
+        self.assertIn("co_uninit", events_a)
+
+        # 子场景 B：封送在途期间主线程置 abort -> 守护线程必须在 CoUninitialize 前主动释放流
+        marshal_entered_b = threading.Event()
+        marshal_release_b = threading.Event()
+        fake_stream_b = object()
+        events_b = []
+        fake_pythoncom_b = mock.MagicMock()
+        fake_pythoncom_b.IID_IDispatch = fake_iid
+        fake_pythoncom_b.CoInitialize.side_effect = lambda: events_b.append("co_init")
+        fake_pythoncom_b.CoUninitialize.side_effect = lambda: events_b.append("co_uninit")
+
+        def _marshal_b(iid, oleobj):
+            events_b.append("marshal_start")
+            marshal_entered_b.set()
+            marshal_release_b.wait(timeout=2.0)
+            events_b.append("marshal_end")
+            return fake_stream_b
+
+        fake_pythoncom_b.CoMarshalInterThreadInterfaceInStream.side_effect = _marshal_b
+        fake_pythoncom_b.CoGetInterfaceAndReleaseStream.side_effect = (
+            lambda s, iid: (events_b.append(("release_stream", s, iid)), object())[1]
+        )
+
+        with mock.patch.object(sw_connect.os, "name", "nt"), \
+             mock.patch.object(sw_connect, "_is_default_desktop", return_value=True), \
+             mock.patch.object(sw_connect, "pythoncom", fake_pythoncom_b), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", return_value=_FakeDispatchObj()):
+            with self.assertRaises(sw_connect.SolidWorksConnectionError):
+                sw_connect._dispatch_with_modal_guard(
+                    "SldWorks.Application", _BlockingTracker(trigger_event=marshal_entered_b)
+                )
+            marshal_release_b.set()
+            for t in threading.enumerate():
+                if t.name == "DSH-SolidWorks-DispatchGuard":
+                    t.join(timeout=2.0)
+
+        fake_pythoncom_b.CoGetInterfaceAndReleaseStream.assert_called_once_with(fake_stream_b, fake_iid)
+        release_idx = next(i for i, e in enumerate(events_b) if isinstance(e, tuple) and e[0] == "release_stream")
+        uninit_idx = events_b.index("co_uninit")
+        self.assertLess(release_idx, uninit_idx)
+
+        # 子场景 C：流已写入 state["stream"] 后主线程放弃等待 -> 主线程单方释放恰好一次
+        tracker_entered_c = threading.Event()
+        marshal_done_c = threading.Event()
+        fake_stream_c = object()
+        fake_pythoncom_c = mock.MagicMock()
+        fake_pythoncom_c.IID_IDispatch = fake_iid
+        fake_pythoncom_c.CoMarshalInterThreadInterfaceInStream.side_effect = lambda *_a: fake_stream_c
+        fake_pythoncom_c.CoUninitialize.side_effect = lambda: marshal_done_c.set()
+
+        class _WaitAfterEnterTracker:
+            grace_seconds = 0.02
+
+            def check(self, target_pids=None):
+                tracker_entered_c.set()
+                marshal_done_c.wait(timeout=2.0)
+                raise sw_connect.SolidWorksConnectionError(
+                    "SW_BLOCKING_MODAL_DIALOG", "launch", "blocking modal detected"
+                )
+
+        def _dispatch_c(_prog_id):
+            tracker_entered_c.wait(timeout=2.0)
+            return _FakeDispatchObj()
+
+        with mock.patch.object(sw_connect.os, "name", "nt"), \
+             mock.patch.object(sw_connect, "_is_default_desktop", return_value=True), \
+             mock.patch.object(sw_connect, "pythoncom", fake_pythoncom_c), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=_dispatch_c):
+            with self.assertRaises(sw_connect.SolidWorksConnectionError):
+                sw_connect._dispatch_with_modal_guard(
+                    "SldWorks.Application", _WaitAfterEnterTracker()
+                )
+            for t in threading.enumerate():
+                if t.name == "DSH-SolidWorks-DispatchGuard":
+                    t.join(timeout=2.0)
+
+        fake_pythoncom_c.CoGetInterfaceAndReleaseStream.assert_called_once_with(fake_stream_c, fake_iid)
+
+    def test_p1_7_unmarshal_dispatch_failure_reraises_when_raw_obj_is_none(self):
+        import scripts.sw_connect as sw_connect
+
+        fake_stream = object()
+        fake_disp = object()
+        fake_iid = object()
+        fake_pythoncom = mock.MagicMock()
+        fake_pythoncom.IID_IDispatch = fake_iid
+        fake_pythoncom.CoGetInterfaceAndReleaseStream.return_value = fake_disp
+
+        # raw_obj is None 且 Dispatch(disp) 抛错 -> 必须重抛，严禁返回 None
+        with mock.patch.object(sw_connect, "pythoncom", fake_pythoncom), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=RuntimeError("wrap failed")):
+            with self.assertRaisesRegex(RuntimeError, "wrap failed"):
+                sw_connect._unmarshal_or_return_com_object(None, fake_stream)
+
+        # raw_obj is None 且 CoGetInterfaceAndReleaseStream 本身抛错 -> 必须重抛，严禁返回 None
+        fake_pythoncom.CoGetInterfaceAndReleaseStream.side_effect = RuntimeError("unmarshal failed")
+        with mock.patch.object(sw_connect, "pythoncom", fake_pythoncom):
+            with self.assertRaisesRegex(RuntimeError, "unmarshal failed"):
+                sw_connect._unmarshal_or_return_com_object(None, fake_stream)
+
+        # raw_obj 非 None 时保留降级返回 raw_obj 行为
+        fallback_obj = object()
+        fake_pythoncom.CoGetInterfaceAndReleaseStream.side_effect = None
+        fake_pythoncom.CoGetInterfaceAndReleaseStream.return_value = fake_disp
+        with mock.patch.object(sw_connect, "pythoncom", fake_pythoncom), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", side_effect=RuntimeError("wrap failed")):
+            self.assertIs(sw_connect._unmarshal_or_return_com_object(fallback_obj, fake_stream), fallback_obj)
+
+    def test_p1_7_open_desktop_always_calls_close_desktop_normal_and_error(self):
+        import ctypes
+        import types
+        import scripts.sw_connect as sw_connect
+
+        fake_sw = mock.MagicMock()
+        fake_win32con = types.SimpleNamespace(MAXIMUM_ALLOWED=0x02000000)
+
+        for raise_in_set_desktop in (False, True):
+            hdesk = mock.MagicMock()
+            hdesk.__int__ = mock.Mock(return_value=1234)
+            fake_win32service = types.SimpleNamespace(OpenDesktop=mock.MagicMock(return_value=hdesk))
+            fake_user32 = mock.MagicMock()
+            if raise_in_set_desktop:
+                fake_user32.SetThreadDesktop.side_effect = RuntimeError("desktop denied")
+            fake_windll = types.SimpleNamespace(user32=fake_user32)
+
+            with mock.patch.object(sw_connect.os, "name", "nt"), \
+                 mock.patch.object(sw_connect, "_is_default_desktop", return_value=False), \
+                 mock.patch.object(sw_connect, "pythoncom", None), \
+                 mock.patch.dict(sys.modules, {"win32con": fake_win32con, "win32service": fake_win32service}), \
+                 mock.patch.object(ctypes, "windll", fake_windll), \
+                 mock.patch.object(sw_connect.win32com_client, "Dispatch", return_value=fake_sw):
+                res = sw_connect._dispatch_with_modal_guard("SldWorks.Application", None)
+
+            self.assertIs(res, fake_sw)
+            fake_win32service.OpenDesktop.assert_called_once()
+            fake_user32.SetThreadDesktop.assert_called_once_with(1234)
+            hdesk.CloseDesktop.assert_called_once()
+
+        # 裸整数句柄场景（无 PyHDESK.CloseDesktop 方法）：回退至 win32service.CloseDesktop
+        fake_close_fn = mock.MagicMock()
+        fake_win32service_int = types.SimpleNamespace(
+            OpenDesktop=mock.MagicMock(return_value=4321),
+            CloseDesktop=fake_close_fn,
+        )
+        fake_user32_int = mock.MagicMock()
+        fake_user32_int.SetThreadDesktop.side_effect = RuntimeError("boom")
+        with mock.patch.object(sw_connect.os, "name", "nt"), \
+             mock.patch.object(sw_connect, "_is_default_desktop", return_value=False), \
+             mock.patch.object(sw_connect, "pythoncom", None), \
+             mock.patch.dict(sys.modules, {"win32con": fake_win32con, "win32service": fake_win32service_int}), \
+             mock.patch.object(ctypes, "windll", types.SimpleNamespace(user32=fake_user32_int)), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", return_value=fake_sw):
+            res2 = sw_connect._dispatch_with_modal_guard("SldWorks.Application", None)
+
+        self.assertIs(res2, fake_sw)
+        fake_close_fn.assert_called_once_with(4321)
+
+        # 裸整数句柄且 win32service 无 CloseDesktop（真实 pywin32 特性）：回退至 user32.CloseDesktop
+        fake_win32service_no_close = types.SimpleNamespace(OpenDesktop=mock.MagicMock(return_value=5678))
+        fake_dll = mock.MagicMock()
+        fake_user32_fallback = mock.MagicMock()
+        fake_user32_fallback.SetThreadDesktop.side_effect = RuntimeError("boom")
+        with mock.patch.object(sw_connect.os, "name", "nt"), \
+             mock.patch.object(sw_connect, "_is_default_desktop", return_value=False), \
+             mock.patch.object(sw_connect, "pythoncom", None), \
+             mock.patch.dict(sys.modules, {"win32con": fake_win32con, "win32service": fake_win32service_no_close}), \
+             mock.patch.object(ctypes, "windll", types.SimpleNamespace(user32=fake_user32_fallback)), \
+             mock.patch.object(ctypes, "WinDLL", return_value=fake_dll), \
+             mock.patch.object(sw_connect.win32com_client, "Dispatch", return_value=fake_sw):
+            res3 = sw_connect._dispatch_with_modal_guard("SldWorks.Application", None)
+
+        self.assertIs(res3, fake_sw)
+        fake_dll.CloseDesktop.assert_called_once_with(5678)
+
+
 if __name__ == "__main__":
     unittest.main()

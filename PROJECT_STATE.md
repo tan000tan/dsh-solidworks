@@ -10,8 +10,8 @@
 | 基线分支 / Commit | `main` @ `b85308c` (`v0.8.1` 封版基线) |
 | 本地包版本 (`package.json` / `dsh-plugin.json`) | **`0.8.1`（`feat/v0.8.2` 开发中，尚未升版打 Tag）** |
 | 线上 DSH 市场已发布版本 | `v0.7.0` -> `v0.8.0`（PR `#22780` 已提交，待合并） -> `v0.8.1` |
-| 当前微循环 | **v0.8.2 B-0 冷启动模态弹窗快败检测与纯净 0.8.2-dev 重打包** |
-| 门禁状态 | `[v0.8.2 4 道离线门禁 + .venv-dsh-sw 双解释器全绿（20/20 JS 264 断言 + 59/59 Python 507 用例 + doc-check PASS + fault-injection 25/25 PASS，vendor=205）]` |
+| 当前微循环 | **v0.8.2 B-5B-2 清零 B-2 遗留 P1-7（离线全绿 RC，待合规正版环境终验）** |
+| 门禁状态 | `[v0.8.2 5 道离线门禁全绿 RC（20/20 JS 264 断言 + 59/59 Python 510 用例 + doc-check PASS + fault-injection 25/25 PASS + .venv-dsh-sw v082 41/41 PASS，vendor=205，待合规正版环境终验）]` |
 
 ## 1.1 v0.8.0 覆盖升级实机终审（DSH 0.3.0-rc.1，真实运行环境）
 
@@ -159,3 +159,7 @@
   7. **B-0 冷启动模态弹窗 5–10s 快败检测**：
      - `sw_process.py` 新增 64 位安全只读 Win32 探测函数 `detect_blocking_modal_dialogs(target_pids=None)`，精准识别归属 `SLDWORKS.exe`/子进程（如 `swlmwiz.exe`）的 `#32770` 带标题模态框与明确阻断关键词对话框，并基于 `IsWindowVisible`、`IsWindowEnabled`、`WS_CAPTION` 与 `Afx:` 主框架类排斥规则严防误杀启动 Splash 画面与常规应用窗口；
      - `sw_connect.py` 新增 `_BlockingModalTracker` 与 `_dispatch_with_modal_guard`，在冷启动 `Dispatch`、已有实例附着轮询与 `_wait_until_ready` 中持续监测阻塞弹窗，连续超过阈值（默认 `modal_fast_fail_grace_s=6.0`，支持参数与 `DSH_SW_MODAL_FAST_FAIL_GRACE_S` 覆盖）即快败抛出 `SolidWorksConnectionError("SW_BLOCKING_MODAL_DIALOG", "launch", ..., diagnostics=...)`（不误杀弹窗进程、彻底告别 140s 盲等），并在 `server.py:_tool_error` 中以 `status="blocked"` 输出完整诊断载荷。
+  8. **B-5B-2 清零 B-2 遗留 P1-7（离线全绿 RC，待合规正版环境终验）**：
+     - `sw_connect.py` 新增 `_release_marshal_stream` 与 `_close_desktop_handle`：用 `threading.Lock()` 保护 `state["aborted"]` 与 `state["stream"]` 读写交接（主线程放弃等待时在持锁下置 `aborted=True` 并单方接管释放已封送流；守护线程 `Dispatch` 完成后先持锁核验 `aborted` 跳过封送，若封送在途被放弃则在 `CoUninitialize()` 前主动调用 `CoGetInterfaceAndReleaseStream` 消费释放 `IStream`），彻底消除 TOCTOU 竞态与悬空 COM stub 泄漏；
+     - `_unmarshal_or_return_com_object` 仅在 `raw_obj is not None` 时降级返回 `raw_obj`，`raw_obj is None` 且反封送/包装失败时明确重抛异常绝不吞错返回 `None`；
+     - `_dispatch_with_modal_guard` 对 `OpenDesktop` 返回的 `hdesk` 严格包裹 `try / finally` 调用 `CloseDesktop`（优先 `PyHDESK.CloseDesktop()`，兼容 `win32service.CloseDesktop` 与 64 位安全 `user32.CloseDesktop`）。
