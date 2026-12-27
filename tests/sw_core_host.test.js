@@ -567,7 +567,7 @@ test('9. Adversarial [P1-6]: start() failure immediately cleans up spawned child
   const clientA = new SwCoreHostClient({
     exePath: state.primaryExePath,
     pipeName: `dsh_sw_fail_conn_${process.pid}_${randomBytes(4).toString('hex')}`,
-    readyTimeoutMs: 300,
+    readyTimeoutMs: 2000,
   });
   Object.defineProperty(clientA, 'pipePath', {
     get() {

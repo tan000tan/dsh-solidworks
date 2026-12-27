@@ -439,6 +439,7 @@ def _compose_and_compress(
             }
         )
         chosen_raw = raw
+        under_limit = len(raw) <= max_bytes
         chosen_meta = {
             "canvas_size": [canvas_w, canvas_h],
             "tile_size": [tile_w, tile_h],
@@ -446,10 +447,11 @@ def _compose_and_compress(
             "png_bytes": len(raw),
             "png_kb": round(len(raw) / 1024.0, 2),
             "max_bytes": int(max_bytes),
-            "under_max_bytes": len(raw) <= max_bytes,
+            "under_max_bytes": under_limit,
+            "warnings": [] if under_limit else ["MAX_BYTES_EXCEEDED"],
             "attempts": attempts,
         }
-        if len(raw) <= max_bytes:
+        if under_limit:
             break
 
     chosen_meta["compose_and_compress_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -726,6 +728,7 @@ def render_som_collage(
             "edge_tag": round(wcag_contrast_ratio(EDGE_BG_RGB, EDGE_FG_RGB), 2),
         },
         "compression": comp_meta,
+        "warnings": list(comp_meta.get("warnings") or []),
         "mappings": all_mappings,
         "output_path": saved_path,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),

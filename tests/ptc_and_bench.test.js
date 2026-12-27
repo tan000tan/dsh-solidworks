@@ -13,6 +13,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  PTC_15_MAP,
   PTC_15_NAMES,
   PTC_15_PRIMITIVES,
   PTC_RISK_LEVELS,
@@ -30,6 +31,7 @@ import {
   summarizeShadowReport,
 } from '../lib/shadow_diff.js';
 import { SwCoreHostClient } from '../lib/sw_core_host_client.js';
+import { runLiveBench, validateSuiteSchema } from '../bench/runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -382,4 +384,149 @@ test('7. bench/runner.mjs --mode=offline-validate validates 50 cases, passes all
   // 确认没有任何 live_solidworks 题被虚标为 PASS
   const fakePassLive = report.results.filter((r) => r.execution_mode === 'live_solidworks' && r.status !== 'PENDING_LIVE_SW');
   assert.deepEqual(fakePassLive, [], 'live_solidworks cases must strictly report PENDING_LIVE_SW');
+});
+
+test('8. B-5B-1 adversarial regressions: proto-key block, delete_owned gate, shadow_diff NaN/zero-normal DRIFT, dynamic pending_live_sw=34', async () => {
+  // 8a. [P0] PTC_15_MAP 无原型对象 + 所有原型键拒绝（UNKNOWN_PTC_PRIMITIVE）
+  assert.equal(Object.getPrototypeOf(PTC_15_MAP), null, 'PTC_15_MAP must have null prototype');
+  const protoKeys = ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable'];
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-b5b1-pol-'));
+  try {
+    const fullAutoCfg = {
+      mode: 'full',
+      allowedRoots: [sandbox],
+      sessionCwd: sandbox,
+      autoApproveHighInAllowedRoots: true,
+    };
+
+    for (const k of protoKeys) {
+      assert.equal(Object.hasOwn(PTC_15_MAP, k), false, `PTC_15_MAP must not own prototype key "${k}"`);
+      const res = evaluatePtcPolicy(k, {}, fullAutoCfg);
+      assert.equal(res.allowed, false, `Prototype key "${k}" must be denied`);
+      assert.equal(res.code, 'UNKNOWN_PTC_PRIMITIVE', `Prototype key "${k}" must return UNKNOWN_PTC_PRIMITIVE`);
+    }
+    const nonStrRes = evaluatePtcPolicy(Object.create(null), {}, fullAutoCfg);
+    assert.equal(nonStrRes.allowed, false);
+    assert.equal(nonStrRes.code, 'UNKNOWN_PTC_PRIMITIVE');
+
+    // validateSuiteSchema 也必须拒绝原型键
+    const badSuite = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'bench', 'suite_50.json'), 'utf8'));
+    badSuite.cases[0] = { ...badSuite.cases[0], ptc_primitives_used: ['constructor', '__proto__'] };
+    const badSchema = validateSuiteSchema(badSuite);
+    assert.equal(badSchema.valid, false);
+    assert.ok(badSchema.errors.some((e) => e.includes('constructor')), 'Schema validation must reject "constructor"');
+    assert.ok(badSchema.errors.some((e) => e.includes('__proto__')), 'Schema validation must reject "__proto__"');
+
+    // 8b. [P1-1] sw_modify:delete_owned 在 autoApproveHighInAllowedRoots: true 下强制 CONFIRMATION_REQUIRED
+    const delPathless = evaluatePtcPolicy(
+      'sw_modify',
+      { action: 'delete_owned', feature_name: 'Cut-Extrude1' },
+      fullAutoCfg,
+    );
+    assert.equal(delPathless.allowed, false);
+    assert.equal(delPathless.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(delPathless.risk, PTC_RISK_LEVELS.HIGH);
+
+    const delWithPath = evaluatePtcPolicy(
+      'sw_modify',
+      { action: 'delete_owned', feature_name: 'Cut-Extrude1', output_path: path.join(sandbox, 'part.SLDPRT') },
+      fullAutoCfg,
+    );
+    assert.equal(delWithPath.allowed, false);
+    assert.equal(delWithPath.code, 'CONFIRMATION_REQUIRED');
+
+    const delGranted = evaluatePtcPolicy(
+      'sw_modify',
+      { action: 'delete_owned', feature_name: 'Cut-Extrude1' },
+      { ...fullAutoCfg, approvedGrant: true },
+    );
+    assert.equal(delGranted.allowed, true);
+    assert.equal(delGranted.granted, true);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+
+  // 8c. [P1-2] shadow_diff 对 NaN / Infinity 与 ln && !nn 零法向强制判 DRIFT
+  const validFace = { face_id: 0, surface_type: 'plane', normal: [0, 0, 1] };
+  assert.equal(
+    diffBrepAndEdges({ faces: [validFace], edges: [] }, { faces: [{ ...validFace, normal: [0, 0, 0] }], edges: [] }).status,
+    DIFF_STATUS.DRIFT,
+    'Valid legacy normal vs zero native normal must DRIFT',
+  );
+  assert.equal(
+    diffBrepAndEdges({ faces: [validFace], edges: [] }, { faces: [{ ...validFace, normal: [Number.NaN, 0, 1] }], edges: [] }).status,
+    DIFF_STATUS.DRIFT,
+    'NaN native plane normal must DRIFT',
+  );
+  assert.equal(
+    diffBrepAndEdges(
+      { faces: [], edges: [{ edge_id: 0, is_line: true, direction: [1, 0, 0], mid_point_mm: [0, 0, 0] }] },
+      { faces: [], edges: [{ edge_id: 0, is_line: true, direction: [0, 0, 0], mid_point_mm: [0, 0, 0] }] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'Valid legacy straight direction vs zero native direction must DRIFT',
+  );
+  assert.equal(
+    diffBrepAndEdges(
+      { faces: [], edges: [{ edge_id: 0, mid_point_mm: [Number.NaN, 0, 0] }] },
+      { faces: [], edges: [{ edge_id: 0, mid_point_mm: [0, 0, 0] }] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'NaN edge midpoint must DRIFT',
+  );
+  assert.equal(
+    diffBrepAndEdges(
+      { faces: [], edges: [{ edge_id: 0, mid_point_mm: [0, 0, 0] }] },
+      { faces: [], edges: [{ edge_id: 0, mid_point_mm: [Number.POSITIVE_INFINITY, 0, 0] }] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'Infinity edge midpoint must DRIFT',
+  );
+  assert.equal(
+    diffBrepAndEdges(
+      { faces: [], edges: [{ edge_id: 0, is_circle: true, diameter_mm: 10 }] },
+      { faces: [], edges: [{ edge_id: 0, is_circle: true, diameter_mm: Number.NaN }] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'NaN circle diameter must DRIFT',
+  );
+  assert.equal(
+    diffGeometryMetrics(
+      { status: 'ok', volume_mm3: Number.NaN, bbox_size_mm: [10, 10, 10] },
+      { status: 'pass', metrics: { is_watertight: true, volume_mm3: 1000, bbox_mm: { size: [10, 10, 10] } }, violations: [] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'NaN legacy volume must DRIFT',
+  );
+  assert.equal(
+    diffGeometryMetrics(
+      { status: 'ok', volume_mm3: 1000, bbox_size_mm: [10, 10, 10] },
+      { status: 'pass', metrics: { is_watertight: true, volume_mm3: Number.POSITIVE_INFINITY, bbox_mm: { size: [10, 10, 10] } }, violations: [] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'Infinity oracle volume must DRIFT',
+  );
+  assert.equal(
+    diffGeometryMetrics(
+      { status: 'ok', volume_mm3: 1000, bbox_size_mm: [10, Number.NaN, 10] },
+      { status: 'pass', metrics: { is_watertight: true, volume_mm3: 1000, bbox_mm: { size: [10, 10, 10] } }, violations: [] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'NaN legacy bbox component must DRIFT',
+  );
+  assert.equal(
+    diffGeometryMetrics(
+      { status: 'ok', volume_mm3: 1000, bbox_size_mm: [10, 10, 10] },
+      { status: 'pass', metrics: { is_watertight: true, volume_mm3: 1000, bbox_mm: { size: [10, Number.POSITIVE_INFINITY, 10] } }, violations: [] },
+    ).status,
+    DIFF_STATUS.DRIFT,
+    'Infinity oracle bbox component must DRIFT',
+  );
+
+  // 8d. [P2-5] runLiveBench() 动态统计 suite_50.json 中 live_solidworks 实际题数 === 34
+  const liveRes = await runLiveBench();
+  assert.equal(liveRes.total, 50);
+  assert.equal(liveRes.pending_live_sw, 34, 'runLiveBench must dynamically count 34 live_solidworks cases');
+  assert.match(String(liveRes.reason || ''), /\b34\b/);
+  assert.doesNotMatch(String(liveRes.reason || ''), /\b35\b/);
 });

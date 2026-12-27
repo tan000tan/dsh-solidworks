@@ -55,12 +55,12 @@ def _weld_vertices_and_clean(
     """按微米级容差焊接重复顶点并过滤退化三角形，确保边共享统计准确。"""
     verts = np.asarray(vertices, dtype=np.float64)
     tris = np.asarray(triangles, dtype=np.int64)
+    if verts.size == 0 or tris.size == 0:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
     if verts.ndim != 2 or verts.shape[1] != 3:
         raise ValueError(f"Expected vertices of shape (N, 3), got {verts.shape}")
     if tris.ndim != 2 or tris.shape[1] != 3:
         raise ValueError(f"Expected triangles of shape (T, 3), got {tris.shape}")
-    if len(verts) == 0 or len(tris) == 0:
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
 
     if np.any(tris < 0) or np.any(tris >= len(verts)):
         raise ValueError("Triangle vertex indices out of bounds")
@@ -151,8 +151,14 @@ def load_mesh(
             for b in bodies:
                 v_raw = np.asarray(b.get("vertices_mm", b.get("vertices", [])), dtype=np.float64)
                 t_raw = np.asarray(b.get("triangles", b.get("faces", [])), dtype=np.int64)
-                if len(v_raw) == 0 or len(t_raw) == 0:
+                if v_raw.size == 0 or t_raw.size == 0:
                     continue
+                if v_raw.ndim != 2 or v_raw.shape[1] != 3:
+                    raise ValueError(f"Expected vertices of shape (N, 3), got {v_raw.shape}")
+                if t_raw.ndim != 2 or t_raw.shape[1] != 3:
+                    raise ValueError(f"Expected triangles of shape (T, 3), got {t_raw.shape}")
+                if np.any(t_raw < 0) or np.any(t_raw >= len(v_raw)):
+                    raise ValueError("Triangle vertex indices out of bounds in multi-body payload")
                 all_verts.append(v_raw)
                 all_tris.append(t_raw + offset)
                 offset += len(v_raw)

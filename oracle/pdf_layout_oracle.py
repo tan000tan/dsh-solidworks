@@ -282,9 +282,10 @@ def audit_drawing_pdf(
                             }
                         )
 
-                    # 排除右下角标题栏内的文字
+                    # 排除右下角标题栏内部文字（仅当重叠面积占标注自身面积 >= 85% 时才跳过）
                     inter_tb, _ = _rect_intersection(bbox, detected_tb)
-                    if inter_tb > 0.0:
+                    ann_area = max(0.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+                    if ann_area > 0.0 and (inter_tb / ann_area) >= 0.85:
                         continue
 
                     span_counter += 1

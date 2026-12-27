@@ -114,7 +114,7 @@ export function validateSuiteSchema(suiteObj) {
       errors.push(`${c.id}: missing ptc_primitives_used`);
     } else {
       for (const prim of c.ptc_primitives_used) {
-        if (!PTC_15_MAP[prim]) {
+        if (!Object.hasOwn(PTC_15_MAP, prim)) {
           errors.push(`${c.id}: ptc_primitives_used contains unknown primitive "${prim}"`);
         }
       }
@@ -594,6 +594,11 @@ export async function runOfflineValidate({ oraclePython = null } = {}) {
 }
 
 export async function runLiveBench() {
+  const suite = JSON.parse(fs.readFileSync(SUITE_PATH, 'utf8'));
+  const cases = Array.isArray(suite?.cases) ? suite.cases : [];
+  const totalCases = cases.length;
+  const pendingLiveCount = cases.filter((c) => c?.execution_mode === 'live_solidworks').length;
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bench-live-'));
   let hostClient = null;
   try {
@@ -607,9 +612,9 @@ export async function runLiveBench() {
         mode: 'live',
         status: 'PENDING_LIVE_SW',
         exitCode: 3,
-        reason: 'No running SolidWorks desktop instance detected via zero-COM Win32 probe. Run on a licensed SolidWorks lab machine to execute the 35 live_solidworks cases.',
-        total: 50,
-        pending_live_sw: 35,
+        reason: `No running SolidWorks desktop instance detected via zero-COM Win32 probe. Run on a licensed SolidWorks lab machine to execute the ${pendingLiveCount} live_solidworks cases.`,
+        total: totalCases,
+        pending_live_sw: pendingLiveCount,
       };
     }
     return {
@@ -617,7 +622,8 @@ export async function runLiveBench() {
       status: 'READY_FOR_LIVE_LAB',
       exitCode: 0,
       instances,
-      total: 50,
+      total: totalCases,
+      pending_live_sw: pendingLiveCount,
     };
   } finally {
     if (hostClient) {

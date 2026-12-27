@@ -595,6 +595,8 @@ class TestSomOverlay(unittest.TestCase):
                 self.assertEqual(res["overlap_pairs"], 0, f"{tag} has overlapping labels")
                 self.assertEqual(res["overlap_rate"], 0.0)
                 self.assertTrue(res["compression"]["under_max_bytes"])
+                self.assertEqual(res["compression"]["warnings"], [])
+                self.assertEqual(res["warnings"], [])
                 self.assertLessEqual(res["compression"]["png_bytes"], 262144)
                 self.assertTrue(out_p.is_file())
                 self.assertEqual(out_p.stat().st_size, res["compression"]["png_bytes"])
@@ -753,6 +755,83 @@ class TestOracleCli(unittest.TestCase):
         self.assertFalse(bad_out["ok"])
         self.assertIn("error", bad_out)
         self.assertIn("code", bad_out["error"])
+
+
+class TestB5B1OracleRegressions(unittest.TestCase):
+    def test_p2_1_empty_mesh_returns_safely(self) -> None:
+        m = compute_mesh_metrics({"vertices_mm": [], "triangles": []})
+        self.assertEqual(m["vertex_count"], 0)
+        self.assertEqual(m["triangle_count"], 0)
+        self.assertEqual(m["body_kind"], "open_surface")
+        self.assertFalse(m["is_watertight"])
+        self.assertIn(WARN_OPEN_MESH, m["warnings"])
+
+    def test_p2_2_multibody_negative_or_oob_index_raises_value_error(self) -> None:
+        good_body = {
+            "vertices_mm": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+            "triangles": [[0, 1, 2]],
+        }
+        neg_idx_body = {
+            "vertices_mm": [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 10.0, 10.0]],
+            "triangles": [[-1, 0, 1]],
+        }
+        oob_idx_body = {
+            "vertices_mm": [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 10.0, 10.0]],
+            "triangles": [[0, 1, 3]],
+        }
+        with self.assertRaises(ValueError):
+            compute_mesh_metrics({"bodies": [good_body, neg_idx_body]})
+        with self.assertRaises(ValueError):
+            compute_mesh_metrics({"bodies": [good_body, oob_idx_body]})
+
+    def test_p2_3_som_overlay_warns_when_max_bytes_exceeded(self) -> None:
+        rng = np.random.default_rng(42)
+        noise_arr = rng.integers(0, 256, size=(600, 960, 3), dtype=np.uint8)
+        noise_img = Image.fromarray(noise_arr, mode="RGB")
+        views = [
+            {"image": noise_img, "view_name": f"NOISE_{i}", "view_dir": [0.0, 0.0, 1.0]}
+            for i in range(4)
+        ]
+        res = render_som_collage(views, grid="2x2", max_bytes=16384)
+        self.assertFalse(res["compression"]["under_max_bytes"])
+        self.assertGreater(res["compression"]["png_bytes"], 16384)
+        self.assertIn("MAX_BYTES_EXCEEDED", res["compression"]["warnings"])
+        self.assertIn("MAX_BYTES_EXCEEDED", res["warnings"])
+
+    def test_p2_4_pdf_title_block_edge_graze_not_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = Path(td) / "tb_graze.pdf"
+            w_pt, h_pt = 1190.55, 841.89
+            doc = pymupdf.open()
+            page = doc.new_page(width=w_pt, height=h_pt)
+            border_rect = (28.0, 28.0, w_pt - 28.0, h_pt - 28.0)
+            tb_rect = (w_pt - 360.0, h_pt - 120.0, w_pt - 28.0, h_pt - 28.0)
+
+            s_border = page.new_shape()
+            s_border.draw_rect(pymupdf.Rect(*border_rect))
+            s_border.finish(color=(0, 0, 0), width=1.6)
+            s_border.commit()
+
+            s_tb = page.new_shape()
+            s_tb.draw_rect(pymupdf.Rect(*tb_rect))
+            s_tb.finish(color=(0, 0, 0), width=1.2)
+            s_tb.commit()
+
+            # 完全处于标题栏内部的文字（占比 100% >= 85%）仍应排除
+            page.insert_text((w_pt - 300.0, h_pt - 70.0), "TB_INSIDE_META", fontsize=10, fontname="helv")
+            # 边缘轻微压盖标题栏左侧的真实尺寸（绝大部分面积位于标题栏外，占比 < 85%）必须进入冲突审查
+            page.insert_text((tb_rect[0] - 85.0, tb_rect[1] + 25.0), "EDGE_GRAZE 42.0", fontsize=10, fontname="helv")
+            page.insert_text((tb_rect[0] - 82.0, tb_rect[1] + 27.0), "COLLIDE_DIM 18.0", fontsize=10, fontname="helv")
+
+            doc.save(str(pdf_path))
+            doc.close()
+
+            audit = audit_drawing_pdf(pdf_path, title_block_rect=tb_rect, border_rect=border_rect)
+            ann_texts = {a["text"] for a in audit["annotations"]}
+            self.assertNotIn("TB_INSIDE_META", ann_texts)
+            self.assertIn("EDGE_GRAZE 42.0", ann_texts)
+            dim_pairs = {tuple(d["pair"]) for d in audit["defects"]["dim_dim_overlap"]}
+            self.assertIn(tuple(sorted(["EDGE_GRAZE 42.0", "COLLIDE_DIM 18.0"])), dim_pairs)
 
 
 if __name__ == "__main__":
