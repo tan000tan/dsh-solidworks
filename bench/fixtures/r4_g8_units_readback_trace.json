@@ -1,0 +1,99 @@
+{
+  "fixture_id": "r4_g8_units_readback_trace",
+  "metadata": {
+    "source_suite": "R4-HELL (SolidWorks 2026 SP4.1)",
+    "source_version": "v0.8.2-dev (HEAD 173ddd3)",
+    "extracted_seqs": [
+      84,
+      85,
+      86
+    ],
+    "sanitization": "All local drive letters, host paths, and user identifiers stripped and replaced with <WORKSPACE>/r4_replay."
+  },
+  "baseline_read": {
+    "status": "ok",
+    "units_before": {
+      "linear_unit_enum": 0,
+      "angular_unit_enum": 0,
+      "decimals": 0,
+      "linear_unit": "mm",
+      "angular_unit": "deg"
+    }
+  },
+  "legacy_write_attempts": [
+    {
+      "seq": 85,
+      "status": "ok",
+      "requested": {
+        "linear_unit": "in",
+        "angular_unit": "rad",
+        "decimals": 3
+      },
+      "units_before": {
+        "linear_unit_enum": 0,
+        "angular_unit_enum": 0,
+        "decimals": 0,
+        "linear_unit": "mm",
+        "angular_unit": "deg"
+      },
+      "changes_applied": [
+        "linear_unit -> in",
+        "angular_unit -> rad",
+        "decimals -> 3"
+      ],
+      "units_after": {
+        "linear_unit_enum": 0,
+        "angular_unit_enum": 0,
+        "decimals": 0,
+        "linear_unit": "mm",
+        "angular_unit": "deg"
+      }
+    },
+    {
+      "seq": 86,
+      "status": "ok",
+      "requested": {
+        "linear_unit": "m",
+        "angular_unit": "rad",
+        "decimals": 4
+      },
+      "units_before": {
+        "linear_unit_enum": 0,
+        "angular_unit_enum": 0,
+        "decimals": 0,
+        "linear_unit": "mm",
+        "angular_unit": "deg"
+      },
+      "changes_applied": [
+        "linear_unit -> m",
+        "angular_unit -> rad",
+        "decimals -> 4"
+      ],
+      "units_after": {
+        "linear_unit_enum": 0,
+        "angular_unit_enum": 0,
+        "decimals": 0,
+        "linear_unit": "mm",
+        "angular_unit": "deg"
+      }
+    }
+  ],
+  "native_expected_readback": {
+    "ok": true,
+    "has_write": true,
+    "requested": {
+      "linear_unit": "in",
+      "angular_unit": "rad",
+      "decimals": 3
+    },
+    "after": {
+      "unit_system_enum": 4,
+      "linear_unit_enum": 3,
+      "linear_unit": "in",
+      "angular_unit_enum": 3,
+      "angular_unit": "rad",
+      "decimals": 3
+    },
+    "mismatches": []
+  }
+}

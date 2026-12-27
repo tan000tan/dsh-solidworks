@@ -59,6 +59,8 @@
     "!**/*.pyc",
     "!native/**/bin/**",
     "!native/**/obj/**",
+    "!bench/**",
+    "!scripts/run-shadow-diff.mjs",
     "!**/*.exe",
     "!**/*.pdb",
     "docs",

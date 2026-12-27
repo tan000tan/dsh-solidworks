@@ -55,3 +55,7 @@ native/SwCoreHost/obj/
 *.exe
 *.pdb
 
+# Benchmark suite, R4 replay fixtures & dev shadow-diff runner (never pack into npm tarball)
+bench/
+scripts/run-shadow-diff.mjs
+

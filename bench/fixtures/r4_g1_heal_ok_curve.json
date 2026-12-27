@@ -1,0 +1,58 @@
+{
+  "fixture_id": "r4_g1_heal_ok_curve",
+  "metadata": {
+    "source_suite": "R4-HELL (SolidWorks 2026 SP4.1)",
+    "source_version": "v0.8.2-dev (HEAD 173ddd3)",
+    "extracted_seqs": [
+      47
+    ],
+    "sanitization": "All local drive letters, host paths, and user identifiers stripped and replaced with <WORKSPACE>/r4_replay."
+  },
+  "status": "healed",
+  "rounds_count": 2,
+  "final_volume_mm3": 201511.000326,
+  "locked_primary_dimensions_mm": {
+    "width_mm": 90,
+    "height_mm": 70,
+    "depth_mm": 32
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "ok": false,
+      "geom_ok": false,
+      "volume_mm3": 201352.778684,
+      "fillet_radius_mm": 3,
+      "base_depth_mm": 32,
+      "bbox_size_mm": [
+        90,
+        70,
+        32
+      ],
+      "failed_assertions": [
+        {
+          "code": "VOLUME_BELOW_MIN",
+          "message": "零件体积 201352.7787 mm³ 低于最小要求 201500.0000 mm³",
+          "expected": 201500,
+          "actual": 201352.778684
+        }
+      ],
+      "adjustment_applied": true
+    },
+    {
+      "round": 2,
+      "ok": true,
+      "geom_ok": true,
+      "volume_mm3": 201511.000326,
+      "fillet_radius_mm": 1.8,
+      "base_depth_mm": 32,
+      "bbox_size_mm": [
+        90,
+        70,
+        32
+      ],
+      "failed_assertions": [],
+      "adjustment_applied": false
+    }
+  ]
+}

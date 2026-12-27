@@ -72,7 +72,7 @@ Python 套件（`scripts/run_all_python_tests.py`）：**59 个套件、507 个 
 工具注册表完整性（`tests/tool_registry_integrity_test.py`，装饰器绑错函数就会失败）、v0.3.3 缺陷回归守卫（`tests/v033_remediation_test.py`）以及
 fake-COM 层。这里通过只意味着 *Python 代码按规格对假对象工作*，不构成对 SolidWorks 的证据。
 
-独立离线原生宿主契约套件（与上述 20 套件 `npm run test:all` Python MCP 基线解耦）：`tests/sw_core_host.test.js`（`node tests/sw_core_host.test.js`）在不启动 SolidWorks 的前提下，验证 `.NET Framework 4.8` NoPIA/IDispatch 零 PIA 外部引用直编、空目录隔离 `--self-check`、持久 ACL 管道 100 次 `ping` 延迟、JSON-RPC 错误恢复、父进程死亡防孤儿自动退出及优雅清理。
+独立离线原生宿主契约套件（与上述 20 套件 `npm run test:all` Python MCP 基线解耦）：`tests/sw_core_host.test.js`（`node tests/sw_core_host.test.js`）在不启动 SolidWorks 的前提下，验证 `.NET Framework 4.8` NoPIA/IDispatch 零 PIA 外部引用直编、空目录隔离 `--self-check`、持久 ACL 管道 100 次 `ping` 延迟、JSON-RPC 错误恢复、父进程死亡防孤儿自动退出及优雅清理；`tests/ptc_and_bench.test.js`（`node tests/ptc_and_bench.test.js`）则离线验证 `ptc_15` 互斥 TypeScript SDK 表面、零削弱策略守卫矩阵、脱敏 R4 夹具影子差分对账及 50 题基准场离线校验器。
 
 仅 Mock 覆盖的部分如实标注：`tests/_fake_sw_com.py` 实现了离线套件所需的那部分 COM 表面。
 任何依赖真实 API 的行为只会出现在 §4 或 §5，绝不会出现在这张表里。

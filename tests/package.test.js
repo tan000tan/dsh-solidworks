@@ -232,10 +232,11 @@ test('shipped files (docs, provenance, tests) do not leak build machine paths', 
   const lib = walk('lib');
   const bin = walk('bin');
   const oracle = has('oracle') ? walk('oracle').filter((rel) => !rel.includes('__pycache__') && !rel.endsWith('.pyc')) : [];
+  const bench = has('bench') ? walk('bench').filter((rel) => !rel.includes('__pycache__') && !rel.endsWith('.pyc')) : [];
   const vendor = walk('vendor');
   const native = walk('native').filter((rel) => !/(^|\/)(bin|obj)(\/|$)/i.test(rel));
 
-  const targets = [...roots, ...docs, ...tests, ...scripts, ...lib, ...bin, ...oracle, ...vendor, ...native];
+  const targets = [...roots, ...docs, ...tests, ...scripts, ...lib, ...bin, ...oracle, ...bench, ...vendor, ...native];
   assert.ok(targets.length >= 20, `expected target files, found ${targets.length}`);
 
   for (const rel of targets) {
@@ -334,4 +335,6 @@ test('P0-01: npm pack excludes docs/plans/ via package.json files and .npmignore
   assert.ok(packedPaths.length > 0, 'npm pack manifest must list packed files');
   const leakedPlans = packedPaths.filter((p) => p === 'docs/plans' || p.startsWith('docs/plans/') || p.includes('/docs/plans/'));
   assert.deepEqual(leakedPlans, [], `docs/plans/ must never leak into npm pack: ${leakedPlans.join(', ')}`);
+  const leakedBench = packedPaths.filter((p) => p === 'bench' || p.startsWith('bench/') || p === 'scripts/run-shadow-diff.mjs');
+  assert.deepEqual(leakedBench, [], `bench/ and run-shadow-diff.mjs must never leak into npm pack: ${leakedBench.join(', ')}`);
 });

@@ -1,0 +1,35 @@
+{
+  "fixture_id": "r4_g3_equation_noop_trace",
+  "metadata": {
+    "source_suite": "R4-HELL (SolidWorks 2026 SP4.1)",
+    "source_version": "v0.8.2-dev (HEAD 173ddd3)",
+    "extracted_seqs": [
+      72,
+      73,
+      77,
+      78
+    ],
+    "sanitization": "All local drive letters, host paths, and user identifiers stripped and replaced with <WORKSPACE>/r4_replay."
+  },
+  "equation_locked_noop": {
+    "dimension": "D1@Boss_Base_32mm@g3_param_family.Part",
+    "status": "success",
+    "rebuild_success": true,
+    "requested_mm": 16,
+    "before_mm": 32,
+    "after_mm": 32,
+    "volume_after_mm3": 200427.829869,
+    "note": "Legacy modify_dimension_safe claimed status=success while equation forced value from 16.0 mm back to 32.0 mm on rebuild."
+  },
+  "unlocked_rebuild_failure_rollback": {
+    "status": "error",
+    "error_type": "DimensionUpdateError",
+    "volume_restored_mm3": 199749.245855,
+    "surface_area_restored_mm2": 24241.110463
+  },
+  "native_readback_expectation": {
+    "status": "error",
+    "code": "EQUATION_LOCKED_DIMENSION_NOOP",
+    "require_post_rebuild_readback_match": true
+  }
+}
