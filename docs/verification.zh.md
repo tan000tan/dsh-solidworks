@@ -8,7 +8,7 @@
 `RISK_TABLE` 断言，因此这一页不会和代码脱节。
 
 - 验证日期：2026-12-13（v0.8.0 D4 旗舰 L4 与离线回归；v0.3.2 全量 L4 基线采集于 2026-11-18）
-- 插件版本：0.8.0（`package.json`，分支 `feat/v0.8.0` → `main`）
+- 插件版本：0.8.2（`package.json`，分支 `feat/v0.8.2`；代码复核与离线门禁已通过；SolidWorks 2026 实机验收待合规正版环境补跑；下文历史 L4 实机记录沿用自 v0.8.0 / v0.3.2）
 - 平台：Windows 11 x64，Node.js v24.21.0，兼容 DSH >=0.1.7-rc.2 / 0.3.0-rc.1
 - 本轮使用的 Python：本机 64 位 Python 3.12（`mcp`、`pywin32`、`pydantic`、`jsonschema`、`Pillow`）；v0.3.2 基线使用 DSH 自带运行时 3.12.14
 - SolidWorks：2026 SP04.1，COM 版本 34.4.1
