@@ -28,7 +28,7 @@ Risk levels come from `lib/policy.js` (`RISK_TABLE`): 26 read, 35 write, 28 high
 read tools need `read-only` or above, write tools need `standard` or above, high-risk tools need `full` and a per-call approval by the
 DSH host UI. Under the default `read-only` mode only the 26 read tools are published to the model at all.
 
-Automated-test coverage: 26 have functional test references, 19 only appear in policy/host-layer tests, 25 have no reference at all (counts from the 70-tool historical baseline; the remaining 19 tools added up to 89 have not yet been retabulated here). A functional reference means
+Automated-test coverage: 26 have functional test references, 19 only appear in policy/host-layer tests, 25 have no reference at all (counts from the 70-tool historical baseline; the remaining 19 entries added up to 89 have not yet been retabulated here). A functional reference means
 the test file names the tool; it does not mean the test asserts real SolidWorks behaviour.
 
 ### Document management (4)
