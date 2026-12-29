@@ -549,12 +549,13 @@ def _guarded_mcp_tool(*t_args, **t_kwargs):
             finally:
                 fn.__annotations__ = orig_fn_ann
 
+        tool_name = str(t_kwargs.get("name") or getattr(fn, "__name__", "") or "")
         if inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def _async_direct(*f_args, **f_kwargs):
                 try:
-                    validate_nested_tool_paths(f_args)
-                    validate_nested_tool_paths(f_kwargs)
+                    validate_nested_tool_paths(f_args, tool_name=tool_name)
+                    validate_nested_tool_paths(f_kwargs, tool_name=tool_name)
                 except PermissionError as exc:
                     return _tool_error(exc, _extract_fmt(f_args, f_kwargs))
                 return await fn(*f_args, **f_kwargs)
@@ -570,8 +571,8 @@ def _guarded_mcp_tool(*t_args, **t_kwargs):
         @functools.wraps(fn)
         def _sync_direct(*f_args, **f_kwargs):
             try:
-                validate_nested_tool_paths(f_args)
-                validate_nested_tool_paths(f_kwargs)
+                validate_nested_tool_paths(f_args, tool_name=tool_name)
+                validate_nested_tool_paths(f_kwargs, tool_name=tool_name)
             except PermissionError as exc:
                 return _tool_error(exc, _extract_fmt(f_args, f_kwargs))
             return fn(*f_args, **f_kwargs)
@@ -609,27 +610,33 @@ DEFAULT_LOCK_WAIT_TIMEOUT_SECONDS = max(1.0, min(300.0, _env_lock_wait))
 
 
 
-# swUserPreferenceIntegerValue_e：文档单位相关偏好项。
+# swUserPreferenceIntegerValue_e：文档单位相关偏好项（按 SolidWorks.Interop.swconst.dll 反射值校准）。
 
-SW_UNITS_LINEAR_PREF = 46
+SW_UNIT_SYSTEM_PREF = 263            # swUnitSystem
 
-SW_UNITS_ANGULAR_PREF = 47
+SW_UNIT_SYSTEM_CUSTOM = 4            # swUnitSystem_Custom
 
-SW_UNITS_DECIMALS_PREF = 48
+SW_UNITS_LINEAR_PREF = 47            # swUnitsLinear
+
+SW_UNITS_LINEAR_DECIMALS_PREF = 49   # swUnitsLinearDecimalPlaces
+
+SW_UNITS_DECIMALS_PREF = SW_UNITS_LINEAR_DECIMALS_PREF
+
+SW_UNITS_ANGULAR_PREF = 51           # swUnitsAngular
 
 
 
-# swLengthUnit_e / swAngleUnit_e 枚举值。
+# swLengthUnit_e / swAngleUnit_e 枚举值（按 SolidWorks.Interop.swconst.dll 反射值校准）。
 
 _LINEAR_UNIT_ENUM = {
 
-    "mm": 0, "cm": 1, "m": 2, "in": 3, "ft": 4, "in_micro": 5, "mil": 6,
+    "mm": 0, "cm": 1, "m": 2, "in": 3, "ft": 4, "mil": 9, "in_micro": 10,
 
 }
 
 _LINEAR_UNIT_BY_ENUM = {value: key for key, value in _LINEAR_UNIT_ENUM.items()}
 
-_ANGULAR_UNIT_ENUM = {"deg": 0, "rad": 1}
+_ANGULAR_UNIT_ENUM = {"deg": 0, "rad": 3}
 
 _ANGULAR_UNIT_BY_ENUM = {value: key for key, value in _ANGULAR_UNIT_ENUM.items()}
 
@@ -2360,6 +2367,18 @@ class SolidWorksReviewInput(BaseInput):
 
     basename: str = Field(default="mcp_review", min_length=1, max_length=80, description="Output filename prefix.")
 
+    return_image_preview: bool = Field(
+        default=False,
+        description="Whether to stitch up to 4 view BMPs into a <=256 KB 2x2 PNG grid and return it as an MCP image block.",
+    )
+
+    max_preview_bytes: int = Field(
+        default=262144,
+        ge=32768,
+        le=262144,
+        description="Maximum byte size for the inline 2x2 PNG preview (32768..262144, default 262144).",
+    )
+
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -3046,9 +3065,9 @@ def _active_part_required(doc_path: Optional[str] = None, title: Optional[str] =
 
 def _model_summary(model) -> Dict[str, Any]:
 
-    """Return a compact active document summary."""
+    """Return a compact active document summary (including non-intrusive coordinate_system and unit_system)."""
 
-    return {
+    summary: Dict[str, Any] = {
 
         "title": get_com_member(model, "GetTitle"),
 
@@ -3057,6 +3076,22 @@ def _model_summary(model) -> Dict[str, Any]:
         "type": get_com_member(model, "GetType"),
 
     }
+    try:
+        try:
+            from scripts.sw_connect import _detect_coordinate_system, inspect_document_unit_system
+        except ImportError:
+            from sw_connect import _detect_coordinate_system, inspect_document_unit_system
+        coord_info = _detect_coordinate_system(model)
+        unit_info = inspect_document_unit_system(model)
+        summary["coordinate_system"] = coord_info.get("coordinate_system", "unknown")
+        summary["up_axis"] = coord_info.get("up_axis")
+        summary["unit_system"] = unit_info.get("unit_system", "unknown")
+        if unit_info.get("linear_unit") is not None:
+            summary["linear_unit"] = unit_info["linear_unit"]
+    except Exception:
+        summary["coordinate_system"] = "unknown"
+        summary["unit_system"] = "unknown"
+    return summary
 
 
 
@@ -3180,7 +3215,11 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
 
             payload["file_load_warnings"] = exc.warnings
 
-        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL"}:
+        diagnostics = getattr(exc, "diagnostics", None)
+        if isinstance(diagnostics, dict) and diagnostics:
+            payload["diagnostics"] = diagnostics
+
+        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_BLOCKING_MODAL_DIALOG"}:
 
             payload["status"] = "blocked"
 
@@ -3193,6 +3232,7 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
 _CONNECTION_PRECHECK_ERROR_CODES = frozenset({
     "SW_LAUNCH_PROHIBITED",
     "SW_LAUNCH_FAILED",
+    "SW_BLOCKING_MODAL_DIALOG",
     "SW_INSTANCE_NOT_READY",
     "SW_PROCESS_STATE_UNAVAILABLE",
     "SW_TARGET_PID_MISMATCH",
@@ -4795,6 +4835,21 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
 
     """Execute a Feature Graph IR DAG in live SolidWorks."""
 
+    if params.verification_spec is not None:
+        from scripts.sw_self_heal import validate_verification_spec
+        pre_spec = validate_verification_spec(params.verification_spec)
+        if not pre_spec.get("passed"):
+            return _result(
+                {
+                    "status": "verification_failed",
+                    "spec_verification": pre_spec,
+                    "error_codes": pre_spec["error_codes"],
+                    "failures": pre_spec["failures"],
+                    "pre_com_rejected": True,
+                },
+                params.response_format,
+            )
+
     def _resolve_safe_review_dir() -> str:
         from scripts.sw_connect import validate_path_against_allowed_roots
 
@@ -4968,7 +5023,19 @@ def solidworks_execute_feature_graph(params: FeatureGraphExecuteInput) -> str:
                         out["visual_review"] = {"status": "error", "error": str(rev_err)}
             return out
         finally:
-            if params.close_on_finish and keep_open_for_post and isinstance(out, dict):
+            should_close_post = bool(params.close_on_finish and keep_open_for_post)
+            should_reclaim_failed_draft = bool(
+                isinstance(out, dict)
+                and out.get("status") == "verification_failed"
+                and out.get("saved_file_path") is None
+            )
+            already_closed = bool(
+                isinstance(out, dict)
+                and isinstance(out.get("diagnostics"), dict)
+                and isinstance(out["diagnostics"].get("close_verified"), dict)
+                and out["diagnostics"]["close_verified"].get("closed")
+            )
+            if (should_close_post or should_reclaim_failed_draft) and isinstance(out, dict) and not already_closed:
                 created_doc_info = out.get("created_document") or {}
                 if bool(created_doc_info.get("is_newly_created")) and not bool(out.get("rollback_occurred")):
                     target_model = getattr(executor, "last_model_doc", None)
@@ -5069,7 +5136,13 @@ def solidworks_new_document(params: SolidWorksNewDocumentInput) -> str:
 
         model = new_document(sw, params.doc_type.value, template_path=params.template_path)
 
-        return {"status": "ok", "document": _model_summary(model)}
+        doc_summary = _model_summary(model)
+        return {
+            "status": "ok",
+            "document": doc_summary,
+            "coordinate_system": doc_summary.get("coordinate_system", "unknown"),
+            "unit_system": doc_summary.get("unit_system", "unknown"),
+        }
 
 
 
@@ -5603,7 +5676,7 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
 
                 if descriptor.get("convexity") is None:
 
-                    descriptor["convexity"] = describe_convexity(descriptor.get("edge"))
+                    descriptor["convexity"] = describe_convexity(descriptor.get("edge"), model=model)
 
 
 
@@ -6429,31 +6502,109 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
     def op():
 
-        sw, model = _active_model_required()
+        _sw, model = _active_model_required()
 
         changes = []
+
+        write_failures = []
 
 
 
         def read_pref(preference):
 
+            ext = get_com_member(model, "Extension", default=None)
+
+            if ext is not None:
+
+                try:
+
+                    val = get_com_member(ext, "GetUserPreferenceInteger", preference, 0)
+
+                    if isinstance(val, int) and not isinstance(val, bool):
+
+                        return val
+
+                except Exception:
+
+                    pass
+
             try:
 
-                return sw.GetUserPreferenceIntegerValue(preference)
+                val = get_com_member(model, "GetUserPreferenceIntegerValue", preference)
+
+                if isinstance(val, int) and not isinstance(val, bool):
+
+                    return val
+
+            except AttributeError:
+
+                return "<unreadable: GetUserPreferenceInteger unavailable>"
 
             except Exception as exc:
 
                 return f"<unreadable: {exc}>"
 
+            return "<unreadable: GetUserPreferenceInteger unavailable>"
+
+
+
+        def write_pref(preference, value, field_name):
+
+            ext = get_com_member(model, "Extension", default=None)
+
+            ok = None
+
+            wrote_via_ext = False
+
+            if ext is not None:
+
+                try:
+
+                    ok = get_com_member(ext, "SetUserPreferenceInteger", preference, 0, int(value))
+
+                    wrote_via_ext = True
+
+                except AttributeError:
+
+                    wrote_via_ext = False
+
+            if not wrote_via_ext:
+
+                try:
+
+                    ok = get_com_member(model, "SetUserPreferenceIntegerValue", preference, int(value))
+
+                except AttributeError:
+
+                    raise RuntimeError("Document Extension.SetUserPreferenceInteger unavailable")
+
+            if ok is False:
+
+                write_failures.append({
+
+                    "field": field_name,
+
+                    "preference": preference,
+
+                    "requested_value": int(value),
+
+                    "reason": "SetUserPreferenceInteger returned False",
+
+                })
+
+            return ok
+
 
 
         before = {
+
+            "unit_system_enum": read_pref(SW_UNIT_SYSTEM_PREF),
 
             "linear_unit_enum": read_pref(SW_UNITS_LINEAR_PREF),
 
             "angular_unit_enum": read_pref(SW_UNITS_ANGULAR_PREF),
 
-            "decimals": read_pref(SW_UNITS_DECIMALS_PREF),
+            "decimals": read_pref(SW_UNITS_LINEAR_DECIMALS_PREF),
 
         }
 
@@ -6463,29 +6614,51 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
 
 
+        linear_enum = None
+
         if params.linear_unit is not None:
 
-            enum_value = _LINEAR_UNIT_ENUM.get(params.linear_unit)
+            linear_enum = _LINEAR_UNIT_ENUM.get(params.linear_unit)
 
-            if enum_value is None:
+            if linear_enum is None:
 
                 return {"status": "error", "suggestion": f"Unsupported linear_unit {params.linear_unit!r}."}
 
-            sw.SetUserPreferenceIntegerValue(SW_UNITS_LINEAR_PREF, enum_value)
+
+
+        angular_enum = None
+
+        if params.angular_unit is not None:
+
+            angular_enum = _ANGULAR_UNIT_ENUM.get(params.angular_unit)
+
+            if angular_enum is None:
+
+                return {"status": "error", "suggestion": f"Unsupported angular_unit {params.angular_unit!r}."}
+
+
+
+        has_write = (linear_enum is not None) or (angular_enum is not None) or (params.decimals is not None)
+
+        if has_write:
+
+            # 先切换文档为 swUnitSystem_Custom (4)，确保 SolidWorks 不忽略单项线性/角度/小数修改
+
+            write_pref(SW_UNIT_SYSTEM_PREF, SW_UNIT_SYSTEM_CUSTOM, "unit_system")
+
+
+
+        if linear_enum is not None:
+
+            write_pref(SW_UNITS_LINEAR_PREF, linear_enum, "linear_unit")
 
             changes.append(f"linear_unit -> {params.linear_unit}")
 
 
 
-        if params.angular_unit is not None:
+        if angular_enum is not None:
 
-            enum_value = _ANGULAR_UNIT_ENUM.get(params.angular_unit)
-
-            if enum_value is None:
-
-                return {"status": "error", "suggestion": f"Unsupported angular_unit {params.angular_unit!r}."}
-
-            sw.SetUserPreferenceIntegerValue(SW_UNITS_ANGULAR_PREF, enum_value)
+            write_pref(SW_UNITS_ANGULAR_PREF, angular_enum, "angular_unit")
 
             changes.append(f"angular_unit -> {params.angular_unit}")
 
@@ -6493,7 +6666,7 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
         if params.decimals is not None:
 
-            sw.SetUserPreferenceIntegerValue(SW_UNITS_DECIMALS_PREF, int(params.decimals))
+            write_pref(SW_UNITS_LINEAR_DECIMALS_PREF, int(params.decimals), "decimals")
 
             changes.append(f"decimals -> {params.decimals}")
 
@@ -6501,21 +6674,97 @@ def solidworks_document_units(params: SolidWorksUnitsInput = SolidWorksUnitsInpu
 
         after = {}
 
+        mismatches = []
+
         if changes:
 
             after = {
+
+                "unit_system_enum": read_pref(SW_UNIT_SYSTEM_PREF),
 
                 "linear_unit_enum": read_pref(SW_UNITS_LINEAR_PREF),
 
                 "angular_unit_enum": read_pref(SW_UNITS_ANGULAR_PREF),
 
-                "decimals": read_pref(SW_UNITS_DECIMALS_PREF),
+                "decimals": read_pref(SW_UNITS_LINEAR_DECIMALS_PREF),
 
             }
 
             after["linear_unit"] = _LINEAR_UNIT_BY_ENUM.get(after["linear_unit_enum"])
 
             after["angular_unit"] = _ANGULAR_UNIT_BY_ENUM.get(after["angular_unit_enum"])
+
+
+
+            if linear_enum is not None and after["linear_unit_enum"] != linear_enum:
+
+                mismatches.append({
+
+                    "field": "linear_unit",
+
+                    "requested": params.linear_unit,
+
+                    "requested_enum": linear_enum,
+
+                    "actual": after["linear_unit"],
+
+                    "actual_enum": after["linear_unit_enum"],
+
+                })
+
+            if angular_enum is not None and after["angular_unit_enum"] != angular_enum:
+
+                mismatches.append({
+
+                    "field": "angular_unit",
+
+                    "requested": params.angular_unit,
+
+                    "requested_enum": angular_enum,
+
+                    "actual": after["angular_unit"],
+
+                    "actual_enum": after["angular_unit_enum"],
+
+                })
+
+            if params.decimals is not None and after["decimals"] != int(params.decimals):
+
+                mismatches.append({
+
+                    "field": "decimals",
+
+                    "requested": int(params.decimals),
+
+                    "actual": after["decimals"],
+
+                })
+
+
+
+        if write_failures or mismatches:
+
+            return {
+
+                "status": "error",
+
+                "error_code": "UNIT_UPDATE_NOT_APPLIED",
+
+                "message": "Document unit preference write returned False or readback did not match requested target.",
+
+                "units_before": before,
+
+                "changes_applied": changes,
+
+                "units_after": after or None,
+
+                "write_failures": write_failures,
+
+                "readback_mismatches": mismatches,
+
+                "document": _model_summary(model),
+
+            }
 
 
 
@@ -7596,6 +7845,36 @@ def solidworks_create_configuration(params: SolidWorksConfigurationCreateInput) 
 
         _sw, model = _active_model_required()
 
+        from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
+
+        active_path = str(get_com_member(model, "GetPathName") or "").strip()
+
+        if not is_document_owned(model, path=active_path or None):
+
+            raise PermissionError(
+
+                "DEF-SEC-01: Active document is not owned by current automation session. Refusing configuration modification."
+
+            )
+
+        if params.save:
+
+            if not active_path:
+
+                raise PermissionError(
+
+                    "DEF-SEC-01: Active document has no saved file path (unsaved draft). Refusing save=True before modifying configuration."
+
+                )
+
+            if not validate_path_against_allowed_roots(active_path):
+
+                raise PermissionError(
+
+                    f"Access denied: active document path '{active_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
+
+                )
+
         result = create_configuration(
 
             model,
@@ -7886,6 +8165,36 @@ def solidworks_set_custom_properties(params: SolidWorksCustomPropertiesInput) ->
 
         _sw, model = _active_model_required()
 
+        from scripts.sw_connect import is_document_owned, validate_path_against_allowed_roots
+
+        active_path = str(get_com_member(model, "GetPathName") or "").strip()
+
+        if not is_document_owned(model, path=active_path or None):
+
+            raise PermissionError(
+
+                "DEF-SEC-01: Active document is not owned by current automation session. Refusing custom properties modification."
+
+            )
+
+        if params.save:
+
+            if not active_path:
+
+                raise PermissionError(
+
+                    "DEF-SEC-01: Active document has no saved file path (unsaved draft). Refusing save=True before modifying custom properties."
+
+                )
+
+            if not validate_path_against_allowed_roots(active_path):
+
+                raise PermissionError(
+
+                    f"Access denied: active document path '{active_path}' is outside allowed roots (DSH_ALLOWED_ROOTS)"
+
+                )
+
         result = set_custom_properties(
 
             model,
@@ -8109,19 +8418,49 @@ def solidworks_pack_and_go_tool(params: SolidWorksPackAndGoInput) -> str:
 
 )
 
-def solidworks_review_active(params: SolidWorksReviewInput) -> str:
+def solidworks_review_active(params: SolidWorksReviewInput):
 
     """Export preview BMPs and a JSON review report for the active SolidWorks document."""
 
-
+    preview_holder: Dict[str, Any] = {"png_bytes": None}
 
     def op():
 
         _sw, model = _active_model_required()
 
-        report, report_path = run_review(model, params.output_dir, basename=params.basename)
+        try:
+            report, report_path = run_review(model, params.output_dir, basename=params.basename, sw=_sw)
+        except TypeError:
+            report, report_path = run_review(model, params.output_dir, basename=params.basename)
 
         evaluation = report.get("evaluation") or {}
+
+        image_preview_meta: Dict[str, Any] = {
+            "requested": bool(params.return_image_preview),
+            "attached": False,
+            "status": "disabled",
+        }
+        if params.return_image_preview:
+            try:
+                try:
+                    from scripts.sw_review import build_preview_grid_png
+                except ImportError:
+                    from sw_review import build_preview_grid_png
+                grid = build_preview_grid_png(
+                    report.get("previews", []),
+                    max_bytes=params.max_preview_bytes,
+                )
+                png_bytes = grid.pop("png_bytes", None)
+                image_preview_meta = grid
+                if grid.get("attached") and isinstance(png_bytes, (bytes, bytearray)) and len(png_bytes) > 0:
+                    preview_holder["png_bytes"] = bytes(png_bytes)
+            except Exception as exc:
+                image_preview_meta = {
+                    "requested": True,
+                    "attached": False,
+                    "status": "skipped_error",
+                    "error": str(exc),
+                }
 
         return {
 
@@ -8135,6 +8474,8 @@ def solidworks_review_active(params: SolidWorksReviewInput) -> str:
 
             "previews": report.get("previews", []),
 
+            "image_preview": image_preview_meta,
+
             "sketch_quality": report.get("sketch_quality"),
 
             "manual_review_required": bool(evaluation.get("manual_review_required")),
@@ -8143,9 +8484,10 @@ def solidworks_review_active(params: SolidWorksReviewInput) -> str:
 
         }
 
-
-
-    return _run_locked(op, params.response_format)
+    text_out = _run_locked(op, params.response_format)
+    if preview_holder["png_bytes"] is not None:
+        return [text_out, _McpImage(data=preview_holder["png_bytes"], format="png")]
+    return text_out
 
 
 
@@ -8306,8 +8648,12 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
                 preview_evidence=preview_evidence,
                 model_evidence=geometry_evidence,
             )
+            pdf_generated = bool(pdf_ok and pdf_path.is_file() and pdf_path.stat().st_size > 0)
+            review_warnings = list(review.get("warnings") or []) if isinstance(review, dict) else []
             payload = {
                 "status": review.get("status", "review_required"),
+                "pdf_generated": pdf_generated,
+                "warnings": review_warnings,
                 "capability": "solidworks-engineering-drawing",
                 "sourceModel": str(source_path),
                 "outputs": {
@@ -9074,7 +9420,9 @@ _register_native_wire_tools(
 
 
 def _install_stdio_protocol_guard() -> None:
-    """Install JSON-RPC framing guard over stdio (fixes BUG-0012, BUG-0013, BUG-0024)."""
+    """Install JSON-RPC framing guard over stdio (fixes BUG-0012, BUG-0013, BUG-0024, v0.8.2 stdout_lock + host.updateAllowedRoots)."""
+    import hashlib
+    import hmac
     import re
     from contextlib import asynccontextmanager
     from io import TextIOWrapper
@@ -9083,10 +9431,16 @@ def _install_stdio_protocol_guard() -> None:
     import mcp.types as _mcp_types
     from mcp.shared.message import SessionMessage
     import mcp.server.stdio as _stdio_mod
+    try:
+        from scripts import path_security as _ps_mod
+    except ImportError:
+        import path_security as _ps_mod
     _fmcp_srv = _fmcp_srv_mod
 
     _SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"}
     _ID_RE = re.compile(r'"id"\s*:\s*(\d+|"[^"]*"|null)')
+    # 启动时将控制通道防伪令牌移出 os.environ 存入私有闭包，避免被工具读出泄露
+    _initial_control_nonce = os.environ.pop("DSH_CONTROL_NONCE", None)
 
     def _extract_id(raw_line: str):
         m = _ID_RE.search(raw_line)
@@ -9102,11 +9456,24 @@ def _install_stdio_protocol_guard() -> None:
         if not stdin:
             stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
         if not stdout:
-            stdout = anyio.wrap_file(TextIOWrapper(_MCP_STDOUT.buffer, encoding="utf-8"))
+            stdout = anyio.wrap_file(
+                TextIOWrapper(_MCP_STDOUT.buffer, encoding="utf-8"),
+                limiter=anyio.CapacityLimiter(1),
+            )
+
+        # 单写者锁：所有 stdout_writer、_send_raw_error 与 host.updateAllowedRoots 响应必须持锁原子 write+flush
+        stdout_lock = anyio.Lock()
+        env_nonce = os.environ.pop("DSH_CONTROL_NONCE", None)
+        active_nonce = env_nonce if (isinstance(env_nonce, str) and env_nonce) else _initial_control_nonce
 
         read_stream_writer, read_stream = anyio.create_memory_object_stream(0)
         write_stream, write_stream_reader = anyio.create_memory_object_stream(0)
         initialized_state = {"done": False}
+
+        async def _write_stdout_line(line: str) -> None:
+            async with stdout_lock:
+                await stdout.write(line + "\n")
+                await stdout.flush()
 
         async def _send_raw_error(req_id, code: int, msg: str):
             err_payload = {
@@ -9114,8 +9481,50 @@ def _install_stdio_protocol_guard() -> None:
                 "id": req_id if req_id is not None else 0,
                 "error": {"code": code, "message": msg},
             }
-            await stdout.write(json.dumps(err_payload) + "\n")
-            await stdout.flush()
+            await _write_stdout_line(json.dumps(err_payload))
+
+        async def _send_raw_result(req_id, result_obj: dict):
+            ok_payload = {
+                "jsonrpc": "2.0",
+                "id": req_id if req_id is not None else 0,
+                "result": result_obj,
+            }
+            await _write_stdout_line(json.dumps(ok_payload))
+
+        async def _handle_update_allowed_roots(req_id, params: Any) -> None:
+            if not isinstance(params, dict):
+                await _send_raw_error(req_id, -32602, "Invalid params: expected object")
+                return
+            provided_nonce = params.get("nonce")
+            if (
+                not active_nonce
+                or not isinstance(provided_nonce, str)
+                or not hmac.compare_digest(provided_nonce, active_nonce)
+            ):
+                await _send_raw_error(req_id, -32003, "Forbidden: invalid control nonce")
+                return
+            raw_roots = params.get("roots")
+            raw_default_cwd = params.get("default_cwd", "")
+            try:
+                updated = _ps_mod.set_runtime_allowed_roots(raw_roots, raw_default_cwd or "")
+            except Exception as exc:
+                await _send_raw_error(req_id, -32602, f"Invalid params: {exc}")
+                return
+            sig_payload = json.dumps(
+                {"roots": updated["roots"], "default_cwd": updated["default_cwd"]},
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            signature = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
+            await _send_raw_result(
+                req_id,
+                {
+                    "ok": True,
+                    "roots_count": len(updated["roots"]),
+                    "default_cwd": updated["default_cwd"],
+                    "signature": signature,
+                },
+            )
 
         async def stdin_reader():
             try:
@@ -9160,6 +9569,11 @@ def _install_stdio_protocol_guard() -> None:
                                 if req_id is not None:
                                     await _send_raw_error(req_id, -32601, "Method not found (invalid NUL byte)")
                                 continue
+                            # 宿主专属热更新控制帧（仅限 stdio，受 DSH_CONTROL_NONCE 鉴权，永不暴露给 FastMCP）
+                            if method == "host.updateAllowedRoots":
+                                if req_id is not None:
+                                    await _handle_update_allowed_roots(req_id, raw_obj.get("params"))
+                                continue
                             if not initialized_state["done"]:
                                 if method == "initialize":
                                     params = raw_obj.get("params")
@@ -9200,8 +9614,7 @@ def _install_stdio_protocol_guard() -> None:
                 async with write_stream_reader:
                     async for session_message in write_stream_reader:
                         json_str = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
-                        await stdout.write(json_str + "\n")
-                        await stdout.flush()
+                        await _write_stdout_line(json_str)
             except anyio.ClosedResourceError:
                 await anyio.lowlevel.checkpoint()
 

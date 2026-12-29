@@ -18,9 +18,13 @@ import hashlib
 
 import json
 
+import math
+
 import os
 
 import queue
+
+import re
 
 import tempfile
 
@@ -82,13 +86,25 @@ pythoncom, win32com_client, VARIANT = import_com_dependencies()
 
 try:
 
-    from .sw_process import solidworks_processes, list_solidworks_instances, is_instance_responding, get_instance_window_title
+    from .sw_process import (
+        solidworks_processes,
+        list_solidworks_instances,
+        is_instance_responding,
+        get_instance_window_title,
+        detect_blocking_modal_dialogs,
+    )
 
     from .sw_job_object import init_orphan_guard, assign_process_to_job
 
 except ImportError:
 
-    from sw_process import solidworks_processes, list_solidworks_instances, is_instance_responding, get_instance_window_title
+    from sw_process import (
+        solidworks_processes,
+        list_solidworks_instances,
+        is_instance_responding,
+        get_instance_window_title,
+        detect_blocking_modal_dialogs,
+    )
 
     try:
 
@@ -452,13 +468,316 @@ class SolidWorksConnectionError(RuntimeError):
 
 
 
-    def __init__(self, code, stage, message):
+    def __init__(self, code, stage, message, diagnostics=None):
 
         self.code = code
 
         self.stage = stage
 
+        self.diagnostics = (
+            dict(diagnostics)
+            if isinstance(diagnostics, dict)
+            else ({} if diagnostics is None else {"detail": diagnostics})
+        )
+
         super().__init__(f"[{code}] {stage}: {message}")
+
+
+DEFAULT_MODAL_FAST_FAIL_GRACE_S = 6.0
+
+
+def _resolve_modal_fast_fail_grace_s(modal_fast_fail_grace_s=None) -> float:
+    """解析冷启动阻塞模态弹窗连续持续快败阈值（秒），支持参数与环境变量覆盖。"""
+    if modal_fast_fail_grace_s is not None:
+        return float(modal_fast_fail_grace_s)
+    for env_name in ("DSH_SW_MODAL_FAST_FAIL_GRACE_S", "SW_MODAL_FAST_FAIL_GRACE_S"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+    return DEFAULT_MODAL_FAST_FAIL_GRACE_S
+
+
+def _build_blocking_modal_error(
+    primary_dialog: dict,
+    *,
+    dialogs: list,
+    waited_seconds: float,
+    persisted_seconds: float,
+    grace_seconds: float,
+) -> SolidWorksConnectionError:
+    title = str(primary_dialog.get("title") or "")
+    class_name = str(primary_dialog.get("class_name") or "")
+    pid = int(primary_dialog.get("pid") or 0)
+    process_name = str(primary_dialog.get("process_name") or "")
+    hwnd = int(primary_dialog.get("hwnd") or 0)
+    reason = str(primary_dialog.get("reason") or "")
+    waited_r = round(max(0.0, float(waited_seconds)), 3)
+    persisted_r = round(max(0.0, float(persisted_seconds)), 3)
+    grace_r = round(max(0.0, float(grace_seconds)), 3)
+    proc_tag = f"{pid} ({process_name})" if process_name else str(pid)
+    message = (
+        f"检测到阻塞性 SolidWorks 模态弹窗，已中止冷启动等待（已等待 {waited_r:.2f}s，"
+        f"弹窗连续存在 {persisted_r:.2f}s >= 阈值 {grace_r:.2f}s）："
+        f"标题={title!r}, 类名={class_name!r}, PID={proc_tag}。"
+        f"请手动在桌面处理该弹窗（产品激活/许可证确认/警告）后重试。"
+    )
+    diagnostics = {
+        "title": title,
+        "class_name": class_name,
+        "pid": pid,
+        "process_name": process_name,
+        "hwnd": hwnd,
+        "reason": reason,
+        "waited_seconds": waited_r,
+        "persisted_seconds": persisted_r,
+        "grace_seconds": grace_r,
+        "dialog": dict(primary_dialog),
+        "dialogs": [dict(d) for d in dialogs if isinstance(d, dict)],
+        "action_required": "请手动在桌面关闭或完成该 SolidWorks 模态弹窗后重试连接。",
+    }
+    return SolidWorksConnectionError("SW_BLOCKING_MODAL_DIALOG", "launch", message, diagnostics=diagnostics)
+
+
+class _BlockingModalTracker:
+    """追踪冷启动与 COM 就绪等待期间同一阻塞模态弹窗的连续存在时长，达阈值立即快败。"""
+
+    def __init__(self, grace_seconds: float, *, started_at=None, clock=None):
+        self.grace_seconds = float(grace_seconds)
+        self._clock = clock or time.monotonic
+        self.started_at = self._clock() if started_at is None else float(started_at)
+        self._first_seen = {}
+
+    @staticmethod
+    def _dialog_key(dialog: dict):
+        return (
+            int(dialog.get("hwnd") or 0),
+            int(dialog.get("pid") or 0),
+            str(dialog.get("class_name") or ""),
+            str(dialog.get("title") or ""),
+        )
+
+    def check(self, target_pids=None) -> None:
+        if self.grace_seconds < 0:
+            return
+        now = self._clock()
+        try:
+            dialogs = detect_blocking_modal_dialogs(target_pids=target_pids) or []
+        except Exception:
+            return
+
+        active_keys = set()
+        for dlg in dialogs:
+            if not isinstance(dlg, dict):
+                continue
+            key = self._dialog_key(dlg)
+            active_keys.add(key)
+            first_ts = self._first_seen.setdefault(key, now)
+            persisted = max(0.0, now - first_ts)
+            if persisted >= self.grace_seconds:
+                waited = max(0.0, now - self.started_at)
+                raise _build_blocking_modal_error(
+                    dlg,
+                    dialogs=dialogs,
+                    waited_seconds=waited,
+                    persisted_seconds=persisted,
+                    grace_seconds=self.grace_seconds,
+                )
+
+        # 清除已消失的瞬态窗口，防止闪现弹窗跨次累计误杀
+        for stale_key in list(self._first_seen.keys()):
+            if stale_key not in active_keys:
+                del self._first_seen[stale_key]
+
+
+def _release_marshal_stream(stream) -> None:
+    """消费并释放未交接的 IStream 封送引用，防止悬空 COM stub 泄漏。"""
+    if stream is None:
+        return
+    try:
+        if (
+            pythoncom is not None
+            and hasattr(pythoncom, "CoGetInterfaceAndReleaseStream")
+            and hasattr(pythoncom, "IID_IDispatch")
+        ):
+            pythoncom.CoGetInterfaceAndReleaseStream(stream, pythoncom.IID_IDispatch)
+    except Exception:
+        pass
+    finally:
+        # 无论反封送释放成功与否，均解除局部引用。
+        del stream
+
+
+def _close_desktop_handle(hdesk) -> None:
+    """安全释放桌面句柄，兼容 pywin32 PyHDESK 与整数句柄。"""
+    if not hdesk:
+        return
+    try:
+        if hasattr(hdesk, "CloseDesktop"):
+            hdesk.CloseDesktop()
+            return
+    except Exception:
+        return
+    try:
+        import win32service
+
+        close_fn = getattr(win32service, "CloseDesktop", None)
+        if callable(close_fn):
+            close_fn(hdesk)
+            return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user32.CloseDesktop.restype = wintypes.BOOL
+        user32.CloseDesktop(int(hdesk))
+    except Exception:
+        pass
+
+
+def _unmarshal_or_return_com_object(raw_obj, marshal_stream):
+    if (
+        marshal_stream is not None
+        and pythoncom is not None
+        and hasattr(pythoncom, "CoGetInterfaceAndReleaseStream")
+        and hasattr(pythoncom, "IID_IDispatch")
+    ):
+        try:
+            disp = pythoncom.CoGetInterfaceAndReleaseStream(marshal_stream, pythoncom.IID_IDispatch)
+            if win32com_client is not None and hasattr(win32com_client, "Dispatch"):
+                return win32com_client.Dispatch(disp)
+            return disp
+        except Exception:
+            if raw_obj is not None:
+                return raw_obj
+            raise
+    return raw_obj
+
+
+def _dispatch_with_modal_guard(prog_id, modal_tracker, target_pids=None):
+    """
+    在守护线程中执行 win32com_client.Dispatch(prog_id)，主轮询循环同步检测阻塞模态弹窗。
+    若同一阻塞弹窗连续存在超过阈值且 COM 仍未就绪，立即中止等待并抛出 SW_BLOCKING_MODAL_DIALOG。
+    """
+    done_event = threading.Event()
+    lock = threading.Lock()
+    state = {"obj": None, "stream": None, "error": None, "aborted": False}
+
+    def _runner():
+        co_inited = False
+        if os.name == "nt":
+            hdesk = None
+            try:
+                if not _is_default_desktop():
+                    import ctypes
+                    import win32con
+                    import win32service
+
+                    hdesk = win32service.OpenDesktop("Default", 0, False, win32con.MAXIMUM_ALLOWED)
+                    if hdesk:
+                        ctypes.windll.user32.SetThreadDesktop(int(hdesk))
+            except Exception:
+                pass
+            finally:
+                if hdesk:
+                    _close_desktop_handle(hdesk)
+            if pythoncom is not None and hasattr(pythoncom, "CoInitialize"):
+                try:
+                    pythoncom.CoInitialize()
+                    co_inited = True
+                except Exception:
+                    pass
+        try:
+            obj = win32com_client.Dispatch(prog_id)
+            with lock:
+                if state["aborted"]:
+                    obj = None
+                    return
+            if (
+                os.name == "nt"
+                and pythoncom is not None
+                and hasattr(obj, "_oleobj_")
+                and hasattr(pythoncom, "CoMarshalInterThreadInterfaceInStream")
+                and hasattr(pythoncom, "IID_IDispatch")
+            ):
+                stream = None
+                try:
+                    stream = pythoncom.CoMarshalInterThreadInterfaceInStream(
+                        pythoncom.IID_IDispatch, obj._oleobj_
+                    )
+                except Exception:
+                    with lock:
+                        if not state["aborted"]:
+                            state["obj"] = obj
+                        obj = None
+                else:
+                    obj = None
+                    discard_stream = False
+                    with lock:
+                        if state["aborted"]:
+                            discard_stream = True
+                        else:
+                            state["stream"] = stream
+                            stream = None
+                    if discard_stream and stream is not None:
+                        _release_marshal_stream(stream)
+                        stream = None
+            else:
+                with lock:
+                    if not state["aborted"]:
+                        state["obj"] = obj
+                    obj = None
+        except Exception as exc:
+            with lock:
+                state["error"] = exc
+        finally:
+            if co_inited and pythoncom is not None and hasattr(pythoncom, "CoUninitialize"):
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+            done_event.set()
+
+    dispatch_thread = threading.Thread(target=_runner, name="DSH-SolidWorks-DispatchGuard", daemon=True)
+    dispatch_thread.start()
+
+    grace = modal_tracker.grace_seconds if modal_tracker is not None else DEFAULT_MODAL_FAST_FAIL_GRACE_S
+    poll_interval = min(0.25, max(0.005, grace / 5.0)) if grace > 0 else 0.01
+
+    try:
+        while not done_event.is_set():
+            if modal_tracker is not None:
+                modal_tracker.check(target_pids=target_pids)
+            done_event.wait(timeout=poll_interval)
+    except BaseException:
+        with lock:
+            state["aborted"] = True
+            stale_stream = state["stream"]
+            state["stream"] = None
+            state["obj"] = None
+        if stale_stream is not None:
+            _release_marshal_stream(stale_stream)
+        raise
+
+    with lock:
+        raw_obj = state["obj"]
+        marshal_stream = state["stream"]
+        err = state["error"]
+        state["obj"] = None
+        state["stream"] = None
+
+    if err is not None:
+        if marshal_stream is not None:
+            _release_marshal_stream(marshal_stream)
+        raise err
+
+    return _unmarshal_or_return_com_object(raw_obj, marshal_stream)
 
 
 
@@ -791,13 +1110,27 @@ def _read_active_document(sw):
 
 
 
-def _wait_until_ready(sw, timeout_seconds):
+def _wait_until_ready(
+    sw,
+    timeout_seconds,
+    *,
+    modal_tracker=None,
+    modal_fast_fail_grace_s=None,
+    target_pids=None,
+    launch_started_at=None,
+):
 
-    """等待 COM 服务器可读，避免固定 sleep 导致 UI 假死。"""
+    """等待 COM 服务器可读，避免固定 sleep 导致 UI 假死；若阻塞模态弹窗持续超时则立即快败。"""
 
     deadline = time.monotonic() + max(0.1, float(timeout_seconds))
 
     last_error = None
+
+    if modal_tracker is None:
+        modal_tracker = _BlockingModalTracker(
+            _resolve_modal_fast_fail_grace_s(modal_fast_fail_grace_s),
+            started_at=launch_started_at,
+        )
 
     try:
 
@@ -806,6 +1139,9 @@ def _wait_until_ready(sw, timeout_seconds):
     except Exception:
 
         worker = None
+
+    grace = modal_tracker.grace_seconds if modal_tracker is not None else DEFAULT_MODAL_FAST_FAIL_GRACE_S
+    poll_sleep = min(0.1, max(0.005, grace / 5.0)) if grace > 0 else 0.01
 
     while time.monotonic() < deadline:
 
@@ -825,7 +1161,10 @@ def _wait_until_ready(sw, timeout_seconds):
 
             last_error = exc
 
-            time.sleep(0.1)
+            if modal_tracker is not None:
+                modal_tracker.check(target_pids=target_pids)
+
+            time.sleep(poll_sleep)
 
     raise SolidWorksConnectionError(
 
@@ -1360,6 +1699,82 @@ def get_default_workspace():
 
 
 
+_ROT_SW_PID_RE = re.compile(r"^!?SolidWorks_PID_(\d+)$", re.IGNORECASE)
+
+
+def _enumerate_rot_solidworks():
+    """
+    枚举 Windows Running Object Table (ROT) 中全部 SolidWorks PID Moniker，
+    返回 {pid: sw_dispatch}（回核 GetProcessID() == pid，防错绑）。
+    """
+    found = {}
+    if pythoncom is None or not hasattr(pythoncom, "GetRunningObjectTable"):
+        return found
+    try:
+        rot = pythoncom.GetRunningObjectTable(0)
+        bind_ctx = pythoncom.CreateBindCtx(0)
+        enum_moniker = rot.EnumRunning()
+    except Exception:
+        return found
+
+    while True:
+        try:
+            batch = enum_moniker.Next(1)
+        except Exception:
+            break
+        if not batch:
+            break
+        moniker = batch[0] if isinstance(batch, (list, tuple)) else batch
+        if moniker is None:
+            break
+        try:
+            display_name = str(moniker.GetDisplayName(bind_ctx, None) or "").strip()
+        except Exception:
+            continue
+        match = _ROT_SW_PID_RE.match(display_name)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        try:
+            raw_obj = rot.GetObject(moniker)
+            if raw_obj is None:
+                continue
+            sw_obj = raw_obj
+            if hasattr(raw_obj, "QueryInterface") and hasattr(pythoncom, "IID_IDispatch"):
+                try:
+                    disp = raw_obj.QueryInterface(pythoncom.IID_IDispatch)
+                    if win32com_client is not None and hasattr(win32com_client, "Dispatch"):
+                        sw_obj = win32com_client.Dispatch(disp)
+                    else:
+                        sw_obj = disp
+                except Exception:
+                    sw_obj = raw_obj
+            actual_pid = get_com_member(sw_obj, "GetProcessID", default=None)
+            if isinstance(actual_pid, int) and not isinstance(actual_pid, bool) and actual_pid != pid:
+                continue
+            found[pid] = sw_obj
+        except Exception:
+            continue
+    return found
+
+
+def _bind_rot_by_pid(target_pid):
+    """通过 ROT Moniker (!SolidWorks_PID_<pid>) 精确绑定指定 PID 的 SolidWorks 实例，并回核 GetProcessID()。"""
+    if isinstance(target_pid, bool) or not isinstance(target_pid, int) or target_pid <= 0:
+        return None
+    worker = get_sta_worker()
+    if worker and threading.current_thread() != worker._thread:
+        return worker.execute(lambda: _bind_rot_by_pid(target_pid))
+    rot_map = _enumerate_rot_solidworks()
+    sw_obj = rot_map.get(int(target_pid))
+    if sw_obj is None:
+        return None
+    actual_pid = get_com_member(sw_obj, "GetProcessID", default=None)
+    if isinstance(actual_pid, int) and not isinstance(actual_pid, bool) and actual_pid != int(target_pid):
+        return None
+    return sw_obj
+
+
 def _get_active_object(prog_id):
 
     """
@@ -1403,7 +1818,15 @@ def is_launch_allowed(allow_launch=None):
     return (env_launch in {"1", "true", "yes"}) and (env_mode != "read-only")
 
 
-def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metadata=False, target_pid=None, allow_launch=None):
+def connect_solidworks(
+    version=None,
+    wait_seconds=5,
+    visible=True,
+    return_metadata=False,
+    target_pid=None,
+    allow_launch=None,
+    modal_fast_fail_grace_s=None,
+):
 
     """
 
@@ -1423,6 +1846,10 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
         target_pid: 指定连接的目标 SolidWorks 进程 PID（多实例支持）
 
+        allow_launch: 是否允许在无运行实例时冷启动 SolidWorks
+
+        modal_fast_fail_grace_s: 冷启动阻塞模态弹窗连续持续快败阈值（秒，默认 6.0，可由 DSH_SW_MODAL_FAST_FAIL_GRACE_S 覆盖）
+
 
 
     返回:
@@ -1435,7 +1862,17 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
     if worker and threading.current_thread() != worker._thread:
 
-        return worker.execute(lambda: connect_solidworks(version, wait_seconds, visible, return_metadata, target_pid, allow_launch))
+        return worker.execute(
+            lambda: connect_solidworks(
+                version,
+                wait_seconds,
+                visible,
+                return_metadata,
+                target_pid,
+                allow_launch,
+                modal_fast_fail_grace_s=modal_fast_fail_grace_s,
+            )
+        )
 
     effective_allow_launch = is_launch_allowed(allow_launch)
 
@@ -1471,23 +1908,45 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                 )
             requested_pid = int(target_pid)
 
-        # 多实例检测与提示
+        # 多实例检测与提示（instances 已按 Win32 Z-Order 可见前台优先排序）
         instances = list_solidworks_instances()
         if len(instances) > 1 and target_pid is None:
-            print(f"[提示] 检测到系统中运行着 {len(instances)} 个 SolidWorks 实例，默认连接主活动实例。可通过 target_pid 指定特定实例。")
+            print(f"[提示] 检测到系统中运行着 {len(instances)} 个 SolidWorks 实例，优先按 Z-Order 绑定前台可见实例。可通过 target_pid 指定特定实例。")
 
         try:
-
-            sw = _get_active_object(prog_id)
-
-            if requested_pid is not None and sw is not None:
-                actual_pid = int(get_com_member(sw, "GetProcessID") or 0)
-                if actual_pid != requested_pid:
-                    raise SolidWorksConnectionError(
-                        "SW_TARGET_PID_MISMATCH",
-                        "attach",
-                        f"当前活动 COM 实例 PID ({actual_pid}) 与请求的目标 PID ({requested_pid}) 不一致，已拒绝绑定错误实例",
-                    )
+            if requested_pid is not None:
+                sw = _bind_rot_by_pid(requested_pid)
+                if sw is None:
+                    sw = _get_active_object(prog_id)
+                if sw is not None:
+                    actual_pid = int(get_com_member(sw, "GetProcessID") or 0)
+                    if actual_pid != requested_pid:
+                        raise SolidWorksConnectionError(
+                            "SW_TARGET_PID_MISMATCH",
+                            "attach",
+                            f"当前活动 COM 实例 PID ({actual_pid}) 与请求的目标 PID ({requested_pid}) 不一致，已拒绝绑定错误实例",
+                        )
+            else:
+                # 无 target_pid 时优先按 Z-Order 最前排可见且响应中的实例通过 ROT 绑定
+                candidates = list(instances)
+                if version is not None:
+                    try:
+                        want_year = int(version)
+                        matched_year = [inst for inst in candidates if inst.get("year") == want_year]
+                        if matched_year:
+                            candidates = matched_year
+                    except (TypeError, ValueError):
+                        pass
+                for inst in candidates:
+                    if not inst.get("responding", True):
+                        continue
+                    cand_pid = inst.get("pid")
+                    if isinstance(cand_pid, int) and not isinstance(cand_pid, bool) and cand_pid > 0:
+                        sw = _bind_rot_by_pid(cand_pid)
+                        if sw is not None:
+                            break
+                if sw is None:
+                    sw = _get_active_object(prog_id)
 
             print(f"已连接到运行中的 SolidWorks 实例（ProgID: {prog_id}）")
 
@@ -1496,6 +1955,12 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
             raise
 
         except Exception as attach_error:
+
+            modal_grace_s = _resolve_modal_fast_fail_grace_s(modal_fast_fail_grace_s)
+            launch_started_at = time.monotonic()
+            modal_tracker = _BlockingModalTracker(modal_grace_s, started_at=launch_started_at)
+            modal_target_pids = {requested_pid} if requested_pid is not None else None
+            poll_sleep = min(0.1, max(0.005, modal_grace_s / 5.0)) if modal_grace_s > 0 else 0.01
 
             try:
 
@@ -1519,7 +1984,9 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
                         except Exception:
 
-                            time.sleep(.1)
+                            modal_tracker.check(target_pids=modal_target_pids)
+
+                            time.sleep(poll_sleep)
 
                     if sw is None:
 
@@ -1528,17 +1995,27 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
                         try:
 
-                            worker = get_sta_worker()
-
-                            sw = worker.execute(lambda: win32com_client.Dispatch(prog_id))
+                            sw = _dispatch_with_modal_guard(
+                                prog_id,
+                                modal_tracker=modal_tracker,
+                                target_pids=modal_target_pids,
+                            )
 
                             dispatched = True
+
+                        except SolidWorksConnectionError:
+
+                            raise
 
                         except Exception as disp_err:
 
                             if is_co_e_server_exec_failure(disp_err):
+                                modal_tracker.check(target_pids=modal_target_pids)
                                 print(f"[诊断] 遭遇 CO_E_SERVER_EXEC_FAILURE (0x80080005)，等待已有进程进入就绪态并重试一次...")
-                                time.sleep(1.5)
+                                retry_end = time.monotonic() + 1.5
+                                while time.monotonic() < retry_end:
+                                    modal_tracker.check(target_pids=modal_target_pids)
+                                    time.sleep(poll_sleep)
                                 try:
                                     sw = _get_active_object(prog_id)
                                 except Exception:
@@ -1553,13 +2030,27 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                         raise SolidWorksConnectionError("SW_LAUNCH_PROHIBITED", "attach", "SolidWorks 未运行，且只读模式/只读工具调用禁止自动启动新进程")
 
                     try:
-                        sw = win32com_client.Dispatch(prog_id)
+                        sw = _dispatch_with_modal_guard(
+                            prog_id,
+                            modal_tracker=modal_tracker,
+                            target_pids=modal_target_pids,
+                        )
                         dispatched = True
+                    except SolidWorksConnectionError:
+                        raise
                     except Exception as first_disp_err:
                         if is_co_e_server_exec_failure(first_disp_err):
+                            modal_tracker.check(target_pids=modal_target_pids)
                             print(f"[诊断] Dispatch 启动抛出 CO_E_SERVER_EXEC_FAILURE (0x80080005)，尝试等待 2 秒并自动恢复重试...")
-                            time.sleep(2.0)
-                            sw = win32com_client.Dispatch(prog_id)
+                            retry_end = time.monotonic() + 2.0
+                            while time.monotonic() < retry_end:
+                                modal_tracker.check(target_pids=modal_target_pids)
+                                time.sleep(poll_sleep)
+                            sw = _dispatch_with_modal_guard(
+                                prog_id,
+                                modal_tracker=modal_tracker,
+                                target_pids=modal_target_pids,
+                            )
                             dispatched = True
                         else:
                             raise
@@ -1587,11 +2078,17 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
                 print(f"已连接 SolidWorks（ProgID: {prog_id}）")
 
-                _wait_until_ready(sw, wait_seconds)
+                _wait_until_ready(
+                    sw,
+                    wait_seconds,
+                    modal_tracker=modal_tracker,
+                    target_pids=modal_target_pids,
+                )
 
-            except SolidWorksConnectionError:
+            except SolidWorksConnectionError as conn_err:
 
-                close_owned_solidworks(sw, launched_here)
+                if conn_err.code != "SW_BLOCKING_MODAL_DIALOG":
+                    close_owned_solidworks(sw, launched_here)
 
                 raise
 
@@ -1607,7 +2104,15 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
 
 
-        _wait_until_ready(sw, wait_seconds)
+        if modal_fast_fail_grace_s is not None or requested_pid is not None:
+            _wait_until_ready(
+                sw,
+                wait_seconds,
+                modal_fast_fail_grace_s=modal_fast_fail_grace_s,
+                target_pids={requested_pid} if requested_pid is not None else None,
+            )
+        else:
+            _wait_until_ready(sw, wait_seconds)
 
         if dispatched and before is not None:
 
@@ -1795,6 +2300,221 @@ def get_sw_version(sw):
 
 
 
+_SW_YEAR_IN_PATH_RE = re.compile(r"SOLIDWORKS\s+(\d{4})", re.IGNORECASE)
+# 来源于 SolidWorks.Interop.swconst.dll 官方枚举 swUnitSystem_e
+_SW_UNIT_SYSTEM_MAP = {
+    1: ("CGS", "cm"),      # swUnitSystem_CGS = 1
+    2: ("MKS", "m"),       # swUnitSystem_MKS = 2
+    3: ("IPS", "in"),      # swUnitSystem_IPS = 3
+    4: ("custom", None),   # swUnitSystem_Custom = 4
+    5: ("MMGS", "mm"),     # swUnitSystem_MMGS = 5
+}
+# 来源于 SolidWorks.Interop.swconst.dll 官方枚举 swLengthUnit_e
+_SW_LENGTH_UNIT_MAP = {
+    0: "mm",        # swMM = 0
+    1: "cm",        # swCM = 1
+    2: "m",         # swMETER = 2
+    3: "in",        # swINCHES = 3
+    4: "ft",        # swFEET = 4
+    5: "ft_in",     # swFEETINCHES = 5
+    6: "angstrom",  # swANGSTROM = 6
+    7: "nm",        # swNANOMETER = 7
+    8: "um",        # swMICRON = 8
+    9: "mil",       # swMIL = 9
+    10: "uin",      # swUIN = 10
+}
+_SW_LINEAR_UNIT_MAP = _SW_LENGTH_UNIT_MAP
+# 来源于 SolidWorks.Interop.swconst.dll 官方枚举 swUserPreferenceIntegerValue_e
+_SW_PREF_UNIT_SYSTEM = 263  # swUserPreferenceIntegerValue_e.swUnitSystem = 263
+_SW_PREF_UNITS_LINEAR = 47  # swUserPreferenceIntegerValue_e.swUnitsLinear = 47
+
+
+def _rank_template_candidates(matches, doc_type="part"):
+    """按最新年份 + 公制/标准模板优先排序，避免盲取 glob[0] 命中旧版或英制模板。"""
+    def _key(path_str):
+        p = str(path_str)
+        low = p.lower()
+        base = os.path.basename(low)
+        m = _SW_YEAR_IN_PATH_RE.search(p)
+        year = int(m.group(1)) if m else 0
+        is_imperial = any(tok in base for tok in ("inch", "ips", "ansi", "_in.", "in_", "imperial"))
+        is_tutorial = "tutorial" in low
+        is_metric = any(tok in base for tok in ("gb_", "mm", "metric", "iso", "din", "jis"))
+        exact_default = base in {
+            "part.prtdot", "gb_part.prtdot", "零件.prtdot",
+            "assembly.asmdot", "gb_assembly.asmdot", "装配体.asmdot",
+            "drawing.drwdot", "gb_drawing.drwdot", "工程图.drwdot",
+        }
+        return (
+            1 if is_tutorial else 0,
+            1 if is_imperial else 0,
+            -year,
+            0 if is_metric else 1,
+            0 if exact_default else 1,
+            low,
+        )
+
+    return sorted(matches, key=_key)
+
+
+def _extract_ref_plane_normal(feat):
+    """从 RefPlane 特征提取归一化法向（兼容 Transform.ArrayData / GetRefPlaneParams / PlaneParams）。"""
+    if feat is None:
+        return None
+    spec = get_com_member(feat, "GetSpecificFeature2", default=None)
+    if spec is None:
+        return None
+
+    def _norm3(vec):
+        if not isinstance(vec, (list, tuple)) or len(vec) < 3:
+            return None
+        try:
+            vals = [float(vec[0]), float(vec[1]), float(vec[2])]
+        except (TypeError, ValueError):
+            return None
+        mag = math.sqrt(vals[0] ** 2 + vals[1] ** 2 + vals[2] ** 2)
+        if mag < 1e-9:
+            return None
+        return [round(v / mag, 6) for v in vals]
+
+    # 1. IRefPlane.Transform -> IMathTransform.ArrayData (rows 0/1/2 = local X/Y/Z, so Z normal = [6:9])
+    transform = getattr(spec, "Transform", None)
+    if transform is not None and not hasattr(transform, "ArrayData") and callable(transform):
+        try:
+            transform = transform()
+        except Exception:
+            transform = None
+    if transform is not None:
+        arr = getattr(transform, "ArrayData", None)
+        if not isinstance(arr, (list, tuple)) and callable(arr):
+            try:
+                arr = arr()
+            except Exception:
+                arr = None
+        if isinstance(arr, (list, tuple)) and len(arr) >= 9:
+            norm = _norm3(arr[6:9])
+            if norm is not None:
+                return norm
+
+    # 2. GetRefPlaneParams (9 floats: origin[0:3], x_axis[3:6], normal[6:9])
+    params = get_com_member(spec, "GetRefPlaneParams", default=None)
+    if isinstance(params, (list, tuple)):
+        if len(params) >= 9:
+            norm = _norm3(params[6:9])
+            if norm is not None:
+                return norm
+        elif len(params) >= 6:
+            norm = _norm3(params[0:3])
+            if norm is not None:
+                return norm
+    return None
+
+
+def _detect_coordinate_system(model):
+    """
+    非侵入式只读检测文档基准面坐标系（Y-up vs Z-up vs unknown）。
+    兼容中英文基准面名与 Mock 对象，绝不抛异常。
+    """
+    result = {
+        "coordinate_system": "unknown",
+        "up_axis": None,
+        "plane_normals": {},
+    }
+    if model is None:
+        return result
+
+    try:
+        doc_type = get_com_member(model, "GetType", default=None)
+        if isinstance(doc_type, int) and not isinstance(doc_type, bool) and doc_type == 3:
+            return result
+    except Exception:
+        pass
+
+    front_names = ("Front Plane", "前视基准面", "前视")
+    top_names = ("Top Plane", "上视基准面", "上视")
+    right_names = ("Right Plane", "右视基准面", "右视")
+
+    def _find_by_names(names):
+        for nm in names:
+            feat = get_com_member(model, "FeatureByName", nm, default=None)
+            if feat is not None:
+                norm = _extract_ref_plane_normal(feat)
+                if norm is not None:
+                    return norm
+        return None
+
+    front_norm = _find_by_names(front_names)
+    top_norm = _find_by_names(top_names)
+    right_norm = _find_by_names(right_names)
+
+    # 若按名称未命中（如其他语言模板），按前 3 个 RefPlane 顺序回读（0=Front, 1=Top, 2=Right）
+    if front_norm is None or top_norm is None:
+        ref_normals = []
+        try:
+            feat = get_com_member(model, "FirstFeature", default=None)
+            steps = 0
+            while feat is not None and steps < 20 and len(ref_normals) < 3:
+                steps += 1
+                tname = get_com_member(feat, "GetTypeName2", default="")
+                if isinstance(tname, str) and tname == "RefPlane":
+                    norm = _extract_ref_plane_normal(feat)
+                    if norm is not None:
+                        ref_normals.append(norm)
+                feat = get_com_member(feat, "GetNextFeature", default=None)
+        except Exception:
+            pass
+        if front_norm is None and len(ref_normals) >= 1:
+            front_norm = ref_normals[0]
+        if top_norm is None and len(ref_normals) >= 2:
+            top_norm = ref_normals[1]
+        if right_norm is None and len(ref_normals) >= 3:
+            right_norm = ref_normals[2]
+
+    plane_normals = {}
+    if front_norm is not None:
+        plane_normals["front"] = front_norm
+    if top_norm is not None:
+        plane_normals["top"] = top_norm
+    if right_norm is not None:
+        plane_normals["right"] = right_norm
+    result["plane_normals"] = plane_normals
+
+    if top_norm is not None:
+        if abs(top_norm[1]) > 0.99 and (front_norm is None or abs(front_norm[2]) > 0.99):
+            result["coordinate_system"] = "y_up"
+            result["up_axis"] = "Y"
+        elif abs(top_norm[2]) > 0.99 and (front_norm is None or abs(front_norm[1]) > 0.99):
+            result["coordinate_system"] = "z_up"
+            result["up_axis"] = "Z"
+
+    return result
+
+
+inspect_document_coordinate_system = _detect_coordinate_system
+
+
+def inspect_document_unit_system(model):
+    """非侵入式只读检测文档单位制（MMGS / IPS / MKS / CGS / custom / unknown）。"""
+    result = {"unit_system": "unknown", "linear_unit": None}
+    if model is None:
+        return result
+    try:
+        # SolidWorks.Interop.swconst.dll: swUserPreferenceIntegerValue_e.swUnitSystem = 263
+        raw_sys = get_com_member(model, "GetUserPreferenceIntegerValue", _SW_PREF_UNIT_SYSTEM, default=None)
+        if isinstance(raw_sys, int) and not isinstance(raw_sys, bool) and raw_sys in _SW_UNIT_SYSTEM_MAP:
+            unit_sys, linear = _SW_UNIT_SYSTEM_MAP[raw_sys]
+            result["unit_system"] = unit_sys
+            result["linear_unit"] = linear
+        if result["linear_unit"] is None:
+            # SolidWorks.Interop.swconst.dll: swUserPreferenceIntegerValue_e.swUnitsLinear = 47
+            raw_lin = get_com_member(model, "GetUserPreferenceIntegerValue", _SW_PREF_UNITS_LINEAR, default=None)
+            if isinstance(raw_lin, int) and not isinstance(raw_lin, bool) and raw_lin in _SW_LENGTH_UNIT_MAP:
+                result["linear_unit"] = _SW_LENGTH_UNIT_MAP[raw_lin]
+    except Exception:
+        pass
+    return result
+
+
 def find_template(sw, doc_type="part"):
 
     """
@@ -1871,7 +2591,7 @@ def find_template(sw, doc_type="part"):
 
                 if matches:
 
-                    return matches[0]
+                    return _rank_template_candidates(matches, doc_type)[0]
 
 
 
@@ -1891,7 +2611,7 @@ def find_template(sw, doc_type="part"):
 
         if matches:
 
-            return matches[0]
+            return _rank_template_candidates(matches, doc_type)[0]
 
 
 
@@ -2035,7 +2755,7 @@ def _find_new_document(sw, preexisting_titles):
 
 
 
-def new_document(sw, doc_type="part", template_path=None, *, max_documents=None):
+def new_document(sw, doc_type="part", template_path=None, *, max_documents=None, return_metadata=False):
 
     """
 
@@ -2103,7 +2823,9 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
                 if isinstance(raw_ap, str) and raw_ap.strip():
                     active_path_norm = _canonical_doc_path(raw_ap.strip())[0]
 
-            reclaimable = []
+            tier1_clean_saved = []
+            tier2_unsaved_drafts = []
+            tier2_dirty_saved = []
             for doc in docs:
                 if doc is active_doc:
                     continue
@@ -2120,21 +2842,64 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
                         continue
                 except Exception:
                     continue
-                if not dp:
-                    continue
+
                 save_flag = get_com_member(doc, "GetSaveFlag", default=None)
-                if save_flag is None or bool(save_flag):
-                    continue
-                reclaimable.append(doc)
+                if dp:
+                    if not validate_path_against_allowed_roots(dp):
+                        continue
+                    if save_flag is None:
+                        continue
+                    if not bool(save_flag):
+                        tier1_clean_saved.append((doc, dt or dp))
+                    else:
+                        tier2_dirty_saved.append((doc, dt or dp))
+                else:
+                    # 无物理路径的本会话新建未保存草稿（is_document_owned 已严格校验所有权）
+                    tier2_unsaved_drafts.append((doc, dt or "<unnamed_draft>"))
 
             current_count = len(preexisting_titles)
-            for doc in reclaimable:
-                if current_count < budget:
-                    break
-                close_res = close_document_verified(sw, model=doc)
-                if close_res.get("closed"):
+
+            def _reclaim_doc(target_doc, label: str, tier_tag: str) -> bool:
+                nonlocal preexisting_titles, current_count
+                before_n = current_count
+                try:
+                    closed_ok = bool(close_document(sw, target_doc, force_discard=True))
+                except Exception as exc:
+                    print(f"[SW_DOCUMENT_BUDGET][{tier_tag}] 跳过不可回收文档 '{label}': {exc}")
+                    return False
+                if closed_ok:
                     preexisting_titles = snapshot_open_documents(sw, strict=True)
                     current_count = len(preexisting_titles)
+                    if current_count >= before_n:
+                        verify_res = close_document_verified(sw, model=target_doc)
+                        if verify_res.get("closed"):
+                            preexisting_titles = snapshot_open_documents(sw, strict=True)
+                            current_count = len(preexisting_titles)
+                    if current_count < before_n:
+                        print(
+                            f"[SW_DOCUMENT_BUDGET][{tier_tag}] 已回收非活动自有文档 '{label}' "
+                            f"({before_n} -> {current_count}/{budget})"
+                        )
+                        return True
+                return False
+
+            # Tier 1（优先）：位于 allowedRoots 内且未标脏的非活动自有文档
+            for doc, label in tier1_clean_saved:
+                if current_count < budget:
+                    break
+                _reclaim_doc(doc, label, "Tier1-CleanSaved")
+
+            # Tier 2（仅当 Tier 1 回收完仍达预算上限时触发）：
+            # ① 本会话新建未保存草稿（dp == ""）；② allowedRoots 内已落盘但因内存测量/展开标脏的非活动自有文档
+            if current_count >= budget:
+                for doc, label in tier2_unsaved_drafts:
+                    if current_count < budget:
+                        break
+                    _reclaim_doc(doc, label, "Tier2-UnsavedDraft")
+                for doc, label in tier2_dirty_saved:
+                    if current_count < budget:
+                        break
+                    _reclaim_doc(doc, label, "Tier2-DirtySaved")
 
     if budget < 1 or len(preexisting_titles) >= budget:
 
@@ -2195,6 +2960,18 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
     print(f"已创建新{DOC_TYPE_LABELS.get(doc_type, doc_type)}文档")
 
     register_owned_document(model)
+
+    if return_metadata:
+        coord_info = _detect_coordinate_system(model)
+        unit_info = inspect_document_unit_system(model)
+        return model, {
+            "template_path": template_path,
+            "coordinate_system": coord_info["coordinate_system"],
+            "up_axis": coord_info["up_axis"],
+            "plane_normals": coord_info["plane_normals"],
+            "unit_system": unit_info["unit_system"],
+            "linear_unit": unit_info["linear_unit"],
+        }
 
     return model
 
@@ -2488,6 +3265,20 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
             dynamic_sw = win32com_client.dynamic.DumbDispatch(ole_object, "SldWorks.Application")
 
             model = dynamic_sw.LoadFile4(file_path, "r", import_data, errors)
+
+        if isinstance(model, (tuple, list)):
+
+            values = list(model)
+
+            model = values[0] if values else None
+
+            if len(values) > 1 and values[1] is not None:
+
+                val_err = getattr(values[1], "value", values[1])
+
+                if val_err is not None:
+
+                    errors.value = int(val_err)
 
         warnings.value = 0
 

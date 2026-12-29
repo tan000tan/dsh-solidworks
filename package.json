@@ -1,6 +1,6 @@
 {
   "name": "dsh-solidworks",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "private": false,
   "description": "SolidWorks CAD tools for DeepSeek Harness: a policy-gated plugin that drives a local SolidWorks desktop through the bundled SolidWorks MCP server.",
   "type": "module",
@@ -68,6 +68,7 @@
     "!docs/self_review_engine/**",
     "!docs/roadmap/**",
     "!docs/submission/**",
+    "!docs/plans/**",
     "!docs/v030_*.md",
     "!docs/audit-and-hardening-v0.2.0.md",
     "!docs/final-release-readiness-v0.1.0.md",

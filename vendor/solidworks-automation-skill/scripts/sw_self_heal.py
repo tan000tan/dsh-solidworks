@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Callable, Dict, List, Optional
 
 
@@ -28,6 +29,154 @@ _KNOWN_SPEC_KEYS = frozenset({
     "max_interference_count",
     "required_features",
 })
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def validate_verification_spec(spec: Any) -> Dict[str, Any]:
+    """
+    纯静态无 COM 的 verification_spec 前置校验器（Fail-Fast）。
+    在进入 COM / new_document 之前拦截空规范、未知键、零可执行断言与非法数值边界，
+    避免白耗建图时间与文档槽位。
+    """
+    failures: List[Dict[str, Any]] = []
+
+    def _fail(code: str, message: str, expected: Any, actual: Any) -> None:
+        failures.append({
+            "code": code,
+            "message": message,
+            "expected": expected,
+            "actual": actual,
+        })
+
+    if not isinstance(spec, dict) or len(spec) == 0:
+        _fail(
+            "NO_ASSERTIONS_EXECUTED",
+            "验收规范必须为非空字典且至少包含一项有效几何断言",
+            "非空 dict（至少一项可执行断言）",
+            spec,
+        )
+        return {
+            "passed": False,
+            "error_codes": [f["code"] for f in failures],
+            "failures": failures,
+            "failed_assertions": failures,
+        }
+
+    unknown_keys = sorted(str(k) for k in spec.keys() if k not in _KNOWN_SPEC_KEYS)
+    if unknown_keys:
+        _fail(
+            "UNKNOWN_SPEC_KEYS",
+            f"验收规范包含未识别的键: {unknown_keys}",
+            sorted(_KNOWN_SPEC_KEYS),
+            unknown_keys,
+        )
+
+    executable_count = 0
+
+    min_vol = spec.get("min_volume_mm3")
+    max_vol = spec.get("max_volume_mm3")
+    if min_vol is not None:
+        executable_count += 1
+        if not _is_finite_number(min_vol) or float(min_vol) < 0.0:
+            _fail("INVALID_SPEC_VALUE", f"min_volume_mm3 必须为非负有限数值: {min_vol!r}", ">= 0", min_vol)
+    if max_vol is not None:
+        if min_vol is None:
+            executable_count += 1
+        if not _is_finite_number(max_vol) or float(max_vol) < 0.0:
+            _fail("INVALID_SPEC_VALUE", f"max_volume_mm3 必须为非负有限数值: {max_vol!r}", ">= 0", max_vol)
+    if (
+        min_vol is not None
+        and max_vol is not None
+        and _is_finite_number(min_vol)
+        and _is_finite_number(max_vol)
+        and float(min_vol) > float(max_vol)
+    ):
+        _fail(
+            "INVALID_SPEC_RANGE",
+            f"min_volume_mm3 ({min_vol}) 不得大于 max_volume_mm3 ({max_vol})",
+            "min_volume_mm3 <= max_volume_mm3",
+            {"min_volume_mm3": min_vol, "max_volume_mm3": max_vol},
+        )
+
+    bbox_tol = spec.get("bbox_tolerance_mm")
+    if bbox_tol is not None:
+        if not _is_finite_number(bbox_tol) or float(bbox_tol) < 0.0:
+            _fail("INVALID_SPEC_VALUE", f"bbox_tolerance_mm 必须为非负有限数值: {bbox_tol!r}", ">= 0", bbox_tol)
+
+    expected_bbox = spec.get("expected_bbox_mm")
+    if expected_bbox is not None:
+        executable_count += 1
+        if (
+            not isinstance(expected_bbox, (list, tuple))
+            or len(expected_bbox) != 3
+            or not all(_is_finite_number(x) and float(x) > 0.0 for x in expected_bbox)
+        ):
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"expected_bbox_mm 必须为 3 个正有限数值: {expected_bbox!r}",
+                "[dx_mm > 0, dy_mm > 0, dz_mm > 0]",
+                expected_bbox,
+            )
+
+    expected_bodies = spec.get("expected_solid_bodies")
+    if expected_bodies is not None:
+        executable_count += 1
+        if not isinstance(expected_bodies, int) or isinstance(expected_bodies, bool) or expected_bodies < 0:
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"expected_solid_bodies 必须为非负整数: {expected_bodies!r}",
+                "int >= 0",
+                expected_bodies,
+            )
+
+    max_interf = spec.get("max_interference_count")
+    if max_interf is not None:
+        executable_count += 1
+        if not isinstance(max_interf, int) or isinstance(max_interf, bool) or max_interf < 0:
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"max_interference_count 必须为非负整数: {max_interf!r}",
+                "int >= 0",
+                max_interf,
+            )
+
+    req_features = spec.get("required_features")
+    if req_features is not None:
+        if not isinstance(req_features, (list, tuple)):
+            _fail(
+                "INVALID_SPEC_VALUE",
+                f"required_features 必须为字符串列表: {req_features!r}",
+                "list[str]",
+                req_features,
+            )
+        else:
+            if len(req_features) > 0:
+                executable_count += 1
+                if not all(isinstance(item, str) and item.strip() for item in req_features):
+                    _fail(
+                        "INVALID_SPEC_VALUE",
+                        f"required_features 中包含空或非字符串项: {req_features!r}",
+                        "非空字符串列表",
+                        req_features,
+                    )
+
+    if executable_count == 0:
+        _fail(
+            "NO_ASSERTIONS_EXECUTED",
+            "验收规范未触发任何有效几何断言",
+            "至少包含一项有效验收指标",
+            sorted(str(k) for k in spec.keys()),
+        )
+
+    return {
+        "passed": len(failures) == 0,
+        "error_codes": [f["code"] for f in failures],
+        "failures": failures,
+        "failed_assertions": failures,
+    }
 
 
 def verify_cad_spec(execution_dict: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -215,6 +364,128 @@ class CADSpecVerifier:
         return verify_cad_spec(execution_dict, self.spec)
 
 
+def _default_geometry_sanity_check(
+    round_res: Dict[str, Any],
+    graph_dict: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """无显式 verification_spec 时的基础几何健康检：拦截特征报错、零有效实体与包围盒坍缩假绿。"""
+    exec_dict = round_res.get("execution")
+    if not isinstance(exec_dict, dict):
+        return None
+    if exec_dict.get("failed_nodes"):
+        return "FAILED_NODES_PRESENT"
+    diag = exec_dict.get("diagnostics") or {}
+    if isinstance(diag, dict):
+        faulty = diag.get("faulty_features")
+        if isinstance(faulty, (list, tuple)) and len(faulty) > 0:
+            return "FAULTY_FEATURES_DETECTED"
+        rebuild_warns = diag.get("rebuild_errors") or diag.get("severe_warnings")
+        if isinstance(rebuild_warns, (list, tuple)) and len(rebuild_warns) > 0:
+            return "SEVERE_REBUILD_WARNINGS"
+        body_cnt = diag.get("solid_body_count")
+        if isinstance(body_cnt, int) and not isinstance(body_cnt, bool) and body_cnt <= 0:
+            return "ZERO_SOLID_BODIES"
+
+    bbox = exec_dict.get("bounding_box") or {}
+    size_mm = bbox.get("size_mm") if isinstance(bbox, dict) else None
+    if isinstance(size_mm, (list, tuple)) and len(size_mm) >= 3:
+        try:
+            dims = [abs(float(size_mm[i])) for i in range(3)]
+        except (TypeError, ValueError):
+            dims = []
+        if len(dims) == 3:
+            if min(dims) < 1e-3:
+                return "GEOMETRY_COLLAPSE_DETECTED"
+            # 检查主拉伸基体厚度是否严重坍缩（如 40x40x20 坍缩至 40x40x6）
+            if isinstance(graph_dict, dict):
+                raw_nodes = graph_dict.get("nodes")
+                if isinstance(raw_nodes, dict):
+                    nodes = [n for n in raw_nodes.values() if isinstance(n, dict)]
+                elif isinstance(raw_nodes, list):
+                    nodes = [n for n in raw_nodes if isinstance(n, dict)]
+                else:
+                    nodes = []
+                has_through_cut = any(
+                    str(n.get("type", "")).lower() in ("extrude_cut", "revolve_cut")
+                    for n in nodes
+                )
+                if not has_through_cut:
+                    def _pos_mm(param_map: Dict[str, Any], key_mm: str, key_m: str) -> Optional[float]:
+                        v_mm = param_map.get(key_mm)
+                        if isinstance(v_mm, (int, float)) and not isinstance(v_mm, bool) and float(v_mm) > 0:
+                            return float(v_mm)
+                        v_m = param_map.get(key_m)
+                        if isinstance(v_m, (int, float)) and not isinstance(v_m, bool) and float(v_m) > 0:
+                            return float(v_m) * 1000.0
+                        return None
+
+                    def _collect_sketch_spans(param_map: Dict[str, Any], acc: List[float]) -> None:
+                        if not isinstance(param_map, dict):
+                            return
+                        for k_mm, k_m in (
+                            ("width_mm", "width_m"),
+                            ("height_mm", "height_m"),
+                            ("length_mm", "length_m"),
+                            ("size_x_mm", "size_x_m"),
+                            ("size_y_mm", "size_y_m"),
+                            ("diameter_mm", "diameter_m"),
+                        ):
+                            val = _pos_mm(param_map, k_mm, k_m)
+                            if val is not None:
+                                acc.append(val)
+                        rad = _pos_mm(param_map, "radius_mm", "radius_m")
+                        if rad is not None:
+                            acc.append(rad * 2.0)
+                        for a_mm, b_mm, a_m, b_m in (
+                            ("x1_mm", "x2_mm", "x1_m", "x2_m"),
+                            ("y1_mm", "y2_mm", "y1_m", "y2_m"),
+                        ):
+                            if (
+                                isinstance(param_map.get(a_mm), (int, float))
+                                and not isinstance(param_map.get(a_mm), bool)
+                                and isinstance(param_map.get(b_mm), (int, float))
+                                and not isinstance(param_map.get(b_mm), bool)
+                            ):
+                                diff = abs(float(param_map[b_mm]) - float(param_map[a_mm]))
+                                if diff > 0:
+                                    acc.append(diff)
+                            elif (
+                                isinstance(param_map.get(a_m), (int, float))
+                                and not isinstance(param_map.get(a_m), bool)
+                                and isinstance(param_map.get(b_m), (int, float))
+                                and not isinstance(param_map.get(b_m), bool)
+                            ):
+                                diff = abs(float(param_map[b_m]) - float(param_map[a_m])) * 1000.0
+                                if diff > 0:
+                                    acc.append(diff)
+                        entities = param_map.get("entities")
+                        if isinstance(entities, list):
+                            for ent in entities:
+                                if isinstance(ent, dict):
+                                    _collect_sketch_spans(ent, acc)
+
+                    boss_depths_mm: List[float] = []
+                    sketch_spans_mm: List[float] = []
+                    for n in nodes:
+                        ntype = str(n.get("type", "")).lower()
+                        p = n.get("parameters") or {}
+                        if not isinstance(p, dict):
+                            continue
+                        if ntype == "extrude_boss":
+                            depth_val = _pos_mm(p, "depth_mm", "depth_m")
+                            if depth_val is not None:
+                                boss_depths_mm.append(depth_val)
+                        elif ntype in ("sketch_2d", "sketch"):
+                            _collect_sketch_spans(p, sketch_spans_mm)
+                    # 仅当同时提取到了主拉伸深度与可解析的草图特征跨度（覆盖全部主轴尺度），
+                    # 才以 expected_min_span 判定几何坍缩，避免误杀细长方柱 (10x10x100) 或薄板 (5x50x80)
+                    if boss_depths_mm and sketch_spans_mm:
+                        expected_min_span = min(boss_depths_mm + sketch_spans_mm)
+                        if min(dims) < expected_min_span * 0.5 and max(dims) >= expected_min_span:
+                            return "GEOMETRY_COLLAPSE_DETECTED"
+    return None
+
+
 class SelfHealingCadLoop:
     """最多 3 轮的几何 + 视觉评审断言 + 自动回滚自愈闭环（保持 4 参向后兼容）。"""
 
@@ -237,6 +508,11 @@ class SelfHealingCadLoop:
             res = dict(execute_fn(params) or {})
             vol = float(res.get("volume_mm3", 0.0) or 0.0)
             geom_ok = bool(res.get("ok")) and vol > 0.0
+            if geom_ok and geometry_check_fn is None:
+                sanity_err = _default_geometry_sanity_check(res, params if isinstance(params, dict) else None)
+                if sanity_err is not None:
+                    geom_ok = False
+                    res["error"] = sanity_err
             if geom_ok and geometry_check_fn is not None:
                 try:
                     raw_chk = geometry_check_fn(res)
@@ -321,8 +597,10 @@ class SelfHealingCadLoop:
             entry["adjustment_applied"] = adjustment_applied
             entry["adjusted_params"] = copy.deepcopy(adjusted_params)
             params = adjusted_params
+            if not adjustment_applied and round_idx < self.max_rounds:
+                break
 
-        return {"status": "failed", "rounds": self.max_rounds, "history": history}
+        return {"status": "failed", "rounds": len(history), "history": history}
 
 
 def default_graph_adjust_fn(
@@ -330,23 +608,46 @@ def default_graph_adjust_fn(
     round_idx: int,
     error_msg: str,
 ) -> Dict[str, Any]:
-    """确定性保守调参策略：识别 SPADA 断言码（体积超限/不足等）与圆角/倒角/筋厚/孔径并安全收敛。"""
+    """确定性保守调参策略：优先收敛局部修饰/减材特征，仅在无局部可调特征时才调整主基体深度。"""
     updated = copy.deepcopy(graph_dict)
     raw_nodes = updated.get("nodes")
     if isinstance(raw_nodes, dict):
-        node_list = [n for n in raw_nodes.values() if isinstance(n, dict)]
+        node_items = [(str(k), n) for k, n in raw_nodes.items() if isinstance(n, dict)]
     elif isinstance(raw_nodes, list):
-        node_list = [n for n in raw_nodes if isinstance(n, dict)]
+        node_items = [(str(n.get("id") or n.get("name") or i), n) for i, n in enumerate(raw_nodes) if isinstance(n, dict)]
     else:
-        node_list = []
+        node_items = []
     err_low = str(error_msg or "").lower()
 
     scale_fillet = 0.6
     scale_chamfer = 0.6
     scale_rib = 1.25
-    scale_hole = 0.9
+    scale_hole = 0.85
+    scale_cut = 0.8
 
-    def _scale_param(params: Dict[str, Any], key: str, factor: float) -> bool:
+    changes: List[Dict[str, Any]] = []
+
+    def _floor_for_key(key: str) -> float:
+        kl = key.lower()
+        if kl.endswith("_mm"):
+            if "dia" in kl or "depth" in kl or "thick" in kl:
+                return 0.5
+            return 0.2
+        if kl.endswith("_m"):
+            if "dia" in kl or "depth" in kl or "thick" in kl:
+                return 0.0005
+            return 0.0002
+        return 0.0
+
+    def _scale_param(
+        node_key: str,
+        ntype: str,
+        params: Dict[str, Any],
+        key: str,
+        factor: float,
+        *,
+        use_floor: bool = False,
+    ) -> bool:
         val = params.get(key)
         if isinstance(val, bool) or val is None:
             return False
@@ -354,90 +655,135 @@ def default_graph_adjust_fn(
             num = float(val)
         except (TypeError, ValueError):
             return False
-        if num > 0:
-            params[key] = round(num * factor, 6)
-            return True
-        return False
+        if num <= 0:
+            return False
+        floor = _floor_for_key(key) if (use_floor and factor < 1.0) else 0.0
+        if floor > 0.0 and num <= floor + 1e-9:
+            return False
+        new_val = round(num * factor, 6)
+        if floor > 0.0:
+            new_val = max(floor, new_val)
+        if abs(new_val - num) < 1e-12:
+            return False
+        params[key] = new_val
+        changes.append({
+            "node": node_key,
+            "type": ntype,
+            "param": key,
+            "old": num,
+            "new": new_val,
+        })
+        return True
 
-    adjusted_any = False
-
-    # 1. SPADA 体积/几何断言码驱动调参
-    if "volume_below_min" in err_low or "volume_missing" in err_low:
-        for node in node_list:
-            ntype = str(node.get("type", "")).lower()
-            params = node.get("parameters")
-            if not isinstance(params, dict):
-                continue
-            if ntype in ("extrude_boss", "revolve_boss", "rib", "sweep", "loft", "sheet_metal_base_flange"):
-                for k in ("depth_m", "depth_mm", "extrude_depth_m", "extrude_depth_mm", "thickness_m", "thickness_mm"):
-                    if _scale_param(params, k, 1.25):
-                        adjusted_any = True
-            elif ntype in ("extrude_cut", "revolve_cut"):
-                for k in ("depth_m", "depth_mm"):
-                    if _scale_param(params, k, 0.8):
-                        adjusted_any = True
-
-    if "volume_above_max" in err_low:
-        for node in node_list:
-            ntype = str(node.get("type", "")).lower()
-            params = node.get("parameters")
-            if not isinstance(params, dict):
-                continue
-            if ntype in ("extrude_boss", "sheet_metal_base_flange"):
-                for k in ("depth_m", "depth_mm", "extrude_depth_m", "extrude_depth_mm", "thickness_m", "thickness_mm"):
-                    if _scale_param(params, k, 0.8):
-                        adjusted_any = True
-            elif ntype in ("extrude_cut", "revolve_cut"):
-                for k in ("depth_m", "depth_mm"):
-                    if _scale_param(params, k, 1.2):
-                        adjusted_any = True
-
-    # 2. 原有圆角/倒角/筋厚/孔径局部收敛策略
-    for node in node_list:
-        ntype = str(node.get("type", "")).lower()
-        params = node.get("parameters")
-        if not isinstance(params, dict):
-            continue
-        if ntype == "fillet" and ("fillet" in err_low or "圆角" in err_low or "radius" in err_low or not err_low):
-            for k in ("radius_m", "radius_mm"):
-                if _scale_param(params, k, scale_fillet):
-                    adjusted_any = True
-        elif ntype == "chamfer" and ("chamfer" in err_low or "倒角" in err_low or "distance" in err_low):
-            for k in ("distance_m", "distance_mm"):
-                if _scale_param(params, k, scale_chamfer):
-                    adjusted_any = True
-        elif ntype == "rib" and ("rib" in err_low or "筋" in err_low or "thin" in err_low):
-            for k in ("thickness_m", "thickness_mm"):
-                if _scale_param(params, k, scale_rib):
-                    adjusted_any = True
-        elif ntype in ("hole_wizard", "extrude_cut") and ("hole" in err_low or "孔" in err_low):
-            for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm", "radius_m", "radius_mm"):
-                if _scale_param(params, k, scale_hole):
-                    adjusted_any = True
-
-    if not adjusted_any:
-        # 兜底：若存在圆角/倒角/孔节点但错误信息泛化，尝试保守缩减特征尺寸
-        for node in node_list:
+    def _shrink_local_dressup_features() -> bool:
+        """优先缩减局部修饰/减材特征（圆角、倒角、孔、拉伸切除、抽壳），保护主基体外形。"""
+        did_local = False
+        for node_key, node in node_items:
             ntype = str(node.get("type", "")).lower()
             params = node.get("parameters")
             if not isinstance(params, dict):
                 continue
             if ntype == "fillet":
                 for k in ("radius_m", "radius_mm"):
-                    if _scale_param(params, k, scale_fillet):
-                        adjusted_any = True
+                    if _scale_param(node_key, ntype, params, k, scale_fillet, use_floor=True):
+                        did_local = True
             elif ntype == "chamfer":
                 for k in ("distance_m", "distance_mm"):
-                    if _scale_param(params, k, scale_chamfer):
-                        adjusted_any = True
+                    if _scale_param(node_key, ntype, params, k, scale_chamfer, use_floor=True):
+                        did_local = True
             elif ntype == "hole_wizard":
-                for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm"):
-                    if _scale_param(params, k, scale_hole):
+                for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm", "depth_m", "depth_mm"):
+                    if _scale_param(node_key, ntype, params, k, scale_hole, use_floor=True):
+                        did_local = True
+            elif ntype in ("extrude_cut", "revolve_cut"):
+                for k in ("depth_m", "depth_mm", "diameter_m", "diameter_mm", "radius_m", "radius_mm"):
+                    if _scale_param(node_key, ntype, params, k, scale_cut, use_floor=True):
+                        did_local = True
+            elif ntype == "shell":
+                for k in ("thickness_m", "thickness_mm"):
+                    if _scale_param(node_key, ntype, params, k, 0.75, use_floor=True):
+                        did_local = True
+        return did_local
+
+    adjusted_any = False
+
+    # Priority 1: 明确指向某类局部特征的报错，先精准收敛对应特征
+    for node_key, node in node_items:
+        ntype = str(node.get("type", "")).lower()
+        params = node.get("parameters")
+        if not isinstance(params, dict):
+            continue
+        if ntype == "fillet" and ("fillet" in err_low or "圆角" in err_low or "radius" in err_low or not err_low):
+            for k in ("radius_m", "radius_mm"):
+                if _scale_param(node_key, ntype, params, k, scale_fillet, use_floor=True):
+                    adjusted_any = True
+        elif ntype == "chamfer" and ("chamfer" in err_low or "倒角" in err_low or "distance" in err_low):
+            for k in ("distance_m", "distance_mm"):
+                if _scale_param(node_key, ntype, params, k, scale_chamfer, use_floor=True):
+                    adjusted_any = True
+        elif ntype == "rib" and ("rib" in err_low or "筋" in err_low or "thin" in err_low):
+            for k in ("thickness_m", "thickness_mm"):
+                if _scale_param(node_key, ntype, params, k, scale_rib):
+                    adjusted_any = True
+        elif ntype == "shell" and ("shell" in err_low or "抽壳" in err_low or "thick" in err_low):
+            for k in ("thickness_m", "thickness_mm"):
+                if _scale_param(node_key, ntype, params, k, 0.75, use_floor=True):
+                    adjusted_any = True
+        elif ntype in ("hole_wizard", "extrude_cut") and ("hole" in err_low or "孔" in err_low):
+            for k in ("hole_dia_m", "hole_dia_mm", "diameter_m", "diameter_mm", "radius_m", "radius_mm"):
+                if _scale_param(node_key, ntype, params, k, scale_hole, use_floor=True):
+                    adjusted_any = True
+
+    # Priority 2: VOLUME_BELOW_MIN / VOLUME_MISSING / GEOMETRY_COLLAPSE_DETECTED
+    # 先缩减局部修饰/减材特征（圆角/倒角/孔/切除），仅当无局部特征可缩减时才动主基体 depth
+    if not adjusted_any and (
+        "volume_below_min" in err_low
+        or "volume_missing" in err_low
+        or "geometry_collapse" in err_low
+        or "faulty_features" in err_low
+    ):
+        if _shrink_local_dressup_features():
+            adjusted_any = True
+        else:
+            for node_key, node in node_items:
+                ntype = str(node.get("type", "")).lower()
+                params = node.get("parameters")
+                if not isinstance(params, dict):
+                    continue
+                if ntype in ("extrude_boss", "revolve_boss", "rib", "sweep", "loft", "sheet_metal_base_flange"):
+                    for k in ("depth_m", "depth_mm", "extrude_depth_m", "extrude_depth_mm", "thickness_m", "thickness_mm"):
+                        if _scale_param(node_key, ntype, params, k, 1.25):
+                            adjusted_any = True
+
+    # Priority 3: VOLUME_ABOVE_MAX（定向缩减基体或加深切除）
+    if not adjusted_any and "volume_above_max" in err_low:
+        for node_key, node in node_items:
+            ntype = str(node.get("type", "")).lower()
+            params = node.get("parameters")
+            if not isinstance(params, dict):
+                continue
+            if ntype in ("extrude_cut", "revolve_cut"):
+                for k in ("depth_m", "depth_mm"):
+                    if _scale_param(node_key, ntype, params, k, 1.2):
                         adjusted_any = True
+            elif ntype in ("extrude_boss", "sheet_metal_base_flange"):
+                for k in ("depth_m", "depth_mm", "extrude_depth_m", "extrude_depth_mm", "thickness_m", "thickness_mm"):
+                    if _scale_param(node_key, ntype, params, k, 0.85, use_floor=True):
+                        adjusted_any = True
+
+    # Priority 4: 泛化错误兜底，优先保守缩减局部修饰特征
+    if not adjusted_any:
+        if _shrink_local_dressup_features():
+            adjusted_any = True
 
     meta = dict(updated.get("metadata") or {})
     adjustments = list(meta.get("self_heal_adjustments") or [])
-    adjustments.append({"round": round_idx, "error": str(error_msg), "adjustment_applied": adjusted_any})
+    adjustments.append({
+        "round": round_idx,
+        "error": str(error_msg),
+        "adjustment_applied": adjusted_any,
+        "changes": changes,
+    })
     meta["self_heal_adjustments"] = adjustments
     updated["metadata"] = meta
     return updated
@@ -540,10 +886,25 @@ def execute_graph_with_self_healing(
     - 当 review_fn 或几何断言失败且单轮未自动清理时，触发回滚回调/特征清理/关闭新建失败文档后再进入下一轮；
     - 可选接入多视角视觉评审 sw_review.run_review 或外部注入 review_fn。
     """
+    if verification_spec is not None:
+        pre_spec = validate_verification_spec(verification_spec)
+        if not pre_spec.get("passed"):
+            return {
+                "status": "verification_failed",
+                "rounds": 0,
+                "history": [],
+                "spec_verification": pre_spec,
+                "error_codes": pre_spec["error_codes"],
+                "failures": pre_spec["failures"],
+                "pre_com_rejected": True,
+                "execution": {},
+            }
+
     loop = SelfHealingCadLoop(max_rounds=max_rounds)
     effective_adjust = adjust_fn or default_graph_adjust_fn
     last_exec_dict: Dict[str, Any] = {}
     last_exec_obj: Any = None
+    last_graph_dict: Dict[str, Any] = graph_dict
     last_active_model: Any = model_doc
     last_spec_verification: Optional[Dict[str, Any]] = None
     defer_save = bool(verification_spec is not None and output_part_path)
@@ -578,7 +939,8 @@ def execute_graph_with_self_healing(
         return None
 
     def _exec_round(curr_graph: Dict[str, Any]) -> Dict[str, Any]:
-        nonlocal last_exec_dict, last_exec_obj, last_active_model, last_spec_verification
+        nonlocal last_exec_dict, last_exec_obj, last_graph_dict, last_active_model, last_spec_verification
+        last_graph_dict = curr_graph
         exec_output_path = None if defer_save else output_part_path
         exec_res = executor.execute(
             graph_input=curr_graph,
@@ -633,6 +995,10 @@ def execute_graph_with_self_healing(
 
     def _geometry_check(round_res: Dict[str, Any]) -> Any:
         if verification_spec is None:
+            sanity_err = _default_geometry_sanity_check(round_res, last_graph_dict)
+            if sanity_err is not None:
+                round_res["error"] = sanity_err
+                return False
             return True
         cached = round_res.get("spec_verification")
         if isinstance(cached, dict):

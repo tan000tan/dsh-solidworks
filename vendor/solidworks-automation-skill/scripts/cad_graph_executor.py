@@ -1102,7 +1102,10 @@ class CADGraphExecutor:
         # 6. 倒角 (CHAMFER)
         # -------------------------------------------------------------
         elif ftype == FeatureType.CHAMFER:
-            distance_m = float(args["distance_m"])
+            raw_distance_m = _dim_m(args, "distance_m", "distance_mm")
+            if raw_distance_m is None:
+                raise KeyError("distance_m")
+            distance_m = float(raw_distance_m)
             angle_deg = float(args.get("angle_deg", 45.0))
             edge_sem = args.get("edge_semantics")
             if isinstance(edge_sem, dict) and edge_sem:
@@ -1253,56 +1256,65 @@ class CADGraphExecutor:
             y = float(_dim_m(args, "y_m", "y_mm", default=0.0))
             z = float(_dim_m(args, "z_m", "z_mm", default=0.0))
             positions = args.get("positions")
+            position_coords: List[Tuple[float, float, float]] = []
             if isinstance(positions, list) and positions:
-                pos0 = positions[0]
-                if isinstance(pos0, dict):
-                    x = float(_dim_m(pos0, "x_m", "x_mm", default=x))
-                    y = float(_dim_m(pos0, "y_m", "y_mm", default=y))
-                    z = float(_dim_m(pos0, "z_m", "z_mm", default=z))
-                elif isinstance(pos0, (list, tuple)) and len(pos0) >= 2:
-                    x = float(pos0[0])
-                    y = float(pos0[1])
-                    z = float(pos0[2]) if len(pos0) >= 3 else z
+                for pos_item in positions:
+                    if isinstance(pos_item, dict):
+                        px = float(_dim_m(pos_item, "x_m", "x_mm", default=x))
+                        py = float(_dim_m(pos_item, "y_m", "y_mm", default=y))
+                        pz = float(_dim_m(pos_item, "z_m", "z_mm", default=z))
+                        position_coords.append((px, py, pz))
+                    elif isinstance(pos_item, (list, tuple)) and len(pos_item) >= 2:
+                        px = float(pos_item[0])
+                        py = float(pos_item[1])
+                        pz = float(pos_item[2]) if len(pos_item) >= 3 else z
+                        position_coords.append((px, py, pz))
+            if not position_coords:
+                position_coords = [(x, y, z)]
 
             face_sem = args.get("face_semantics")
-            if isinstance(face_sem, dict) and face_sem:
-                try:
-                    from .sw_brep import select_face_by_semantics
-                except ImportError:
-                    from sw_brep import select_face_by_semantics
-                sem_kwargs = dict(face_sem)
-                sem_kwargs.setdefault("clear_first", True)
-                if select_face_by_semantics(model, **sem_kwargs) is None:
-                    raise RuntimeError(
-                        f"HOLE_WIZARD 节点 [{node.id}:{node.name}] 未找到匹配 face_semantics={face_sem!r} 的面"
-                    )
+            created_hole_names: List[str] = []
+            for pos_idx, (px, py, pz) in enumerate(position_coords):
+                if isinstance(face_sem, dict) and face_sem:
+                    try:
+                        from .sw_brep import select_face_by_semantics
+                    except ImportError:
+                        from sw_brep import select_face_by_semantics
+                    sem_kwargs = dict(face_sem)
+                    sem_kwargs.setdefault("clear_first", True)
+                    if select_face_by_semantics(model, **sem_kwargs) is None:
+                        raise RuntimeError(
+                            f"HOLE_WIZARD 节点 [{node.id}:{node.name}] 未找到匹配 face_semantics={face_sem!r} 的面"
+                        )
 
-            feat = create_hole_wizard_native(
-                model,
-                hole_type=hole_type,
-                standard=standard,
-                fastener_type=fastener_type,
-                size=size,
-                depth_m=float(depth_m),
-                x_m=x,
-                y_m=y,
-                z_m=z,
-                counterbore_dia_m=cb_dia_m,
-                counterbore_depth_m=cb_depth_m,
-                hole_dia_m=float(hole_dia_m),
-            )
-            if feat is False or feat is None:
-                raise RuntimeError(f"SolidWorks 异型孔向导特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
-            feat_name = getattr(feat, "Name", None) or get_com_member(feat, "Name", default=None)
-            if not feat_name or not str(feat_name).strip():
-                raise RuntimeError(f"SolidWorks 异型孔向导特征未返回有效特征名: [{node.id}:{node.name}]")
-            if node.name:
-                try:
-                    feat.Name = node.name
-                    feat_name = getattr(feat, "Name", None) or node.name
-                except Exception:
-                    pass
-            return str(feat_name)
+                feat = create_hole_wizard_native(
+                    model,
+                    hole_type=hole_type,
+                    standard=standard,
+                    fastener_type=fastener_type,
+                    size=size,
+                    depth_m=float(depth_m),
+                    x_m=px,
+                    y_m=py,
+                    z_m=pz,
+                    counterbore_dia_m=cb_dia_m,
+                    counterbore_depth_m=cb_depth_m,
+                    hole_dia_m=float(hole_dia_m),
+                )
+                if feat is False or feat is None:
+                    raise RuntimeError(f"SolidWorks 异型孔向导特征求解失败: 特征 [{node.id}:{node.name}] 返回空对象")
+                feat_name = getattr(feat, "Name", None) or get_com_member(feat, "Name", default=None)
+                if not feat_name or not str(feat_name).strip():
+                    raise RuntimeError(f"SolidWorks 异型孔向导特征未返回有效特征名: [{node.id}:{node.name}]")
+                if node.name:
+                    target_name = node.name if pos_idx == 0 else f"{node.name}_{pos_idx + 1}"
+                    try:
+                        feat.Name = target_name
+                        feat_name = getattr(feat, "Name", None) or target_name
+                    except Exception:
+                        pass
+                created_hole_names.append(str(feat_name))
+            return created_hole_names[0]
 
         # -------------------------------------------------------------
         # 10. 偏移基准面 (REFERENCE_PLANE)

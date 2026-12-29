@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-29
+
+COM stability, cold-launch resilience, security-boundary hardening, and DSH host-contract release keeping the **89 MCP tools + 3 host meta-tools** (92 declared tools: 26 read, 35 write, 28 high) contract unchanged.
+
+### Added
+- **Multimodal Preview, Host Contract & Multi-Instance Binding (MC-1 / MC-3)**:
+  - Added DSH multimodal `attachments` / `projectContent` image forwarding, graceful drain handling, multi-separator path guard, and lock-safe `host.updateAllowedRoots` (`lib/index.js`, `lib/mcp.js`, `lib/policy.js`).
+  - Added 2×2 composite PNG multimodal preview (`sw_review.py`), ROT Z-Order multi-instance SolidWorks binding (`sw_connect.py`, `sw_process.py`), and Z-up coordinate system detection (`sw_review.py`, `server.py`).
+- **Cold-Launch Blocking Modal Fast-Fail (`sw_connect.py`, `sw_process.py`, `server.py`)**:
+  - Added blocking SolidWorks modal dialog detection during cold launch, returning structured `SW_BLOCKING_MODAL_DIALOG` errors instead of hanging until timeout.
+- **Offline Regression Suite (`tests/v082_regression_test.py`, `tests/host.test.js`, `tests/policy.test.js`, `tests/package.test.js`)**:
+  - Expanded offline regression coverage to **41** `v082_regression_test` cases, **510** Python test cases, and **264** top-level Node assertions.
+
+### Security & Hardening
+- **Shared Physical-Unit Text Exemption (`lib/policy.js`, `path_security.py`)**: Unified physical-unit text exemptions across JS policy and Python path-security layers to prevent directory-traversal bypasses while preserving valid unit expressions.
+- **Ownership & Save Fail-Closed Guards (`server.py`, `sw_connect.py`)**: Added pre-operation document ownership verification and `save=True` allowlist fail-closed checks for `solidworks_create_configuration` and `solidworks_set_custom_properties`.
+- **Unattended Auto-Approve Boundary (`lib/policy.js`)**: Kept `solidworks_close_documents` strictly locked in `AUTO_APPROVE_NEVER_TOOLS`.
+
+### Fixed
+- **Cold-Launch Modal & COM Threading Resilience (`sw_connect.py`, `sw_process.py`)**: Fixed cross-thread COM marshaling stream lock handoff race, unmarshal error propagation, and `CloseDesktop` handle leak.
+- **Document Budget Reclamation (`sw_connect.py`, `server.py`)**: Fixed budget deadlock with Tier 1/2 safe reclamation of plugin-owned documents.
+- **Document Units Calibration & Readback (`dimension_manager.py`, `server.py`)**: Calibrated `document_units` `swconst` enum values (`47` / `51` / `49` / `263`) and added write-readback verification.
+- **Sheet Metal Edge Flange COM (`sw_manufacturing.py`, `sw_native_wire.py`)**: Fixed `edge_flange` 13-argument COM signature and added `ICustomBendAllowance` null/dispatch protection.
+- **Pure-COM STEP Import (`sw_brep.py`, `server.py`)**: Enforced allowlist validation and failed-draft document cleanup on pure-COM STEP imports.
+- **B-Rep Edge & Self-Heal / Drawing / BOM Fixes (`sw_edge_select.py`, `sw_self_heal.py`, `cad_graph_executor.py`, `drawing_review.py`, `sw_delivery.py`)**:
+  - Wrapped bare `PyIDispatch` objects in `describe_edge`, fixed `PlaneParams[0:3]`, closed-circle center extraction, edge direction, and differential convexity calculation.
+  - Prioritized fillet-first adjustment in `self_heal`, added pre-COM spec gating and no-op equation guards, and fixed 2D PDF warnings and BOM empty `part_number` trimming.
+- **Packaging Hygiene (`.npmignore`, `package.json`, `tests/package.test.js`)**: Excluded `docs/plans/` from `npm pack` tarballs and added package-manifest verification assertions.
+
+### Verification Status & Known Limitations
+- **Offline Verification Completed**: Full code review and all 5 offline verification gates passed (`npm test`: 264 top-level assertions; `run_test_all.mjs`: 510 Python tests; `doc-check.mjs`; `fault-injection.mjs`; `tests.v082_regression_test`: 41 tests).
+- **Live Hardware Pending**: SolidWorks 2026 real-hardware regression remains to be re-run in a compliant licensed environment.
+
 ## [0.8.1] - 2026-12-14
 
 Hotfix & unattended-automation release keeping the **89 MCP tools + 3 host meta-tools** (92 declared tools: 26 read, 35 write, 28 high) contract unchanged, hardening controlled unattended execution, closing 5 P0 blockers and 4 false-green paths, and fixing B-Rep / feature / assembly transform / 2D PDF drawing edge cases.

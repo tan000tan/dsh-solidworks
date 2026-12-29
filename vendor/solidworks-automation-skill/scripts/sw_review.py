@@ -377,16 +377,27 @@ def inspect_pdf_text_layout(path, *, maximum_spans=20000, minimum_overlap_area_p
         ],
     }
     if source.suffix.lower() != ".pdf" or not source.is_file() or not 0 < source.stat().st_size <= 256 * 1024 * 1024:
-        base.update({"error_code": "DRAWING_PDF_INVALID", "message": "PDF 不存在、为空或超过 256 MiB。"})
+        base.update({
+            "pdf_generated": False,
+            "parser_available": False,
+            "error_code": "DRAWING_PDF_INVALID",
+            "message": "PDF 不存在、为空或超过 256 MiB。",
+        })
         return base
+    base["pdf_generated"] = True
     try:
         fitz = _import_pdf_parser()
     except ImportError:
         base.update({
+            "status": "warn",
+            "pdf_generated": True,
+            "parser_available": False,
+            "warnings": ["DRAWING_PDF_TEXT_PARSER_MISSING"],
             "error_code": "DRAWING_PDF_TEXT_PARSER_MISSING",
-            "message": "缺少 PyMuPDF；安装 requirements-pdf.txt 后可读取 PDF 真实文字边界。",
+            "message": "PDF 已生成落盘，但缺少可选依赖 PyMuPDF；安装 requirements-pdf.txt 后可自动读取 PDF 真实文字边界。",
         })
         return base
+    base["parser_available"] = True
 
     spans = []
     try:
@@ -556,16 +567,24 @@ def clear_selection_for_preview(model):
     get_com_member(model, "GraphicsRedraw2")
 
 
-def activate_model_for_preview(model):
+def activate_model_for_preview(model, sw=None):
     """激活待审查文档，避免 SaveBMP 截到 SolidWorks 当前活动的其他零件/子装配。"""
     if model is None:
         return False
     title = get_com_member(model, "GetTitle")
     if not title:
         return False
-    try:
-        sw = _win32com.GetActiveObject("SldWorks.Application")
-    except Exception:
+    if sw is None:
+        try:
+            try:
+                from .sw_connect import _LAST_CONNECTED_INSTANCE, connect_solidworks
+            except ImportError:
+                from sw_connect import _LAST_CONNECTED_INSTANCE, connect_solidworks
+            last_pid = _LAST_CONNECTED_INSTANCE.get("pid")
+            sw, _ = connect_solidworks(wait_seconds=1, target_pid=last_pid, allow_launch=False)
+        except Exception:
+            return False
+    if sw is None:
         return False
     errors = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
     try:
@@ -577,6 +596,149 @@ def activate_model_for_preview(model):
         except Exception:
             return False
     return active is not None
+
+
+def _infer_view_badge(item, fallback_index):
+    """从预览图路径或视图名推导角标文字（ISO/FRONT/TOP/RIGHT）。"""
+    default_badges = ("ISO", "FRONT", "TOP", "RIGHT")
+    path_str = str(item.get("path") if isinstance(item, dict) else item or "")
+    stem = Path(path_str).stem.lower()
+    if "iso" in stem:
+        return "ISO"
+    if "front" in stem:
+        return "FRONT"
+    if "top" in stem:
+        return "TOP"
+    if "right" in stem:
+        return "RIGHT"
+    if 0 <= fallback_index < len(default_badges):
+        return default_badges[fallback_index]
+    return f"VIEW{fallback_index + 1}"
+
+
+def build_preview_grid_png(preview_items, max_bytes=262144):
+    """
+    将最多 4 张视图预览 BMP/PNG 拼合成带视图角标（ISO/FRONT/TOP/RIGHT）的 2×2 PNG 网格，
+    并按四阶自适应分辨率/量化压缩至 <= max_bytes（硬顶 256 KB）。
+    缺失 Pillow 时优雅降级为纯文本元数据，绝不抛异常。
+    """
+    budget = max(32768, min(262144, int(max_bytes or 262144)))
+    raw_items = list(preview_items or [])[:4]
+    valid_entries = []
+    for idx, item in enumerate(raw_items):
+        p_raw = item.get("path") if isinstance(item, dict) else item
+        if not p_raw:
+            continue
+        p = Path(str(p_raw))
+        if p.is_file() and p.stat().st_size > 0:
+            valid_entries.append((p, _infer_view_badge(item, idx)))
+
+    if not valid_entries:
+        return {
+            "requested": True,
+            "attached": False,
+            "status": "skipped_no_previews",
+            "views": [],
+            "png_bytes": None,
+        }
+
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return {
+            "requested": True,
+            "attached": False,
+            "status": "skipped_pillow_missing",
+            "views": [badge for _, badge in valid_entries],
+            "png_bytes": None,
+        }
+
+    import io
+
+    resample_filter = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    loaded = []
+    try:
+        for p, badge in valid_entries:
+            with Image.open(p) as im:
+                loaded.append((im.convert("RGB"), badge))
+    except Exception as exc:
+        return {
+            "requested": True,
+            "attached": False,
+            "status": "skipped_decode_error",
+            "error": str(exc),
+            "views": [badge for _, badge in valid_entries],
+            "png_bytes": None,
+        }
+
+    # 四阶自适应分辨率与色深压缩阶梯
+    tiers = (
+        (1280, 800, None),
+        (1024, 640, None),
+        (1024, 640, 256),
+        (800, 500, 128),
+    )
+
+    view_labels = [badge for _, badge in loaded]
+    for canvas_w, canvas_h, quant_colors in tiers:
+        tile_w = canvas_w // 2
+        tile_h = canvas_h // 2
+        canvas = Image.new("RGB", (canvas_w, canvas_h), (245, 247, 250))
+        draw = ImageDraw.Draw(canvas)
+
+        for idx, (src_img, badge) in enumerate(loaded[:4]):
+            col = idx % 2
+            row = idx // 2
+            ox = col * tile_w
+            oy = row * tile_h
+
+            # 等比缩放居中贴图
+            sw_px, sh_px = src_img.size
+            if sw_px > 0 and sh_px > 0:
+                scale = min(tile_w / float(sw_px), tile_h / float(sh_px))
+                nw = max(1, int(round(sw_px * scale)))
+                nh = max(1, int(round(sh_px * scale)))
+                resized = src_img.resize((nw, nh), resample_filter)
+                px = ox + (tile_w - nw) // 2
+                py = oy + (tile_h - nh) // 2
+                canvas.paste(resized, (px, py))
+
+            # 绘制网格分隔框与高对比度视图角标
+            draw.rectangle([ox, oy, ox + tile_w - 1, oy + tile_h - 1], outline=(180, 188, 198), width=1)
+            badge_w = max(44, len(badge) * 8 + 14)
+            draw.rectangle([ox + 6, oy + 6, ox + 6 + badge_w, oy + 24], fill=(24, 32, 44))
+            draw.text((ox + 12, oy + 9), badge, fill=(255, 255, 255))
+
+        out_img = canvas
+        if quant_colors is not None:
+            out_img = canvas.quantize(colors=quant_colors)
+
+        buf = io.BytesIO()
+        out_img.save(buf, format="PNG", optimize=True, compress_level=9)
+        png_bytes = buf.getvalue()
+        if len(png_bytes) <= budget:
+            return {
+                "requested": True,
+                "attached": True,
+                "status": "ok",
+                "layout": "2x2",
+                "views": view_labels,
+                "width": canvas_w,
+                "height": canvas_h,
+                "size_bytes": len(png_bytes),
+                "mime_type": "image/png",
+                "png_bytes": png_bytes,
+            }
+
+    return {
+        "requested": True,
+        "attached": False,
+        "status": "skipped_size_limit",
+        "layout": "2x2",
+        "views": view_labels,
+        "max_bytes": budget,
+        "png_bytes": None,
+    }
 
 
 def set_standard_view(model, view_name="isometric"):
@@ -594,7 +756,7 @@ def set_standard_view(model, view_name="isometric"):
     zoom_to_fit(model)
 
 
-def save_preview(model, output_path, view_name="isometric", width=1600, height=1000):
+def save_preview(model, output_path, view_name="isometric", width=1600, height=1000, *, sw=None):
     """
     导出当前模型预览图。
 
@@ -612,7 +774,7 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
     if output_path.suffix.lower() != ".bmp":
         output_path = output_path.with_suffix(".bmp")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    activate_model_for_preview(model)
+    activate_model_for_preview(model, sw=sw)
     clear_selection_for_preview(model)
     set_standard_view(model, view_name)
     clear_selection_for_preview(model)
@@ -622,7 +784,7 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
     return str(output_path)
 
 
-def save_review_previews(model, output_dir, basename="review", views=None):
+def save_review_previews(model, output_dir, basename="review", views=None, *, sw=None):
     """
     导出多视角预览图。
 
@@ -638,7 +800,7 @@ def save_review_previews(model, output_dir, basename="review", views=None):
     views = views or ("isometric", "front", "top", "right")
     output_dir = _expand_path(output_dir)
     return [
-        save_preview(model, output_dir / f"{basename}_{view}.bmp", view)
+        save_preview(model, output_dir / f"{basename}_{view}.bmp", view, sw=sw)
         for view in views
     ]
 
@@ -907,7 +1069,7 @@ def collect_geometry_measurements(model):
     return measurements
 
 
-def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None):
+def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None, *, sw=None):
     """
     生成结构化审查报告数据。
 
@@ -928,7 +1090,7 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
     zoom_to_fit(model)
 
     views = views or ("isometric", "front", "top", "right")
-    preview_paths = save_review_previews(model, output_dir, basename=basename, views=views)
+    preview_paths = save_review_previews(model, output_dir, basename=basename, views=views, sw=sw)
     previews = [inspect_bmp_preview(path) for path in preview_paths]
     expected = [_file_info(path) for path in (expected_outputs or [])]
     summary = collect_model_summary(model)
@@ -1235,7 +1397,7 @@ def write_markdown_summary(report, output_path):
     return str(output_path)
 
 
-def run_review(model, output_dir, basename="review", views=None, expected_outputs=None):
+def run_review(model, output_dir, basename="review", views=None, expected_outputs=None, *, sw=None):
     """
     一站式运行自审查并写入 `review_report.json`。
 
@@ -1249,6 +1411,7 @@ def run_review(model, output_dir, basename="review", views=None, expected_output
         basename=basename,
         views=views,
         expected_outputs=expected_outputs,
+        sw=sw,
     )
     report_path = write_review_report(report, output_dir / f"{basename}_review_report.json")
     summary_path = write_markdown_summary(report, output_dir / f"{basename}_review_summary.md")

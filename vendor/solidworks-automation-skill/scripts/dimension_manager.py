@@ -218,6 +218,59 @@ def identify_dimensions(model) -> Dict[str, Any]:
         return _identify_dimensions_legacy(model)
 
 
+def _normalize_dimension_keys(dim_name: str) -> Tuple[str, str]:
+    """返回尺寸名的完整小写键与去部件后缀（前两段 D@Feature）键，用于跨格式匹配方程 LHS。"""
+    cleaned = str(dim_name or "").strip().strip('"').strip()
+    full_low = cleaned.lower()
+    if "@" in cleaned:
+        parts = [p.strip() for p in cleaned.split("@")]
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            return full_low, f"{parts[0]}@{parts[1]}".lower()
+    return full_low, full_low
+
+
+def _extract_equation_locked_dimensions(model) -> Dict[str, str]:
+    """
+    扫描 model.GetEquationMgr()，提取所有未抑制方程的 LHS 锁定尺寸映射（归一化键 -> 原始方程文本）。
+    """
+    locked: Dict[str, str] = {}
+    try:
+        eq_mgr = get_com_member(model, "GetEquationMgr", default=None)
+    except Exception:
+        eq_mgr = None
+    if eq_mgr is None:
+        return locked
+
+    try:
+        raw_count = get_com_member(eq_mgr, "GetCount", default=0)
+    except Exception:
+        raw_count = 0
+    if not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count <= 0:
+        return locked
+
+    for idx in range(raw_count):
+        try:
+            suppressed = get_com_member(eq_mgr, "Suppression", idx, default=False)
+            if suppressed is True:
+                continue
+        except Exception:
+            pass
+        try:
+            eq_str = get_com_member(eq_mgr, "Equation", idx, default=None)
+        except Exception:
+            eq_str = None
+        if not isinstance(eq_str, str) or "=" not in eq_str:
+            continue
+        lhs_raw = eq_str.split("=", 1)[0].strip()
+        lhs_clean = lhs_raw.strip('"').strip()
+        if not lhs_clean:
+            continue
+        full_key, short_key = _normalize_dimension_keys(lhs_clean)
+        locked[full_key] = eq_str.strip()
+        locked[short_key] = eq_str.strip()
+    return locked
+
+
 def inspect_dimension_impact(model, dimension_name: str) -> Dict[str, Any]:
     """
     评估指定尺寸被修改时，其在特征树中可能产生影响的下游特征链与依赖网络。
@@ -226,7 +279,9 @@ def inspect_dimension_impact(model, dimension_name: str) -> Dict[str, Any]:
     clean_dim = dimension_name.strip()
     target_feat_name = ""
     if "@" in clean_dim:
-        target_feat_name = clean_dim.split("@", 1)[1]
+        parts = [p.strip() for p in clean_dim.split("@")]
+        if len(parts) >= 2 and parts[1]:
+            target_feat_name = parts[1]
 
     all_features = iter_all_features(model)
     feature_names = [str(get_com_member(f, "Name") or "") for f in all_features]
@@ -291,6 +346,46 @@ def modify_dimensions_safe(
     if not updates:
         raise ValueError("updates 字典不能为空")
 
+    # DEF-06: 修改前扫描 EquationMgr，若目标尺寸受方程 LHS 锁定，立即明确返回 EQUATION_LOCKED 而非静默 no-op
+    locked_map = _extract_equation_locked_dimensions(model)
+    if locked_map:
+        locked_dims: List[str] = []
+        matched_equations: Dict[str, str] = {}
+        for dim_name in updates.keys():
+            full_k, short_k = _normalize_dimension_keys(dim_name)
+            eq_hit = locked_map.get(full_k) or locked_map.get(short_k)
+            if eq_hit is not None:
+                locked_dims.append(dim_name)
+                matched_equations[dim_name] = eq_hit
+        if locked_dims:
+            before_mm_map: Dict[str, float] = {}
+            for dim_name in updates.keys():
+                try:
+                    dim_obj = get_com_member(model, "Parameter", dim_name, default=None)
+                    before_mm_map[dim_name] = _read_dim_value_mm(dim_obj) if dim_obj is not None else 0.0
+                except Exception:
+                    before_mm_map[dim_name] = 0.0
+            requested_mm_map = {k: float(v) for k, v in updates.items()}
+            return {
+                "status": "error",
+                "error_code": "EQUATION_LOCKED",
+                "message": (
+                    f"尺寸 {', '.join(locked_dims)} 受模型方程 LHS 锁定，禁止直接覆写；"
+                    "请通过 solidworks_apply_equations 修改驱动全局变量或方程。"
+                ),
+                "locked_dimensions": locked_dims,
+                "matched_equations": matched_equations,
+                "before_mm": before_mm_map,
+                "requested_mm": requested_mm_map,
+                "after_mm": dict(before_mm_map),
+                "before_values_mm": before_mm_map,
+                "after_values_mm": dict(before_mm_map),
+                "rebuild_success": False,
+                "save_success": False,
+                "modified_count": 0,
+                "architecture": "unified_p1_façade",
+            }
+
     backup_mgr = ShadowBackupManager()
     has_backup = False
     backup_path = None
@@ -337,13 +432,41 @@ def modify_dimensions_safe(
                     f"尺寸更新后模型 EditRebuild3 重建失败，可能产生了几何自交或拓扑破损。"
                 )
 
-        # 回读更新后的实际值
-        for dim_name in updates.keys():
+        # 回读更新后的实际值，并校验是否被方程/约束静默弹回（偏差 > 1e-3 mm）
+        reverted_dims: List[str] = []
+        for dim_name, req_val in updates.items():
             dim_obj = get_com_member(model, "Parameter", dim_name)
             if dim_obj is not None:
-                after_state[dim_name] = _read_dim_value_mm(dim_obj)
+                actual_after = _read_dim_value_mm(dim_obj)
+                after_state[dim_name] = actual_after
+                if abs(actual_after - float(req_val)) > 1e-3:
+                    reverted_dims.append(dim_name)
             else:
-                after_state[dim_name] = updates[dim_name]
+                after_state[dim_name] = float(req_val)
+
+        if reverted_dims:
+            if has_backup and doc_path:
+                backup_mgr.discard(doc_path)
+            requested_mm_map = {k: float(v) for k, v in updates.items()}
+            return {
+                "status": "error",
+                "error_code": "DIMENSION_NOOP_REVERTED",
+                "message": (
+                    f"ForceRebuild3 后尺寸 {', '.join(reverted_dims)} 回读值与请求值偏差超过 1e-3 mm"
+                    "（疑似受方程或从动约束静默弹回），拒绝误报成功。"
+                ),
+                "reverted_dimensions": reverted_dims,
+                "before_mm": before_state,
+                "requested_mm": requested_mm_map,
+                "after_mm": after_state,
+                "before_values_mm": before_state,
+                "after_values_mm": after_state,
+                "applied_details": applied_results,
+                "rebuild_success": rebuild_success,
+                "save_success": False,
+                "modified_count": 0,
+                "architecture": "unified_p1_façade",
+            }
 
         # 检查是否需要落盘保存
         save_success = False
@@ -359,6 +482,9 @@ def modify_dimensions_safe(
             "rebuild_success": rebuild_success,
             "save_success": save_success,
             "modified_count": len(updates),
+            "before_mm": before_state,
+            "requested_mm": {k: float(v) for k, v in updates.items()},
+            "after_mm": after_state,
             "before_values_mm": before_state,
             "after_values_mm": after_state,
             "applied_details": applied_results,

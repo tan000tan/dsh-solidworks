@@ -51,15 +51,19 @@ def _normalize_vec3(vec: Any) -> Optional[List[float]]:
 
 
 def _extract_face_normal(face: Any, surf: Any = None) -> Optional[List[float]]:
-    """优先从平面参数 [3:6] 提取归一化法向，不可用时兜底 face.Normal；杜绝伪法向 [0,0,0]。"""
+    """优先从 ISurface.PlaneParams[0:3] 提取法向并按 FaceInSurfaceSense() 校正外法向；不可用时兜底 face.Normal。"""
     if surf is None:
         surf = _safe_call(face, "GetSurface", default=None)
     if surf is not None and bool(_safe_call(surf, "IsPlane", default=False)):
         for attr in ("PlaneParams", "GetPlaneParams"):
             params = _safe_call(surf, attr, default=None)
             if isinstance(params, (list, tuple)) and len(params) >= 6:
-                norm = _normalize_vec3(params[3:6])
+                # SolidWorks API: PlaneParams = [nx, ny, nz, rootX, rootY, rootZ]
+                norm = _normalize_vec3(params[0:3])
                 if norm is not None:
+                    sense = _safe_call(face, "FaceInSurfaceSense", default=None)
+                    if isinstance(sense, bool) and sense:
+                        norm = [round(-v, 6) if v != 0.0 else 0.0 for v in norm]
                     return norm
     raw_norm = _safe_call(face, "Normal", default=None)
     return _normalize_vec3(raw_norm)
@@ -366,6 +370,7 @@ def select_edge_by_semantics(
     max_length_mm: Optional[float] = None,
     circular: Optional[bool] = None,
     diameter_mm: Optional[float] = None,
+    diameter_tolerance_mm: float = 0.05,
     convex_only: bool = False,
     concave_only: bool = False,
     body_index: Optional[int] = None,
@@ -385,6 +390,7 @@ def select_edge_by_semantics(
         max_length_mm=max_length_mm,
         circular=circular,
         diameter_mm=diameter_mm,
+        diameter_tolerance_mm=diameter_tolerance_mm,
         convex_only=convex_only,
         concave_only=concave_only,
     )

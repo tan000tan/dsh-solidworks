@@ -8,7 +8,7 @@ The plugin registers **89 MCP tools + 3 host meta-tools** (`solidworks_status`, 
 `lib/policy.js`'s `RISK_TABLE`, so this page cannot drift from the code.
 
 - Verification date: 2026-12-13 (v0.8.0 D4 flagship L4 + offline suites; v0.3.2 full L4 baseline recorded 2026-11-18)
-- Plugin version: 0.8.0 (`package.json`, branch `feat/v0.8.0` → `main`)
+- Plugin version: 0.8.2 (`package.json`, branch `feat/v0.8.2`; full code review & offline gates PASS; SolidWorks 2026 live verification pending in a licensed environment; historical L4 records below from v0.8.0 / v0.3.2)
 - Platform: Windows 11 x64, Node.js v24.21.0, DSH >=0.1.7-rc.2 / 0.3.0-rc.1 compatible
 - Python used for offline & v0.8.0 targeted runs: local 64-bit Python 3.12 (`mcp`, `pywin32`, `pydantic`, `jsonschema`, `Pillow`); v0.3.2 baseline used DSH bundled runtime 3.12.14
 - SolidWorks: 2026 SP04.1, COM revision 34.4.1
@@ -24,7 +24,7 @@ Verification levels used below: **L1** environment, **L2** MCP server, **L3** DS
 | L2 MCP server (handshake, tool list, schema, errors) | PASS | §3, `npm run test:all` |
 | L3 DSH host (bundle load, tool publication, read-only gate) | PASS for load and gating; GUI approval not exercised | §3, `tests/cordis_activation_test.mjs`, `tests/r5-…` |
 | L4 real SolidWorks | v0.3.2 full baseline: 71/71 tools reached (**33 `verified` (7 partial)**, 13 `failed`, 24 `blocked`, 1 `known-limitation`, 14 defects); v0.5.0 targeted re-test: D-01, D-02, D-03a/D-03b, D-04, D-05, D-06, D-07, D-08, D-10, D-11, D-12 PASS on SW 2026 SP4.1; D-09, D-13, `solidworks_revolve` deferred to v0.5.0 | §4, §4.4 |
-| Offline automated suites | PASS — 20 top-level suites, 221 assertions; 58 Python suites, 469 cases | §3 |
+| Offline automated suites | PASS — 20 top-level suites, 264 assertions; 59 Python suites, 510 cases | §3 |
 | Other SolidWorks versions (unverified) | **not verified** | §5 |
 
 ## 2. L1 — environment
@@ -51,17 +51,17 @@ Offline suites, no SolidWorks session required. Runner: `npm run test:all`
 
 | Suite | Assertions | What it covers |
 | :--- | ---: | :--- |
-| `tests/policy.test.js` | 35 | risk table, mode gating, approval binding, refusals |
-| `tests/mcp.test.js` | 17 | MCP handshake, tool registration, schema shape |
+| `tests/policy.test.js` | 37 | risk table, mode gating, approval binding, refusals |
+| `tests/mcp.test.js` | 18 | MCP handshake, tool registration, schema shape |
 | `tests/schema.test.js` | 26 | input/output schema conformance for the registered tools |
-| `tests/package.test.js` | 12 | tarball contents, docs/product parity, path-leak and provenance guards |
+| `tests/package.test.js` | 13 | tarball contents, docs/product parity, path-leak and provenance guards |
 | `tests/audit.test.js` | 30 | audit log writing, redaction, failure modes |
-| `tests/host.test.js` | 48 | DSH host integration, config resolution, discovery |
+| `tests/host.test.js` | 86 | DSH host integration, config resolution, discovery |
 | `tests/crash.test.js` | 10 | crash and restart recovery paths |
-| `tests/audit_outcome.test.js` | 8 | audit records for accepted / refused / failed calls |
+| `tests/audit_outcome.test.js` | 9 | audit records for accepted / refused / failed calls |
 | `tests/dsh_adapter_scripts.test.js` | 8 | profile patch merging (user keys preserved), bundle-mode guard, unregister scoping |
 
-Runner accounting: **Total **221 assertions** across 20 top-level suites** — 9 `*.test.js`
+Runner accounting: **Total **264 assertions** across 20 top-level suites** — 9 `*.test.js`
 suites above, 10 `*.mjs` suites (`approval_security_adversarial_test.mjs`,
 `cordis_activation_test.mjs`, `cordis_service_registration_test.mjs`,
 `d02_d12_d13_config_and_discovery_test.mjs`, `r1_r5_security_matrix_test.mjs`,
@@ -69,7 +69,7 @@ suites above, 10 `*.mjs` suites (`approval_security_adversarial_test.mjs`,
 `confirm_human_authorization_test.js`, `phase3_productization_test.js`, plus `release-swarm`),
 and one aggregator suite (`python-all`) that runs the Python suites below.
 
-Python suites (`scripts/run_all_python_tests.py`): **58 suites, 469 unittest cases, 0 skipped,
+Python suites (`scripts/run_all_python_tests.py`): **59 suites, 510 unittest cases, 0 skipped,
 0 failed**. They cover the vendored engine's pure-logic paths, path security, job state machine,
 dimension pipeline, tool-registry integrity (`tests/tool_registry_integrity_test.py`, which fails if
 a decorator is bound to the wrong function), v0.3.3 defect regression guards (`tests/v033_remediation_test.py`), and the fake-COM layer. A pass here means *the Python

@@ -3,6 +3,7 @@
 // dependency, a tool table that drifted from the manifest, or a cache directory
 // leaking into the tarball. No host, no Python, no spawn: pure file inspection.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -33,8 +34,8 @@ function walk(dir, out = []) {
 
 test('package.json declares the identity and the bundle patch the host needs', () => {
   assert.equal(pkg.name, 'dsh-solidworks');
-  assert.equal(pkg.version, '0.8.1');
-  assert.equal(manifest.version, '0.8.1');
+  assert.equal(pkg.version, '0.8.2');
+  assert.equal(manifest.version, '0.8.2');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.license, 'AGPL-3.0-only');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
@@ -303,4 +304,33 @@ test('NOTICE states the file count the vendor tree actually has', () => {
   const said = Number(read('NOTICE').match(/Files\s*:\s*(\d+)/)?.[1]);
   assert.ok(Number.isFinite(said), 'NOTICE must state "Files : <n>" for the vendored tree');
   assert.strictEqual(said, actual, `NOTICE says ${said} vendored files, tree has ${actual}`);
+});
+
+test('P0-01: npm pack excludes docs/plans/ via package.json files and .npmignore', () => {
+  const files = pkg.files ?? [];
+  assert.ok(files.includes('!docs/plans/**'), 'package.json files must explicitly exclude !docs/plans/**');
+
+  const npmignore = read('.npmignore');
+  assert.match(npmignore, /^docs\/plans\/$/m, '.npmignore must explicitly exclude docs/plans/');
+
+  const proc = process.platform === 'win32'
+    ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd pack --dry-run --json'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 60_000,
+      })
+    : spawnSync('npm', ['pack', '--dry-run', '--json'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+  assert.equal(proc.status, 0, `npm pack --dry-run --json failed: ${proc.stderr || proc.stdout}`);
+
+  const packList = JSON.parse(proc.stdout);
+  assert.ok(Array.isArray(packList) && packList.length > 0, 'npm pack --dry-run --json must return manifest array');
+  const packedPaths = (packList[0].files ?? []).map((entry) => entry.path);
+  assert.ok(packedPaths.length > 0, 'npm pack manifest must list packed files');
+  const leakedPlans = packedPaths.filter((p) => p === 'docs/plans' || p.startsWith('docs/plans/') || p.includes('/docs/plans/'));
+  assert.deepEqual(leakedPlans, [], `docs/plans/ must never leak into npm pack: ${leakedPlans.join(', ')}`);
 });

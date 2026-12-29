@@ -756,3 +756,132 @@ test('v0.8.1-P1: strict boolean autoApproveHighInAllowedRoots & customTiers excl
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('v0.8.2-mc1: multi-root sessionRoots, remoteHostRejected fail-closed, and host.updateAllowedRoots blocked', () => {
+  const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-mc1-a-'));
+  const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-mc1-b-'));
+  const rootOutside = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-mc1-out-'));
+  try {
+    // 1. Multi-root sessionRoots accepted when allowedRoots is empty
+    const dynamicPolicy = new Policy({ mode: 'standard', allowedRoots: [] });
+    const allowB = dynamicPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootB, 'part.SLDPRT') },
+      { sessionCwd: rootA, sessionRoots: [rootA, rootB] },
+    );
+    assert.equal(allowB.allowed, true);
+
+    const denyOut = dynamicPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootOutside, 'part.SLDPRT') },
+      { sessionCwd: rootA, sessionRoots: [rootA, rootB] },
+    );
+    assert.equal(denyOut.allowed, false);
+    assert.equal(denyOut.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+    // 2. Explicit allowedRoots must NOT be expanded by sessionRoots
+    const explicitPolicy = new Policy({ mode: 'standard', allowedRoots: [rootA] });
+    const denyExpanded = explicitPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootB, 'part.SLDPRT') },
+      { sessionCwd: rootB, sessionRoots: [rootA, rootB] },
+    );
+    assert.equal(denyExpanded.allowed, false);
+    assert.equal(denyExpanded.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+    // 3. remoteHostRejected fails closed even if sessionCwd/sessionRoots are supplied
+    const remoteDenied = dynamicPolicy.evaluate(
+      'solidworks_open_document',
+      { path: path.join(rootA, 'part.SLDPRT') },
+      { sessionCwd: rootA, sessionRoots: [rootA], remoteHostRejected: true },
+    );
+    assert.equal(remoteDenied.allowed, false);
+    assert.equal(remoteDenied.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+    // 4. Internal host.updateAllowedRoots can never be registered or called even with allow
+    const allowInternal = new Policy({ mode: 'full', allow: ['host.updateAllowedRoots'] });
+    assert.equal(allowInternal.registerable('host.updateAllowedRoots'), false);
+    const callInternal = allowInternal.evaluate('host.updateAllowedRoots', { roots: [rootA] }, { sessionCwd: rootA });
+    assert.equal(callInternal.allowed, false);
+    assert.equal(callInternal.code, 'TOOL_DENIED');
+  } finally {
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
+    fs.rmSync(rootOutside, { recursive: true, force: true });
+  }
+});
+
+test('v0.8.2-r4-hell (DEF-10): physical unit strings are not misclassified as paths & controlled auto-approve for config/custom_properties keeps close_documents locked', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sw-r4-def10-'));
+  try {
+    // 1. Direct isPathLike must not flag physical unit values as file paths
+    for (const unitVal of ['2700 kg/m3', '275 N/mm2', '9.81 m/s2', '12 m/s', '7.85 g/cm3', 'kg/m3']) {
+      assert.equal(isPathLike('Density', unitVal), false, `unit string must not be path-like: ${unitVal}`);
+    }
+    // Real paths & traversal MUST still be flagged as path-like
+    for (const realPath of ['C:\\Windows\\System32\\cmd.exe', '\\\\evil\\share\\a.sldprt', '/etc/passwd', '../secret/a.txt', 'dir name/1', 'a/b/c']) {
+      assert.equal(isPathLike('Density', realPath), true, `real path must stay path-like: ${realPath}`);
+    }
+
+    // 2. solidworks_set_custom_properties with physical units & engineering slash text passes without path corruption
+    const autoPolicy = new Policy({
+      mode: 'full',
+      allowedRoots: [sandbox],
+      autoApproveHighInAllowedRoots: true,
+    });
+    const propArgs = {
+      properties: {
+        Density: '2700 kg/m3',
+        YieldStrength: '275 N/mm2',
+        Velocity: '12 m/s',
+        Standard: 'GB/T 6170',
+      },
+      save: true,
+    };
+    const propRes = autoPolicy.evaluate('solidworks_set_custom_properties', propArgs, { sessionCwd: sandbox });
+    assert.equal(propRes.allowed, true);
+    assert.equal(propRes.autoApproved, true);
+    assert.equal(propRes.code, 'AUTO_APPROVED_IN_ALLOWED_ROOTS');
+    assert.deepEqual(propRes.rewrittenArgs.properties, propArgs.properties);
+
+    // 3. Real paths / traversal injected inside solidworks_set_custom_properties.properties remain blocked
+    for (const evil of ['C:\\Windows\\System32\\cmd.exe', '\\\\evil\\share\\x', '/etc/passwd', '../outside/leak.txt']) {
+      const blocked = autoPolicy.evaluate(
+        'solidworks_set_custom_properties',
+        { properties: { Note: evil }, save: true },
+        { sessionCwd: sandbox },
+      );
+      assert.equal(blocked.allowed, false, `must block path inside custom properties: ${evil}`);
+      assert.equal(blocked.code, 'PATH_OUTSIDE_ALLOWED_ROOTS');
+    }
+
+    // 4. solidworks_create_configuration(save: true) auto-approves under full + autoApproveHighInAllowedRoots + allowedRoots
+    assert.equal(AUTO_APPROVE_PATHLESS_ALLOWED_TOOLS.has('solidworks_create_configuration'), true);
+    assert.equal(AUTO_APPROVE_PATHLESS_ALLOWED_TOOLS.has('solidworks_set_custom_properties'), true);
+    const cfgRes = autoPolicy.evaluate(
+      'solidworks_create_configuration',
+      { configuration_name: 'Variant_B', save: true },
+      { sessionCwd: sandbox },
+    );
+    assert.equal(cfgRes.allowed, true);
+    assert.equal(cfgRes.autoApproved, true);
+    assert.equal(cfgRes.code, 'AUTO_APPROVED_IN_ALLOWED_ROOTS');
+
+    // 5. Default (autoApproveHighInAllowedRoots=false) and standard mode still gate save:true strictly
+    const defaultFull = new Policy({ mode: 'full', allowedRoots: [sandbox] });
+    assert.equal(defaultFull.evaluate('solidworks_create_configuration', { configuration_name: 'V', save: true }).code, 'CONFIRMATION_REQUIRED');
+    assert.equal(defaultFull.evaluate('solidworks_set_custom_properties', propArgs).code, 'CONFIRMATION_REQUIRED');
+
+    // 6. DEF-SEC-01 red line: solidworks_close_documents remains permanently in AUTO_APPROVE_NEVER_TOOLS
+    assert.equal(AUTO_APPROVE_NEVER_TOOLS.has('solidworks_close_documents'), true);
+    const closeRes = autoPolicy.evaluate(
+      'solidworks_close_documents',
+      { document_path: path.join(sandbox, 'part.SLDPRT') },
+      { sessionCwd: sandbox },
+    );
+    assert.equal(closeRes.allowed, false);
+    assert.equal(closeRes.code, 'CONFIRMATION_REQUIRED');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

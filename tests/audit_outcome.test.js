@@ -37,3 +37,12 @@ test('plain markdown text keeps transport verdict', () => {
 test('empty payload is success', () => {
   assert.equal(businessOutcome({ isError: false, content: [] }), true);
 });
+
+test('v0.8.2-mc1: healed, warn, and review_required map to business success unless success:false', () => {
+  assert.equal(businessOutcome(json({ status: 'healed', rounds: 2 })), true);
+  assert.equal(businessOutcome(json({ status: 'warn', pdf_generated: true })), true);
+  assert.equal(businessOutcome(json({ status: 'review_required', warnings: ['manual'] })), true);
+  assert.equal(businessOutcome(json({ status: 'warn', success: false })), false);
+  assert.equal(businessOutcome(json({ status: 'failed' })), false);
+  assert.equal(businessOutcome(json({ status: 'verification_failed' })), false);
+});

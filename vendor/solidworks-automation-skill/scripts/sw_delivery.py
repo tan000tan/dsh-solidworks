@@ -60,8 +60,13 @@ def _property_value(model, configuration_name: str, names: tuple[str, ...]) -> s
                 value = read_custom_property(model, name, configuration_name=scope)
             except Exception:
                 continue
-            if value["exists"]:
-                return value["resolved"] or value["raw"]
+            if value.get("exists"):
+                resolved = str(value.get("resolved") or "").strip()
+                if resolved:
+                    return resolved
+                raw = str(value.get("raw") or "").strip()
+                if raw:
+                    return raw
     return ""
 
 
