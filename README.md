@@ -4,6 +4,8 @@
 [![SolidWorks: 2026 tested](https://img.shields.io/badge/SolidWorks-2026%20tested-brightgreen.svg)](docs/verification.md)
 
 # dsh-solidworks
+[项目站](https://dsh-solidworks.cloud.run) · [主页](https://jinchuntan.com) · 邮箱 me@jinchuntan.com
+
 
 > An MCP server plus DeepSeek Harness plugin that connects an AI assistant to the SolidWorks desktop session running on your own machine: it can read models, measure them, and — in a permission mode you choose and with your confirmation — create and modify geometry.
 
